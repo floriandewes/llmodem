@@ -277,6 +277,7 @@ class LlmodemApp(App):
         Binding("ctrl+up", "move_up", "order \u2191"),
         Binding("ctrl+down", "move_down", "order \u2193"),
         Binding("shift+d", "del", "delete"),
+        Binding("x", "del", "delete"),
         Binding("m", "default_model", "default model"),
         Binding("r", "refresh", "check now"),
         Binding("l", "toggle_log", "log"),

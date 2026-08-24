@@ -108,7 +108,7 @@ async def main():
         await pilot.press("escape")
         await pilot.pause(0.2)
         # delete now opens a ConfirmModal instead of "select an endpoint first"
-        await pilot.press("shift+d")
+        await pilot.press("x")
         await pilot.pause(0.2)
         from textual.screen import ModalScreen
         assert isinstance(test_app.screen, ModalScreen), type(test_app.screen).__name__

@@ -237,7 +237,7 @@ roles; this is the largest file (~460 loc).
 - Binds keys (WASD-style): `a`/`d` cycle focus between the real windows
   (ENDPOINTS/MODELS/STATS-ACCESS/DEBUG LOG, via `_focus_window`), `n` add,
   `e`/`enter` edit, `space` toggle enable/disable, `w`/`s` move selected up/down
-  (reorder; Ctrl+↑/↓ kept as an alternative where supported), `⇧D` delete,
+  (reorder; Ctrl+↑/↓ kept as an alternative where supported), `⇧D`/`x` delete,
   `m` default model, `r` check-now, `l` collapse/expand the debug log,
   `q` quit.
 - The ENDPOINTS table is an `EndpointTable` (a `DataTable` subclass) whose

@@ -55,7 +55,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `w` / `s`   | move selected up / down       |
 | `n`         | add endpoint                  |
 | `e` / `↵`   | edit / rename selected        |
-| `⇧D`        | delete selected               |
+| `⇧D` / `x`  | delete selected               |
 | `m`         | set default model             |
 | `space`     | enable / disable selected     |
 | `r`         | trigger check cycle           |
