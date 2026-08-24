@@ -23,16 +23,18 @@ from llmodem.proxy import Proxy  # noqa: E402
 # Build the app object manually (bypass __init__ config path) by constructing
 # the registry first with a temp path and low proxy port.
 from llmodem import app as appmod
-from llmodem.app import LlmodemApp, AddEditModal
+from llmodem.app import LlmodemApp, AddEditModal, ModelSelectModal
 from rich.text import Text as _T
 
 reg = Registry(path=tmp)
 reg.fallback_policy = "highest"
 reg.proxy_host = "127.0.0.1"
 reg.proxy_port = 18001
-reg.add("gold", "http://127.0.0.1:10001/v1")
+e_gold = reg.add("gold", "http://127.0.0.1:10001/v1")
 reg.add("spark", "http://127.0.0.1:10002/v1")
 reg.default_model = "model-alpha"
+for ep in reg.ordered():
+    ep.models = ["model-alpha", "model-beta"]
 
 
 class TestApp(LlmodemApp):
@@ -82,6 +84,48 @@ async def main():
         names = [ep.name for ep in reg.ordered()]
         assert "temp-new" in names, names
         print("PASS endpoint added to registry:", names)
+
+        # ---- endpoint selection + edit modal (regression: row_key.value) ----
+        et.focus()
+        await pilot.pause(0.1)
+        sel = test_app._selected()
+        assert sel is not None, "_selected() returned None after focus"
+        print("PASS _selected() resolves:", sel.name)
+        await pilot.press("e")
+        await pilot.pause(0.2)
+        assert isinstance(test_app.screen, AddEditModal), type(test_app.screen).__name__
+        assert test_app.screen.mode == "edit"
+        assert test_app.screen.ep is not None
+        print("PASS edit modal opens in edit mode for", test_app.screen.ep.name)
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        # delete now opens a ConfirmModal instead of "select an endpoint first"
+        await pilot.press("d")
+        await pilot.pause(0.2)
+        from textual.screen import ModalScreen
+        assert isinstance(test_app.screen, ModalScreen), type(test_app.screen).__name__
+        print("PASS delete confirmed via modal (no 'select an endpoint first')")
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+
+        # ---- model select modal (regression: no VisualError on OptionList) ----
+        await pilot.press("m")
+        await pilot.pause(0.3)
+        assert isinstance(test_app.screen, ModelSelectModal), type(test_app.screen).__name__
+        ol = test_app.screen.query_one("#f-models")
+        assert ol.option_count >= 1
+        ol.highlighted = 0
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        assert reg.default_model == "model-alpha", reg.default_model
+        print("PASS model select sets default model without crash:", reg.default_model)
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+
+        # ---- log panel: usable height (multi-line) ----
+        lw_h = test_app.query_one("#log-widget").size.height
+        assert lw_h >= 6, f"log widget too short: {lw_h}"
+        print("PASS log widget height usable:", lw_h, "rows")
 
         # ---- log panel: capture, display, collapse, re-expand ----
         import logging as _logging

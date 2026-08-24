@@ -20,6 +20,15 @@ from textual.widgets import (Header, Footer, DataTable, Static, Input, Select,
 from textual.screen import ModalScreen
 from rich.text import Text
 
+# `Option` is a valid public content item for `OptionList`, but in some
+# Textual versions it is not re-exported from `textual.widgets` — import it
+# from the internal module as a fallback. Do NOT pass `(prompt, value)` tuples
+# to OptionList here: current Textual treats the whole tuple as the prompt.
+try:  # pragma: no cover - import-path fallback
+    from textual.widgets import Option
+except ImportError:  # pragma: no cover - version-dependent
+    from textual.widgets._option_list import Option
+
 from .endpoints import Registry, Endpoint, normalize_url
 from .stats import Stats
 from .checker import Checker
@@ -174,7 +183,7 @@ class ModelSelectModal(ModalScreen[Optional[str]]):
     def compose(self) -> ComposeResult:
         options = []
         for m, eps in sorted(self.reg.all_models().items()):
-            options.append((f"{m}  [dim]({', '.join(eps)})[/dim]", m))
+            options.append(Option(f"{m}  [dim]({', '.join(eps)})[/dim]", id=m))
         yield Container(
             Label("Select default model (or type one)"),
             Input(placeholder="type a model id to override / filter the list", id="f-model"),
@@ -194,7 +203,7 @@ class ModelSelectModal(ModalScreen[Optional[str]]):
             self.dismiss(v)
 
     def on_option_list_option_selected(self, ev) -> None:  # noqa: ANN001
-        self.dismiss(ev.option.value)
+        self.dismiss(ev.option_id)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -217,7 +226,7 @@ class LlmodemApp(App):
     #access { height: 100%; border: round #3a3a3a; }
     DataTable { height: 1fr; }
     Label.section-title { background: #222; color: #9aa; padding: 0 1; text-style: bold; }
-    #log-panel { height: 30%; border: round #3a3a3a; margin-top: 1; }
+    #log-panel { height: 42%; min-height: 9; border: round #3a3a3a; margin-top: 1; }
     #log-widget { height: 1fr; }
     .log-bar { height: 1; }
     .log-hint { color: $text-muted; padding: 0 1; }
@@ -350,7 +359,10 @@ class LlmodemApp(App):
             return None
         if ck is None or ck.row_key is None:
             return None
-        return str(ck.row_key)
+        # ck.row_key is an opaque RowKey object; the id we stored per-row lives
+        # in its `.value` — str(row_key) would only give the object repr.
+        value = getattr(ck.row_key, "value", None)
+        return str(value) if value is not None else None
 
     def _refresh_endpoints(self) -> None:
         tbl = self.query_one("#endpoints-table", DataTable)
