@@ -57,7 +57,7 @@ async def main():
         print("PASS subtitle has proxy:", test_app.sub_title)
 
         # open Add modal
-        await pilot.press("a")
+        await pilot.press("n")
         await pilot.pause(0.2)
         modal = test_app.screen
         assert isinstance(modal, AddEditModal), f"screen is {type(modal)}"
@@ -108,7 +108,7 @@ async def main():
         await pilot.press("escape")
         await pilot.pause(0.2)
         # delete now opens a ConfirmModal instead of "select an endpoint first"
-        await pilot.press("d")
+        await pilot.press("shift+d")
         await pilot.pause(0.2)
         from textual.screen import ModalScreen
         assert isinstance(test_app.screen, ModalScreen), type(test_app.screen).__name__
@@ -154,16 +154,33 @@ async def main():
         await pilot.pause(0.1)
         await pilot.press("down")     # select second endpoint
         await pilot.pause(0.1)
-        await pilot.press("k")        # move it up
+        await pilot.press("w")        # move it up
         await pilot.pause(0.2)
         names = [e.name for e in reg.ordered()]
         assert names[0] == "spark", names
-        print("PASS reorder up via k:", names)
-        await pilot.press("j")        # move it back down
+        print("PASS reorder up via w:", names)
+        await pilot.press("s")        # move it back down
         await pilot.pause(0.2)
         names = [e.name for e in reg.ordered()]
         assert names[0] == "gold", names
-        print("PASS reorder down via j:", names)
+        print("PASS reorder down via s:", names)
+
+        # ---- window navigation via a/d (game-style, real windows only) ----
+        et.focus()
+        await pilot.pause(0.1)
+        assert test_app.focused is et
+        await pilot.press("d")
+        await pilot.pause(0.2)
+        assert test_app.focused is test_app.query_one("#models-table"), test_app.focused
+        print("PASS d moves focus to next window: MODELS")
+        await pilot.press("d")
+        await pilot.pause(0.2)
+        assert test_app.focused is test_app.query_one("#access-table"), test_app.focused
+        print("PASS d moves focus to next window: ACCESS")
+        await pilot.press("a")
+        await pilot.pause(0.2)
+        assert test_app.focused is test_app.query_one("#models-table"), test_app.focused
+        print("PASS a moves focus to previous window")
 
         # ---- log panel: usable height (multi-line) ----
         lw_h = test_app.query_one("#log-widget").size.height

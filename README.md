@@ -49,23 +49,25 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## Keys (TUI)
 
-| Key        | Action                       |
-|------------|------------------------------|
-| `a`        | add endpoint                 |
-| `e` / `↵`  | edit / rename selected       |
-| `d`        | delete selected              |
-| `m`        | set default model            |
-| `space`    | enable / disable selected    |
-| `ctrl+↑/↓` | move selected up/down        |
-| `k` / `j`  | move up / down (mac-safe)    |
-| `r`        | trigger check cycle          |
-| `l`        | collapse / expand debug log  |
-| `q`        | quit                         |
+| Key         | Action                        |
+|-------------|-------------------------------|
+| `a` / `d`   | previous / next window        |
+| `w` / `s`   | move selected up / down       |
+| `n`         | add endpoint                  |
+| `e` / `↵`   | edit / rename selected        |
+| `⇧D`        | delete selected               |
+| `m`         | set default model             |
+| `space`     | enable / disable selected     |
+| `r`         | trigger check cycle           |
+| `l`         | collapse / expand debug log   |
+| `q`         | quit                          |
 
-Note: in the model picker (`m`), use the ↑/↓ arrow keys to select a model —
+WASD-style navigation: `a`/`d` cycle focus between the windows (ENDPOINTS,
+MODELS, STATS/ACCESS, DEBUG LOG), and `w`/`s` reorder the selected endpoint
+up/down. In the model picker (`m`), use the ↑/↓ arrow keys to select a model —
 typing a name in the field is optional. macOS Terminal doesn't transmit
-Ctrl+↑/↓, so `k`/`j` are provided as terminal-agnostic alternatives for
-reordering endpoints.
+Ctrl+arrows, so `w`/`s` (not Ctrl+↑/↓) are the reliable reorder keys here;
+Ctrl+↑/↓ remain as an alternative where the terminal supports them.
 
 ## Config
 

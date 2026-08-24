@@ -265,17 +265,19 @@ class LlmodemApp(App):
     """
 
     BINDINGS = [
-        Binding("a", "add", "add endpoint"),
+        Binding("a", "focus_window_prev", "window \u2190"),
+        Binding("d", "focus_window_next", "window \u2192"),
+        Binding("n", "add", "add endpoint"),
         Binding("e", "edit", "edit"),
-        Binding("d", "del", "delete"),
-        Binding("m", "default_model", "default model"),
         Binding("space", "toggle", "enable/disable"),
-        # Ctrl+arrows don't register on macOS Terminal.app; k/j are the
-        # terminal-agnostic alternatives (k = up, j = down).
-        Binding("ctrl+up", "move_up", "order ↑"),
-        Binding("ctrl+down", "move_down", "order ↓"),
-        Binding("k", "move_up", "order ↑"),
-        Binding("j", "move_down", "order ↓"),
+        # WASD-style: w/s reorder endpoints up/down. macOS Terminal doesn't
+        # transmit Ctrl+arrows, so k/j are dropped in favour of w/s.
+        Binding("w", "move_up", "order \u2191"),
+        Binding("s", "move_down", "order \u2193"),
+        Binding("ctrl+up", "move_up", "order \u2191"),
+        Binding("ctrl+down", "move_down", "order \u2193"),
+        Binding("shift+d", "del", "delete"),
+        Binding("m", "default_model", "default model"),
         Binding("r", "refresh", "check now"),
         Binding("l", "toggle_log", "log"),
         Binding("q", "quit", "quit"),
@@ -471,6 +473,50 @@ class LlmodemApp(App):
             tbl.add_row(*rec.as_row())
 
     # ---- actions ----
+    def _window_widgets(self) -> "list[object]":
+        wins = []
+        for wid in ("endpoints-table", "models-table", "access-table", "log-widget"):
+            try:
+                wins.append(self.query_one(f"#{wid}"))
+            except Exception:  # noqa: BLE001
+                pass
+        return wins
+
+    def _current_window(self, wins: "list[object]") -> int:
+        """Index of the currently focused window, or -1 if none / outside a window."""
+        cur = self.focused
+        if cur is None:
+            return -1
+        for i, w in enumerate(wins):
+            if w is cur:
+                return i
+        # focus may have landed on a wrapper of one of our windows
+        node = cur
+        for _ in range(20):
+            for i, w in enumerate(wins):
+                if node is w:
+                    return i
+            node = getattr(node, "parent", None)
+            if node is None:
+                break
+        return -1
+
+    def _focus_window(self, delta: int) -> None:
+        """Cycle focus among the real windows (endpoints/models/access/log)."""
+        wins = self._window_widgets()
+        if not wins:
+            return
+        idx = self._current_window(wins)
+        if idx == -1:
+            idx = 0
+        wins[(idx + delta) % len(wins)].focus()
+
+    def action_focus_window_prev(self) -> None:
+        self._focus_window(-1)
+
+    def action_focus_window_next(self) -> None:
+        self._focus_window(1)
+
     def _selected(self) -> Optional[Endpoint]:
         tbl = self.query_one("#endpoints-table", DataTable)
         key = self._cursor_key(tbl)

@@ -234,10 +234,12 @@ roles; this is the largest file (~460 loc).
   is an optional override/filter.
 
 ### `class LlmodemApp(App)`
-- Binds keys: `a` add, `e`/`enter` edit, `d` delete, `m` default model,
-  `space` toggle enable/disable, `ctrl+up`/`ctrl+down` reorder (plus `k`/`j`
-  as terminal-agnostic alternatives, since macOS Terminal doesn't send
-  Ctrl+arrow), `r` check-now, `l` collapse/expand the debug log, `q` quit.
+- Binds keys (WASD-style): `a`/`d` cycle focus between the real windows
+  (ENDPOINTS/MODELS/STATS-ACCESS/DEBUG LOG, via `_focus_window`), `n` add,
+  `e`/`enter` edit, `space` toggle enable/disable, `w`/`s` move selected up/down
+  (reorder; Ctrl+↑/↓ kept as an alternative where supported), `⇧D` delete,
+  `m` default model, `r` check-now, `l` collapse/expand the debug log,
+  `q` quit.
 - The ENDPOINTS table is an `EndpointTable` (a `DataTable` subclass) whose
   priority `enter` binding opens the edit popup for the selected row, because a
   plain `DataTable` consumes Enter for cursor selection and never bubbles it.
