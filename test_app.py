@@ -23,7 +23,7 @@ from llmodem.proxy import Proxy  # noqa: E402
 # Build the app object manually (bypass __init__ config path) by constructing
 # the registry first with a temp path and low proxy port.
 from llmodem import app as appmod
-from llmodem.app import LlmodemApp, AddEditModal, ModelSelectModal, ConfirmModal, ChatModal
+from llmodem.app import LlmodemApp, AddEditModal, ModelSelectModal, ConfirmModal, ChatModal, SettingsModal
 from rich.text import Text as _T
 
 reg = Registry(path=tmp)
@@ -261,6 +261,11 @@ async def main():
         import time as _time
         from rich.console import Console as _C
         from llmodem.stats import AccessRecord as _AR
+        _row = _AR(ts=_time.time(), endpoint_name="gold", requested_model="req",
+                   served_model="served", action="chat", status=200, duration_ms=1, note="ok").as_row()
+        assert len(_row) == 8, _row
+        assert _row[2] == "req" and _row[3] == "served" and _row[4] == "chat", _row
+        print("PASS AccessRecord.as_row includes served_model (8 columns)")
         _st = test_app.stats
         _st.record(_AR(ts=_time.time(), endpoint_name="gold", requested_model="m",
                        served_model="m", action="chat", status=200, duration_ms=1, note="ok"))
@@ -300,6 +305,32 @@ async def main():
         await pilot.pause(0.3)
         assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
         print("PASS escape closes ChatModal")
+
+        # ---- settings popup (s): tabs, General, save policies ----
+        await pilot.press("s")
+        await pilot.pause(0.3)
+        assert isinstance(test_app.screen, SettingsModal), type(test_app.screen).__name__
+        from textual.widgets import TabPane, RadioButton
+        panes = list(test_app.screen.query(TabPane))
+        assert len(panes) == 1 and panes[0].id == "general", [p.id for p in panes]
+        print("PASS settings modal opens with a single General tab")
+        # Esc cancels without writing
+        before_off, before_unk = reg.offline_policy, reg.unknown_model_policy
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
+        assert reg.offline_policy == before_off and reg.unknown_model_policy == before_unk
+        print("PASS escape cancels settings, policies unchanged")
+        await pilot.press("s")
+        await pilot.pause(0.3)
+        test_app.screen.query_one("#off-fallback", RadioButton).value = True
+        test_app.screen.query_one("#unk-error", RadioButton).value = True
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
+        assert reg.offline_policy == "fallback", reg.offline_policy
+        assert reg.unknown_model_policy == "error", reg.unknown_model_policy
+        print("PASS settings save writes offline=fallback unknown=error")
 
         # ---- quit approval (keyboard-only, no buttons; Enter = No) ----
         await pilot.press("q")

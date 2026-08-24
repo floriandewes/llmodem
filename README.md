@@ -10,9 +10,10 @@ it.
 - **Transparent proxy**: point any tool at `http://127.0.0.1:8000/v1`.
   llmodem routes the request to the highest-priority available endpoint that
   serves the requested model and rewrites model names in both directions.
-- **Fallback**: if a requested model isn't available on any endpoint, llmodem
-  falls back to the configured default model / highest-priority endpoint
-  (policy in config: `fallback_policy` = `highest` | `default`).
+- **Fallback**: if a requested model isn't available, behaviour is chosen in
+  Settings (`s`): silent fallback, fallback with an agent-visible notice, or
+  HTTP 404. Down endpoints never receive traffic — also configurable
+  (503 / chat notice / reroute to default). See `docs/PROPOSED_FIXES.md`.
 - **Background engine**: constantly checks endpoint availability, discovers
   available models, guesses capabilities (vision / embedding / image / audio
   from model names), and scrapes Prometheus `/metrics` where available
@@ -61,6 +62,7 @@ selection, ←/→ switch windows. All four windows share one identical legend.
 | `e`         | edit / rename selected        |
 | `x`         | delete selected               |
 | `m`         | set default model             |
+| `s`         | settings                      |
 | `c`         | open chat window              |
 | `space`     | enable / disable selected     |
 | `r`         | trigger check cycle           |
