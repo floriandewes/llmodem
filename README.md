@@ -52,14 +52,20 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | Key        | Action                       |
 |------------|------------------------------|
 | `a`        | add endpoint                 |
-| `e`        | edit / rename selected       |
+| `e` / `↵`  | edit / rename selected       |
 | `d`        | delete selected              |
 | `m`        | set default model            |
 | `space`    | enable / disable selected    |
 | `ctrl+↑/↓` | move selected up/down        |
+| `k` / `j`  | move up / down (mac-safe)    |
 | `r`        | trigger check cycle          |
 | `l`        | collapse / expand debug log  |
 | `q`        | quit                         |
+
+Note: in the model picker (`m`), use the ↑/↓ arrow keys to select a model —
+typing a name in the field is optional. macOS Terminal doesn't transmit
+Ctrl+↑/↓, so `k`/`j` are provided as terminal-agnostic alternatives for
+reordering endpoints.
 
 ## Config
 

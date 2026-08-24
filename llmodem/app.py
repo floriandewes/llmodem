@@ -196,6 +196,9 @@ class ModelSelectModal(ModalScreen[Optional[str]]):
         ol = self.query_one("#f-models", OptionList)
         if ol.option_count:
             ol.highlighted = 0
+        # Default selection is navigation via the arrow keys, so focus the
+        # option list (not the input). Typing a name still works to override.
+        self.set_focus(ol)
 
     def on_input_submitted(self, ev: Input.Submitted) -> None:
         v = ev.input.value.strip()
@@ -212,6 +215,21 @@ class ModelSelectModal(ModalScreen[Optional[str]]):
 # ---------------------------------------------------------------------------
 # Main App
 # ---------------------------------------------------------------------------
+
+class EndpointTable(DataTable):
+    """Endpoints table where Enter opens the edit popup for the selected row.
+
+    Plain `DataTable` consumes Enter for cursor selection and never bubbles it
+    to the app, so Enter is bound here with priority instead. This also keeps
+    the tag-along models/access tables from triggering edit unexpectedly.
+    """
+
+    BINDINGS = DataTable.BINDINGS + [
+        Binding("enter", "edit_endpoint", "Edit selected", priority=True),
+    ]
+
+    def action_edit_endpoint(self) -> None:
+        self.app.action_edit()
 
 class LlmodemApp(App):
     TITLE = "llmodem — endpoint switch"
@@ -252,8 +270,12 @@ class LlmodemApp(App):
         Binding("d", "del", "delete"),
         Binding("m", "default_model", "default model"),
         Binding("space", "toggle", "enable/disable"),
-        Binding("ctrl+up", "move_up", "order \u2191"),
-        Binding("ctrl+down", "move_down", "order \u2193"),
+        # Ctrl+arrows don't register on macOS Terminal.app; k/j are the
+        # terminal-agnostic alternatives (k = up, j = down).
+        Binding("ctrl+up", "move_up", "order ↑"),
+        Binding("ctrl+down", "move_down", "order ↓"),
+        Binding("k", "move_up", "order ↑"),
+        Binding("j", "move_down", "order ↓"),
         Binding("r", "refresh", "check now"),
         Binding("l", "toggle_log", "log"),
         Binding("q", "quit", "quit"),
@@ -278,8 +300,8 @@ class LlmodemApp(App):
             Horizontal(
                 Vertical(
                     Label("ENDPOINTS", classes="section-title"),
-                    ScrollableContainer(DataTable(id="endpoints-table", cursor_type="row",
-                                                  zebra_stripes=True), id="endpoints"),
+                    ScrollableContainer(EndpointTable(id="endpoints-table", cursor_type="row",
+                                                      zebra_stripes=True), id="endpoints"),
                     Label("MODELS", classes="section-title"),
                     ScrollableContainer(DataTable(id="models-table", cursor_type="row",
                                                   zebra_stripes=True), id="models"),

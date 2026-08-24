@@ -185,7 +185,10 @@ class Registry:
             self._reindex_orders()
 
     def _reindex_orders(self) -> None:
-        for i, e in enumerate(sorted(self.endpoints, key=lambda x: x.order)):
+        # self.endpoints is always kept in priority order (see load/add/move),
+        # so order == list position. Assigning by position here — NOT by
+        # re-sorting on stale order values — is what makes move() effective.
+        for i, e in enumerate(self.endpoints):
             e.order = i
 
     # ---- CRUD ----
@@ -227,14 +230,13 @@ class Registry:
     def move(self, ep_id: str, delta: int) -> None:
         """Move endpoint up (-1) or down (+1) in ordering."""
         with self._lock:
-            ordered = sorted(self.endpoints, key=lambda e: e.order)
-            idx = next((i for i, e in enumerate(ordered) if e.id == ep_id), None)
+            idx = next((i for i, e in enumerate(self.endpoints) if e.id == ep_id), None)
             if idx is None:
                 return
             ni = idx + delta
-            if ni < 0 or ni >= len(ordered):
+            if ni < 0 or ni >= len(self.endpoints):
                 return
-            ordered[idx], ordered[ni] = ordered[ni], ordered[idx]
+            self.endpoints[idx], self.endpoints[ni] = self.endpoints[ni], self.endpoints[idx]
             self._reindex_orders()
             self.save()
 

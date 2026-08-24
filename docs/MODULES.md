@@ -229,11 +229,18 @@ roles; this is the largest file (~460 loc).
   scrape toggle. Enter submits, Esc cancels.
 - `ConfirmModal(message)` → `bool`. Yes `y` / no `Esc|n`.
 - `ModelSelectModal(registry)` → `Optional[str]`. Pick/set the default model
-  from the union of discovered models (or type a custom id).
+  from the union of discovered models (or type a custom id). The option list is
+  focused on open so ↑/↓ arrow keys drive selection by default; the text field
+  is an optional override/filter.
 
 ### `class LlmodemApp(App)`
-- Binds keys: `a` add, `e` edit, `d` delete, `m` default model, `space` toggle
-  enable/disable, `ctrl+up`/`ctrl+down` reorder, `r` check-now, `q` quit.
+- Binds keys: `a` add, `e`/`enter` edit, `d` delete, `m` default model,
+  `space` toggle enable/disable, `ctrl+up`/`ctrl+down` reorder (plus `k`/`j`
+  as terminal-agnostic alternatives, since macOS Terminal doesn't send
+  Ctrl+arrow), `r` check-now, `l` collapse/expand the debug log, `q` quit.
+- The ENDPOINTS table is an `EndpointTable` (a `DataTable` subclass) whose
+  priority `enter` binding opens the edit popup for the selected row, because a
+  plain `DataTable` consumes Enter for cursor selection and never bubbles it.
 - Three tables: endpoints (name/status/lat/models/caps/load),
   models (model/endpoints/caps/sel), access (time/ep/requested/served/action/
   st/dur/note). Refreshed every 2s via `set_interval(2.0, ...)`.

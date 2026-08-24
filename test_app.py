@@ -99,6 +99,14 @@ async def main():
         print("PASS edit modal opens in edit mode for", test_app.screen.ep.name)
         await pilot.press("escape")
         await pilot.pause(0.2)
+        # Enter must also open the edit popup (EndpointTable priority binding)
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert isinstance(test_app.screen, AddEditModal), type(test_app.screen).__name__
+        assert test_app.screen.mode == "edit"
+        print("PASS enter opens edit popup for", test_app.screen.ep.name)
+        await pilot.press("escape")
+        await pilot.pause(0.2)
         # delete now opens a ConfirmModal instead of "select an endpoint first"
         await pilot.press("d")
         await pilot.pause(0.2)
@@ -108,17 +116,22 @@ async def main():
         await pilot.press("escape")
         await pilot.pause(0.2)
 
-        # ---- model select modal (regression: no VisualError on OptionList) ----
+        # ---- model select modal (arrow-key selection, focus on option list) ----
         await pilot.press("m")
         await pilot.pause(0.3)
         assert isinstance(test_app.screen, ModelSelectModal), type(test_app.screen).__name__
         ol = test_app.screen.query_one("#f-models")
         assert ol.option_count >= 1
+        # default interaction is navigation via arrow keys -> option list focused
+        assert test_app.focused is ol, f"focused widget is not the option list: {test_app.focused}"
         ol.highlighted = 0
+        await pilot.press("down")
+        await pilot.pause(0.2)
+        assert ol.highlighted == 1, ol.highlighted
         await pilot.press("enter")
         await pilot.pause(0.3)
-        assert reg.default_model == "model-alpha", reg.default_model
-        print("PASS model select sets default model without crash:", reg.default_model)
+        assert reg.default_model == "model-beta", reg.default_model
+        print("PASS model select via arrow keys picks 2nd model:", reg.default_model)
         await pilot.press("escape")
         await pilot.pause(0.2)
 
@@ -135,6 +148,22 @@ async def main():
         after = test_app._cursor_key(mt)
         assert after == "model-beta", f"cursor jumped: {before} -> {after}"
         print("PASS models-table cursor preserved across refresh:", after)
+
+        # ---- k/j reorder (regression: Registry.move was a no-op) ----
+        et.focus()
+        await pilot.pause(0.1)
+        await pilot.press("down")     # select second endpoint
+        await pilot.pause(0.1)
+        await pilot.press("k")        # move it up
+        await pilot.pause(0.2)
+        names = [e.name for e in reg.ordered()]
+        assert names[0] == "spark", names
+        print("PASS reorder up via k:", names)
+        await pilot.press("j")        # move it back down
+        await pilot.pause(0.2)
+        names = [e.name for e in reg.ordered()]
+        assert names[0] == "gold", names
+        print("PASS reorder down via j:", names)
 
         # ---- log panel: usable height (multi-line) ----
         lw_h = test_app.query_one("#log-widget").size.height
