@@ -125,13 +125,22 @@ async def main():
         from textual.screen import ModalScreen
         assert isinstance(test_app.screen, ModalScreen), type(test_app.screen).__name__
         print("PASS delete confirmed via modal (no 'select an endpoint first')")
-        # a real "No" button cancels the delete and leaves the endpoint intact
+        # ConfirmModal is keyboard-only with no buttons; n cancels the delete
         count_before = len(reg.ordered())
-        await pilot.click("#confirm-no")
+        await pilot.press("n")
         await pilot.pause(0.2)
         assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
-        assert len(reg.ordered()) == count_before, "No button should cancel the delete"
-        print("PASS click No cancels delete, endpoint kept")
+        assert len(reg.ordered()) == count_before, "n should cancel the delete"
+        print("PASS n cancels delete, endpoint kept")
+        # 'y' confirms the delete
+        await pilot.press("x")
+        await pilot.pause(0.2)
+        assert isinstance(test_app.screen, ConfirmModal), type(test_app.screen).__name__
+        await pilot.press("y")
+        await pilot.pause(0.3)
+        assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
+        assert len(reg.ordered()) == count_before - 1, "y should confirm the delete"
+        print("PASS y confirms delete: endpoint removed")
 
         # ---- model select modal (arrow-key selection, focus on option list) ----
         await pilot.press("m")
@@ -166,38 +175,48 @@ async def main():
         assert after == "model-beta", f"cursor jumped: {before} -> {after}"
         print("PASS models-table cursor preserved across refresh:", after)
 
-        # ---- k/j reorder (regression: Registry.move was a no-op) ----
-        et.focus()
-        await pilot.pause(0.1)
-        await pilot.press("down")     # select second endpoint
-        await pilot.pause(0.1)
-        await pilot.press("w")        # move it up
-        await pilot.pause(0.2)
+        # ---- reorder regression (Registry.move still works directly; the
+        # w/s keys were removed in favour of cursor-only navigation, so the
+        # ordering method itself is exercised rather than a keypress) ----
+        _names = [e.name for e in reg.ordered()]
+        _first, _second = _names[0], _names[1]
+        reg.move(reg.ordered()[1].id, -1)
         names = [e.name for e in reg.ordered()]
-        assert names[0] == "spark", names
-        print("PASS reorder up via w:", names)
-        await pilot.press("s")        # move it back down
-        await pilot.pause(0.2)
+        assert names[0] == _second and names[1] == _first, names
+        print("PASS Registry.move reorders up:", names)
+        reg.move(reg.ordered()[0].id, 1)
         names = [e.name for e in reg.ordered()]
-        assert names[0] == "gold", names
-        print("PASS reorder down via s:", names)
+        assert names[0] == _first and names[1] == _second, names
+        print("PASS Registry.move reorders down:", names)
 
-        # ---- window navigation via a/d (game-style, real windows only) ----
+        # ---- window navigation via cursor keys (real windows only) ----
         et.focus()
         await pilot.pause(0.1)
         assert test_app.focused is et
-        await pilot.press("d")
+        await pilot.press("right")
         await pilot.pause(0.2)
         assert test_app.focused is test_app.query_one("#models-table"), test_app.focused
-        print("PASS d moves focus to next window: MODELS")
-        await pilot.press("d")
+        print("PASS right moves focus to next window: MODELS")
+        await pilot.press("right")
         await pilot.pause(0.2)
         assert test_app.focused is test_app.query_one("#access-table"), test_app.focused
-        print("PASS d moves focus to next window: ACCESS")
-        await pilot.press("a")
+        print("PASS right moves focus to next window: ACCESS")
+        await pilot.press("left")
         await pilot.pause(0.2)
         assert test_app.focused is test_app.query_one("#models-table"), test_app.focused
-        print("PASS a moves focus to previous window")
+        print("PASS left moves focus to previous window")
+
+        # ---- column headings are right-aligned to match right-aligned data
+        # (the header label and the first data cell share the same width) ----
+        et = test_app.query_one("#endpoints-table")
+        cols = list(et.ordered_columns)
+        rk0 = list(et.rows)[0]
+        cells0 = list(et.get_row(rk0))
+        for i in range(1, len(cols)):
+            hl = len(cols[i].label.plain)
+            dl = len(cells0[i].plain)
+            assert hl == dl, f"heading/data right edge mismatch in col {i}: {hl} vs {dl}"
+        print("PASS column headings right-aligned to match data")
 
         # ---- log panel: usable height (multi-line) ----
         lw_h = test_app.query_one("#log-widget").size.height
@@ -282,20 +301,18 @@ async def main():
         assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
         print("PASS escape closes ChatModal")
 
-        # ---- quit approval (feature: q defaults to No) ----
+        # ---- quit approval (keyboard-only, no buttons; Enter = No) ----
         await pilot.press("q")
         await pilot.pause(0.3)
         assert isinstance(test_app.screen, ConfirmModal), type(test_app.screen).__name__
         cm = test_app.screen
-        assert cm.default_focus == "no", cm.default_focus
-        confirm_no = cm.query_one("#confirm-no")
-        assert test_app.focused is confirm_no, f"q should focus No, got {test_app.focused}"
-        # Enter activates the default-focused No -> app must keep running
+        assert not cm.query("Button"), "confirm popup should have no buttons"
+        # Enter means no -> app must keep running
         await pilot.press("enter")
         await pilot.pause(0.3)
         assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
         assert getattr(test_app, "_exit", False) is False
-        print("PASS q asks for confirmation, Enter on default No keeps app alive")
+        print("PASS q asks for confirmation, Enter = no keeps app alive (no buttons)")
         # y confirms -> app exits
         await pilot.press("q")
         await pilot.pause(0.3)

@@ -49,13 +49,17 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## Keys (TUI)
 
+Navigation uses the **cursor keys only**, and the same set of keys applies in
+every window (ENDPOINTS / MODELS / STATS-ACCESS / DEBUG LOG). ↑/↓ move the
+selection, ←/→ switch windows. All four windows share one identical legend.
+
 | Key         | Action                        |
 |-------------|-------------------------------|
-| `a` / `d`   | previous / next window        |
-| `w` / `s`   | move selected up / down       |
+| `←` / `→`   | previous / next window        |
+| `↑` / `↓`   | move selection up / down      |
 | `n`         | add endpoint                  |
-| `e` / `↵`   | edit / rename selected        |
-| `⇧D` / `x`  | delete selected               |
+| `e`         | edit / rename selected        |
+| `x`         | delete selected               |
 | `m`         | set default model             |
 | `c`         | open chat window              |
 | `space`     | enable / disable selected     |
@@ -63,17 +67,15 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `l`         | collapse / expand debug log   |
 | `q`         | quit (asks for confirmation)  |
 
-WASD-style navigation: `a`/`d` cycle focus between the windows (ENDPOINTS,
-MODELS, STATS/ACCESS, DEBUG LOG), and `w`/`s` reorder the selected endpoint
-up/down. In the model picker (`m`), use the ↑/↓ arrow keys to select a model —
-typing a name in the field is optional. macOS Terminal doesn't transmit
-Ctrl+arrows, so `w`/`s` (not Ctrl+↑/↓) are the reliable reorder keys here;
-Ctrl+↑/↓ remain as an alternative where the terminal supports them.
+Enter also edits the selected endpoint, but that's intuitive so it's kept off
+the legend. Confirmation popups (delete and quit) are keyboard-only — no
+buttons: `y` = yes, `n` / `enter` / `esc` = no, so `enter` on a popup never
+triggers the destructive/quit action by accident.
 
 `c` opens a small chat window for quick chit-chat that talks to the LLM through
 the local proxy (so traffic is routed/fallbacked and appears in the access
-table). The `q` quit key asks "Quit llmodem?" and **defaults to No** — a stray
-`q` won't tear the app down; confirm with `y` / the Yes button.
+table). The `q` quit key asks "Quit llmodem?" and a stray `q` (or `enter`) won't
+tear the app down; confirm with `y`.
 
 ## Config
 

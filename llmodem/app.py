@@ -19,7 +19,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
 from textual.widgets import (Header, Footer, DataTable, Static, Input, Select,
-                             Label, OptionList, Log, Button)
+                             Label, OptionList, Log)
 from textual.screen import ModalScreen
 from rich.text import Text
 
@@ -70,22 +70,21 @@ def _cell_text(cell) -> "Text":
     return cell if isinstance(cell, Text) else Text(str(cell))
 
 
-def _right_justify(rows: "list[list]") -> "list[list]":
+def _right_justify(rows: "list[list]", widths: "list[int] | None" = None) -> "list[list]":
     """Right-align every column except the first in each row.
 
     Textual's DataTable has no per-column justification in this version, so we
-    pad each non-first cell with leading spaces up to the widest cell in its
-    column. The first column is left untouched (stays left-aligned).
+    pad each non-first cell with leading spaces up to the given column width
+    (computed from the data when `widths` is omitted). The first column is left
+    untouched (stays left-aligned).
     """
     if not rows:
         return rows
     ncols = len(rows[0])
     if ncols < 2:
         return rows
-    widths = [0] * ncols
-    for r in rows:
-        for i in range(1, ncols):
-            widths[i] = max(widths[i], cell_len(_cell_text(r[i]).plain))
+    if widths is None:
+        widths = _col_widths(rows)
     out: "list[list]" = []
     for r in rows:
         nr = list(r)
@@ -96,6 +95,18 @@ def _right_justify(rows: "list[list]") -> "list[list]":
                 nr[i] = Text(" " * pad) + raw
         out.append(nr)
     return out
+
+
+def _col_widths(rows: "list[list]") -> "list[int]":
+    """Per-column visual widths (all but the first column)."""
+    if not rows:
+        return []
+    ncols = len(rows[0])
+    widths = [0] * ncols
+    for r in rows:
+        for i in range(1, ncols):
+            widths[i] = max(widths[i], cell_len(_cell_text(r[i]).plain))
+    return widths
 
 
 
@@ -186,37 +197,28 @@ class AddEditModal(ModalScreen[Optional[dict]]):
 
 
 class ConfirmModal(ModalScreen[bool]):
-    BINDINGS = [Binding("y", "yes", "Yes"), Binding("escape", "no", "No"),
-                Binding("n", "no", "No")]
+    """Keyboard-only confirmation. No buttons.
 
-    def __init__(self, message: str, *, default_focus: str = "yes", **kw) -> None:
+    `y` = yes, `n` / `enter` / `esc` = no. Enter is deliberately routed to *no*
+    so a stray Enter never triggers the destructive/quit action.
+    """
+
+    BINDINGS = [Binding("y", "yes", "Yes"),
+                Binding("n", "no", "No"),
+                Binding("enter", "no", "No"),
+                Binding("escape", "no", "No")]
+
+    def __init__(self, message: str, **kw) -> None:
         super().__init__(**kw)
         self.message = message
-        self.default_focus = default_focus  # "yes" | "no"
 
     def compose(self) -> ComposeResult:
         yield Container(
             Label(self.message),
-            Horizontal(
-                Button("Yes", id="confirm-yes", variant="success"),
-                Button("No", id="confirm-no", variant="warning"),
-            ),
-            Static("[dim]y / n / esc[/dim]", classes="modal-foot"),
+            Static("[b]y[/b] = yes    [b]n[/b] / [b]enter[/b] / [b]esc[/b] = no",
+                   classes="modal-foot"),
             classes="modal confirm",
         )
-
-    def on_mount(self) -> None:
-        btn_id = "confirm-yes" if self.default_focus == "yes" else "confirm-no"
-        try:
-            self.query_one(f"#{btn_id}", Button).focus()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "confirm-yes":
-            self.dismiss(True)
-        elif event.button.id == "confirm-no":
-            self.dismiss(False)
 
     def action_yes(self) -> None:
         self.dismiss(True)
@@ -358,7 +360,9 @@ class EndpointTable(DataTable):
     """
 
     BINDINGS = DataTable.BINDINGS + [
-        Binding("enter", "edit_endpoint", "Edit selected", priority=True),
+        # Enter-to-edit is intentionally kept off the legend — it's intuitive.
+        # All windows therefore share an identical legend.
+        Binding("enter", "edit_endpoint", "Edit selected", priority=True, show=False),
     ]
 
     def action_edit_endpoint(self) -> None:
@@ -400,18 +404,16 @@ class LlmodemApp(App):
     """
 
     BINDINGS = [
-        Binding("a", "focus_window_prev", "window \u2190"),
-        Binding("d", "focus_window_next", "window \u2192"),
+        # Cursor-key-only navigation, uniform across every window: ←/→ switch
+        # window, ↑/↓ move the selection (handled natively by DataTable). These
+        # are priority so they preempt DataTable's own horizontal scrolling —
+        # consistency across windows matters more here. macOS Terminal doesn't
+        # transmit Ctrl+arrows, and the game-style WASD keys were dropped.
+        Binding("left", "focus_window_prev", "window ←", priority=True),
+        Binding("right", "focus_window_next", "window →", priority=True),
         Binding("n", "add", "add endpoint"),
         Binding("e", "edit", "edit"),
         Binding("space", "toggle", "enable/disable"),
-        # WASD-style: w/s reorder endpoints up/down. macOS Terminal doesn't
-        # transmit Ctrl+arrows, so k/j are dropped in favour of w/s.
-        Binding("w", "move_up", "order \u2191"),
-        Binding("s", "move_down", "order \u2193"),
-        Binding("ctrl+up", "move_up", "order \u2191"),
-        Binding("ctrl+down", "move_down", "order \u2193"),
-        Binding("shift+d", "del", "delete"),
         Binding("x", "del", "delete"),
         Binding("m", "default_model", "default model"),
         Binding("c", "chat", "chat"),
@@ -432,6 +434,7 @@ class LlmodemApp(App):
         self._endpoints_cols = ["name", "status", "lat", "models", "caps", "load"]
         self._models_cols = ["model", "endpoints", "caps", "sel"]
         self._access_cols = ["time", "ep", "requested", "served", "action", "st", "dur", "note"]
+        self._table_cols: dict[str, list[str]] = {}
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -491,9 +494,41 @@ class LlmodemApp(App):
 
     def _setup_table(self, selector: str, columns: list[str]) -> None:
         tbl = self.query_one(selector, DataTable)
+        self._table_cols[selector] = list(columns)
         tbl.clear(columns=True)
         for c in columns:
             tbl.add_column(c.upper(), key=c)
+
+    def _align_headers(self, tbl: DataTable, selector: str, widths: list[int]) -> None:
+        """Right-align all column headings except the first to match the data.
+
+        DataTable exposes no column justification, so the header label (a Text
+        rendered verbatim) is left-padded up to the column's content width. The
+        first column stays left-aligned, as does its heading.
+        """
+        base = self._table_cols.get(selector) or []
+        cols = list(tbl.ordered_columns)
+        for i in range(1, len(cols)):
+            if i >= len(base):
+                break
+            heading = base[i].upper()
+            w = widths[i] if i < len(widths) else cell_len(heading)
+            pad = w - cell_len(heading)
+            cols[i].label = Text(" " * max(pad, 0)) + Text(heading)
+
+    def _target_widths(self, selector: str, rows: "list[list]") -> "list[int]":
+        """Per-column right-justify targets, including the header width.
+
+        Both data cells and the heading must pad to the *same* width so their
+        right edges line up. That width is the larger of the widest data cell
+        and the heading itself.
+        """
+        widths = _col_widths(rows)
+        base = self._table_cols.get(selector) or []
+        for i in range(1, len(widths)):
+            if i < len(base):
+                widths[i] = max(widths[i], cell_len(base[i].upper()))
+        return widths
 
     # ---- refresh ----
     def _refresh_all(self) -> None:
@@ -542,9 +577,11 @@ class LlmodemApp(App):
                 Text(",".join(sorted(ep.capabilities.keys())) or "—", style="dim"),
                 self._load_text(ep),
             ])
-        rows = _right_justify(rows)
+        widths = self._target_widths("#endpoints-table", rows)
+        rows = _right_justify(rows, widths)
         for ep, cells in zip(self.reg.ordered(), rows):
             tbl.add_row(*cells, key=ep.id)
+        self._align_headers(tbl, "#endpoints-table", widths)
         if sel_key:
             try:
                 tbl.move_cursor(row=tbl.get_row_index(sel_key))
@@ -591,9 +628,11 @@ class LlmodemApp(App):
             rows.append([Text(m), Text(",".join(eps), style="dim"),
                          Text(caps, style="dim"), Text(sel, style="bold yellow")])
             ids.append(m)
-        rows = _right_justify(rows)
+        widths = self._target_widths("#models-table", rows)
+        rows = _right_justify(rows, widths)
         for m, cells in zip(ids, rows):
             tbl.add_row(*cells, key=m)
+        self._align_headers(tbl, "#models-table", widths)
         # preserve the cursor across the refresh, else it would snap back to
         # the first model on every 2s update
         if sel_key:
@@ -768,9 +807,9 @@ class LlmodemApp(App):
             if ok:
                 self.exit()
 
-        # Quit confirmation defaults to *No* so a stray press of q won't tear
-        # the app down; the user must explicitly confirm Yes (or press y).
-        self.push_screen(ConfirmModal("Quit llmodem?", default_focus="no"), _done)
+        # Quit confirmation is keyboard-only and defaults to *No* (Enter = no),
+        # so a stray q won't tear the app down; confirm with y.
+        self.push_screen(ConfirmModal("Quit llmodem?"), _done)
 
 
 def main() -> None:

@@ -227,9 +227,9 @@ roles; this is the largest file (~460 loc).
   Add/edit form: URL input with **live normalisation preview** (auto-fills the
   name field from host for `add` mode), name, API key (masked), Prometheus
   scrape toggle. Enter submits, Esc cancels.
-- `ConfirmModal(message, *, default_focus="yes"|"no")` → `bool`. Yes `y` / no
-  `Esc|n`. `default_focus` controls which button is focused on open (delete
-  defaults to `yes`; the quit confirmation passes `"no"`).
+- `ConfirmModal(message)` → `bool`. **Keyboard-only — no buttons**: `y` = yes,
+  `n` / `enter` / `esc` = no. Enter is deliberately routed to *no* so a stray
+  Enter never triggers the destructive/quit action.
 - `ModelSelectModal(registry)` → `Optional[str]`. Pick/set the default model
   from the union of discovered models (or type a custom id). The option list is
   focused on open so ↑/↓ arrow keys drive selection by default; the text field
@@ -242,13 +242,14 @@ roles; this is the largest file (~460 loc).
   `httpx.AsyncClient` worker (120s timeout).
 
 ### `class LlmodemApp(App)`
-- Binds keys (WASD-style): `a`/`d` cycle focus between the real windows
-  (ENDPOINTS/MODELS/STATS-ACCESS/DEBUG LOG, via `_focus_window`), `n` add,
-  `e`/`enter` edit, `space` toggle enable/disable, `w`/`s` move selected up/down
-  (reorder; Ctrl+↑/↓ kept as an alternative where supported), `⇧D`/`x` delete,
-  `m` default model, `c` chat window, `r` check-now, `l` collapse/expand the
-  debug log, `q` quit (opens a confirmation that **defaults to No**, so a stray
-  `q` won't exit; confirm with `y`/Yes).
+- Binds a **uniform, cursor-only** keymap shared by every window: `←`/`→`
+  switch window (intentionally `priority`, so DataTable's own horizontal
+  scrolling is preempted — consistency across windows wins), `↑`/`↓` move the
+  selection (native), `n` add, `e` edit, `space` toggle enable/disable, `x`
+  delete, `m` default model, `c` chat window, `r` check-now, `l`
+  collapse/expand the debug log, `q` quit. The game-style `a`/`d`/`w`/`s` and
+  `⇧D` delete alias were removed; the WASD-style reorder keys are gone, so
+  reordering is only available via `Registry.move()` (kept as a no-key API).
 - The ENDPOINTS table is an `EndpointTable` (a `DataTable` subclass) whose
   priority `enter` binding opens the edit popup for the selected row, because a
   plain `DataTable` consumes Enter for cursor selection and never bubbles it.
