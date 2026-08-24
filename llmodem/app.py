@@ -12,6 +12,8 @@ import threading
 from collections import deque
 from typing import Optional
 
+from rich.cells import cell_len
+
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
@@ -60,6 +62,39 @@ class TuiLogHandler(logging.Handler):
 def _drain_log_buffer() -> "list[str]":
     with _log_lock:
         return list(_log_buffer)
+
+
+def _cell_text(cell) -> "Text":
+    """Coerce a cell to a styled Text (used for width/alignment)."""
+    return cell if isinstance(cell, Text) else Text(str(cell))
+
+
+def _right_justify(rows: "list[list]") -> "list[list]":
+    """Right-align every column except the first in each row.
+
+    Textual's DataTable has no per-column justification in this version, so we
+    pad each non-first cell with leading spaces up to the widest cell in its
+    column. The first column is left untouched (stays left-aligned).
+    """
+    if not rows:
+        return rows
+    ncols = len(rows[0])
+    if ncols < 2:
+        return rows
+    widths = [0] * ncols
+    for r in rows:
+        for i in range(1, ncols):
+            widths[i] = max(widths[i], cell_len(_cell_text(r[i]).plain))
+    out: "list[list]" = []
+    for r in rows:
+        nr = list(r)
+        for i in range(1, ncols):
+            raw = _cell_text(r[i])
+            pad = widths[i] - cell_len(raw.plain)
+            if pad > 0:
+                nr[i] = Text(" " * pad) + raw
+        out.append(nr)
+    return out
 
 
 
@@ -395,8 +430,9 @@ class LlmodemApp(App):
         tbl = self.query_one("#endpoints-table", DataTable)
         sel_key = self._cursor_key(tbl)
         tbl.clear()
+        rows = []
         for ep in self.reg.ordered():
-            tbl.add_row(
+            rows.append([
                 Text(f"{ep.name}", style="bold"),
                 self._status_text(ep),
                 Text(f"{ep.latency_ms:.0f}ms" if ep.latency_ms is not None else "—",
@@ -404,8 +440,10 @@ class LlmodemApp(App):
                 Text(str(len(ep.models))),
                 Text(",".join(sorted(ep.capabilities.keys())) or "—", style="dim"),
                 self._load_text(ep),
-                key=ep.id,
-            )
+            ])
+        rows = _right_justify(rows)
+        for ep, cells in zip(self.reg.ordered(), rows):
+            tbl.add_row(*cells, key=ep.id)
         if sel_key:
             try:
                 tbl.move_cursor(row=tbl.get_row_index(sel_key))
@@ -445,12 +483,16 @@ class LlmodemApp(App):
         sel_key = self._cursor_key(tbl)
         tbl.clear()
         all_models = self.reg.all_models()
+        rows, ids = [], []
         for m, eps in sorted(all_models.items())[:300]:
             caps = ",".join(sorted(self._caps_for(m))) or "—"
             sel = "★" if m == self.reg.default_model else ""
-            tbl.add_row(Text(m), Text(",".join(eps), style="dim"),
-                        Text(caps, style="dim"), Text(sel, style="bold yellow"),
-                        key=m)
+            rows.append([Text(m), Text(",".join(eps), style="dim"),
+                         Text(caps, style="dim"), Text(sel, style="bold yellow")])
+            ids.append(m)
+        rows = _right_justify(rows)
+        for m, cells in zip(ids, rows):
+            tbl.add_row(*cells, key=m)
         # preserve the cursor across the refresh, else it would snap back to
         # the first model on every 2s update
         if sel_key:

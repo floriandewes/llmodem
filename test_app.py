@@ -43,6 +43,18 @@ class TestApp(LlmodemApp):
 
 
 async def main():
+    # unit check: non-first columns are right-justified, first column untouched
+    from llmodem.app import _right_justify
+    from rich.text import Text as _TXur
+    _rr = _right_justify([
+        [_TXur("first"), _TXur("x"),   _TXur("ppp")],
+        [_TXur("last"),  _TXur("yyyy"), _TXur("q")],
+    ])
+    assert _rr[0][1].plain == "   x", _rr[0][1].plain
+    assert _rr[1][2].plain == "  q", _rr[1][2].plain
+    assert _rr[0][0].plain == "first", _rr[0][0].plain
+    print("PASS _right_justify pads all but first column")
+
     test_app = TestApp(reg)
     async with test_app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
