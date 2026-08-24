@@ -1,0 +1,120 @@
+"""Headless TUI smoke test using Textual's Pilot harness.
+
+Verifies the app composes, the endpoint table populates from a temp registry,
+and the add-endpoint modal opens with working URL autocomplete preview.
+Run: .venv/bin/python test_app.py
+"""
+import asyncio
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+tmp = Path(__file__).resolve().parent / ".test-config.json"
+if tmp.exists():
+    tmp.unlink()
+
+from llmodem.endpoints import Registry  # noqa: E402
+from llmodem.stats import Stats  # noqa: E402
+from llmodem.checker import Checker  # noqa: E402
+from llmodem.proxy import Proxy  # noqa: E402
+
+# We reuse the real LlmodemApp but need a temp registry + proxy port.
+# Build the app object manually (bypass __init__ config path) by constructing
+# the registry first with a temp path and low proxy port.
+from llmodem import app as appmod
+from llmodem.app import LlmodemApp, AddEditModal
+from rich.text import Text as _T
+
+reg = Registry(path=tmp)
+reg.fallback_policy = "highest"
+reg.proxy_host = "127.0.0.1"
+reg.proxy_port = 18001
+reg.add("gold", "http://127.0.0.1:10001/v1")
+reg.add("spark", "http://127.0.0.1:10002/v1")
+reg.default_model = "model-alpha"
+
+
+class TestApp(LlmodemApp):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+
+
+async def main():
+    test_app = TestApp(reg)
+    async with test_app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        await pilot.pause(0.2)
+        # endpoints table should list the two seeded endpoints
+        et = test_app.query_one("#endpoints-table")
+        assert et.row_count == 2, f"row_count={et.row_count}"
+        print("PASS endpoints table has", et.row_count, "rows")
+
+        # static label (placeholder) — verify sub_title mentions proxy
+        assert "18001" in test_app.sub_title, test_app.sub_title
+        print("PASS subtitle has proxy:", test_app.sub_title)
+
+        # open Add modal
+        await pilot.press("a")
+        await pilot.pause(0.2)
+        modal = test_app.screen
+        assert isinstance(modal, AddEditModal), f"screen is {type(modal)}"
+        print("PASS add modal opened:", type(test_app.screen).__name__)
+
+        url_in = modal.query_one("#f-url")
+        preview = modal.query_one("#f-preview")
+        # type a bare host:port and check autocomplete preview updates
+        url_in.value = "10.20.30.40:7777"  # setting value fires Input.Changed
+        await pilot.pause(0.2)
+        text = preview.render()
+        pln = text.plain if isinstance(text, _T) else str(text)
+        assert "10.20.30.40:7777/v1" in pln, pln
+
+        # submit the form
+        url_in.value = "10.20.30.40:7777"
+        name = modal.query_one("#f-name")
+        name.value = "temp-new"
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        et = test_app.query_one("#endpoints-table")
+        print("PASS after submit row_count:", et.row_count)
+        assert et.row_count == 3
+        names = [ep.name for ep in reg.ordered()]
+        assert "temp-new" in names, names
+        print("PASS endpoint added to registry:", names)
+
+        # ---- log panel: capture, display, collapse, re-expand ----
+        import logging as _logging
+        from llmodem.app import TuiLogHandler
+        _lh = TuiLogHandler()
+        _lh.setFormatter(_logging.Formatter("%(levelname)s %(message)s"))
+        _lg = _logging.getLogger("llmodem.test-log")
+        _lg.setLevel(_logging.INFO)
+        _lg.addHandler(_lh)
+        _lg.info("hello-log-panel")
+        test_app._refresh_logs()
+        lw = test_app.query_one("#log-widget")
+        assert any("hello-log-panel" in ln for ln in lw.lines), lw.lines
+        print("PASS log panel received captured log")
+
+        panel = test_app.query_one("#log-panel")
+        assert not panel.has_class("collapsed"), "panel should start expanded"
+        hint = lambda: test_app.query_one("#log-toggle-hint").render().plain  # noqa: E731
+        assert "collapse" in hint(), hint()
+        await pilot.press("l")
+        await pilot.pause(0.2)
+        assert panel.has_class("collapsed"), "panel not collapsed after 'l'"
+        assert "expand" in hint(), hint()
+        print("PASS log panel collapsed on 'l'")
+        await pilot.press("l")
+        await pilot.pause(0.2)
+        assert not panel.has_class("collapsed"), "panel not re-expanded after second 'l'"
+        assert "collapse" in hint(), hint()
+        print("PASS log panel re-expanded on second 'l'")
+
+    if tmp.exists():
+        tmp.unlink()
+    print("\nTUI smoke tests passed")
+
+
+asyncio.run(main())

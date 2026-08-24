@@ -1,0 +1,542 @@
+"""llmodem Textual TUI — foreground control surface.
+
+Binds the Registry, Checker, Proxy and Stats together. Provides menus to
+add/remove/rename endpoints, reorder, pick a default model, plus live status
+and a stats/access panel.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections import deque
+from typing import Optional
+
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
+from textual.widgets import (Header, Footer, DataTable, Static, Input, Select,
+                             Label, OptionList, Log)
+from textual.screen import ModalScreen
+from rich.text import Text
+
+from .endpoints import Registry, Endpoint, normalize_url
+from .stats import Stats
+from .checker import Checker
+from .proxy import Proxy
+
+log = logging.getLogger("llmodem.tui")
+
+# ---------------------------------------------------------------------------
+# Log capture for the in-TUI debug panel
+# ---------------------------------------------------------------------------
+# Bounded buffer + a logging.Handler that redirects captured log records into
+# the collapsible bottom window instead of (only) printing them to the
+# terminal, which would otherwise overlay the TUI's top of screen.
+_LOG_BUFFER_MAX = 500
+_log_buffer: "deque[str]" = deque(maxlen=_LOG_BUFFER_MAX)
+_log_lock = threading.Lock()
+
+
+class TuiLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+        except Exception:  # noqa: BLE001
+            return
+        with _log_lock:
+            _log_buffer.append(msg)
+
+
+def _drain_log_buffer() -> "list[str]":
+    with _log_lock:
+        return list(_log_buffer)
+
+
+
+# ---------------------------------------------------------------------------
+# Modals
+# ---------------------------------------------------------------------------
+
+class AddEditModal(ModalScreen[Optional[dict]]):
+    """Add or edit an endpoint. mode: 'add' | 'edit'."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, registry: Registry, mode: str,
+                 endpoint: Optional[Endpoint] = None, **kw) -> None:
+        super().__init__(**kw)
+        self.reg = registry
+        self.mode = mode
+        self.ep = endpoint
+        self._submitted = False
+
+    def compose(self) -> ComposeResult:
+        title = "Add endpoint" if self.mode == "add" else f"Edit: {self.ep.name}"
+        url = self.ep.base_url if self.ep else ""
+        name = self.ep.name if self.ep else ""
+        key = self.ep.api_key if self.ep else ""
+        yield Container(
+            Label(title, classes="modal-title"),
+            Label("URL (e.g. 10.10.1.11:8000 — /v1 added automatically)"),
+            Input(url, placeholder="host:port or url", id="f-url"),
+            Static("", id="f-preview", classes="preview"),
+            Label("Name (optional; defaults to host)"),
+            Input(name, placeholder="endpoint name", id="f-name"),
+            Label("API key (optional)"),
+            Input(key, password=True, id="f-key"),
+            Select(
+                [("scrape /metrics on", True), ("scrape /metrics off", False)],
+                value=bool(self.ep.extra.get("scrape_metrics", True)) if self.ep else True,
+                id="f-metrics", prompt="Prometheus /metrics",
+            ),
+            Horizontal(
+                Static("", classes="spacer"),
+                Static("[b]Enter[/b] save    [dim]Esc[/dim] cancel", id="f-hint"),
+                classes="modal-foot",
+            ),
+            classes="modal",
+        )
+
+    def on_mount(self) -> None:
+        self.query_one("#f-url", Input).focus()
+        self.query_one("#f-url", Input).cursor_position = len(self.query_one("#f-url", Input).value)
+
+    def on_input_changed(self, ev: Input.Changed) -> None:
+        if ev.input.id == "f-url":
+            self._preview()
+
+    def _preview(self) -> None:
+        inp = self.query_one("#f-url", Input).value
+        preview = self.query_one("#f-preview", Static)
+        name_inp = self.query_one("#f-name", Input)
+        try:
+            norm = normalize_url(inp)
+            preview.update(f"[dim]{norm}[/dim]")
+            if self.mode == "add" and not name_inp.value and "//" in norm:
+                host = norm.split("//")[1].split(":")[0]
+                name_inp.value = host
+        except ValueError as e:
+            preview.update(f"[red]{e}[/red]")
+
+    def on_input_submitted(self, ev: Input.Submitted) -> None:
+        if ev.input.id in ("f-url", "f-name", "f-key"):
+            self._try_save()
+
+    def _try_save(self, *_):
+        try:
+            url = normalize_url(self.query_one("#f-url", Input).value)
+        except ValueError as e:
+            self.query_one("#f-preview", Static).update(f"[red]{e}[/red]")
+            return
+        name = self.query_one("#f-name", Input).value.strip()
+        key = self.query_one("#f-key", Input).value
+        scrape = self.query_one("#f-metrics", Select).value
+        self._submitted = True
+        self.dismiss({"url": url, "name": name or url.split("//")[1].split(":")[0],
+                      "api_key": key, "scrape_metrics": bool(scrape)})
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ConfirmModal(ModalScreen[bool]):
+    BINDINGS = [Binding("y", "yes", "Yes"), Binding("escape", "no", "No"),
+                Binding("n", "no", "No")]
+
+    def __init__(self, message: str, **kw) -> None:
+        super().__init__(**kw)
+        self.message = message
+
+    def compose(self) -> ComposeResult:
+        yield Container(
+            Label(self.message),
+            Horizontal(Static("[b]y[/b] yes", classes="modal-btn"),
+                      Static("[dim]esc / n[/dim] no", classes="modal-btn")),
+            classes="modal confirm",
+        )
+
+    def action_yes(self) -> None:
+        self.dismiss(True)
+
+    def action_no(self) -> None:
+        self.dismiss(False)
+
+
+class ModelSelectModal(ModalScreen[Optional[str]]):
+    """Pick the default model from the union of available models."""
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, registry: Registry, **kw) -> None:
+        super().__init__(**kw)
+        self.reg = registry
+
+    def compose(self) -> ComposeResult:
+        options = []
+        for m, eps in sorted(self.reg.all_models().items()):
+            options.append((f"{m}  [dim]({', '.join(eps)})[/dim]", m))
+        yield Container(
+            Label("Select default model (or type one)"),
+            Input(placeholder="type a model id to override / filter the list", id="f-model"),
+            OptionList(*options, id="f-models"),
+            Static("[b]Enter[/b] select    [dim]Esc[/dim] cancel", classes="modal-foot"),
+            classes="modal select-modal",
+        )
+
+    def on_mount(self) -> None:
+        ol = self.query_one("#f-models", OptionList)
+        if ol.option_count:
+            ol.highlighted = 0
+
+    def on_input_submitted(self, ev: Input.Submitted) -> None:
+        v = ev.input.value.strip()
+        if v:
+            self.dismiss(v)
+
+    def on_option_list_option_selected(self, ev) -> None:  # noqa: ANN001
+        self.dismiss(ev.option.value)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+# ---------------------------------------------------------------------------
+# Main App
+# ---------------------------------------------------------------------------
+
+class LlmodemApp(App):
+    TITLE = "llmodem — endpoint switch"
+    CSS = """
+    Screen { background: #171717; }
+    #root { height: 1fr; }
+    #body { height: 1fr; }
+    #left { width: 62%; }
+    #right { width: 38%; border-left: solid #2a2a2a; }
+    #endpoints { height: 55%; border: round #3a3a3a; }
+    #models { height: 45%; border: round #3a3a3a; }
+    #access { height: 100%; border: round #3a3a3a; }
+    DataTable { height: 1fr; }
+    Label.section-title { background: #222; color: #9aa; padding: 0 1; text-style: bold; }
+    #log-panel { height: 30%; border: round #3a3a3a; margin-top: 1; }
+    #log-widget { height: 1fr; }
+    .log-bar { height: 1; }
+    .log-hint { color: $text-muted; padding: 0 1; }
+    #log-panel.collapsed { height: 1; border: none; margin-top: 0; }
+    #log-panel.collapsed #log-widget { display: none; }
+    .modal {
+        width: 64;
+        padding: 1 2;
+        border: round $accent;
+        background: $surface;
+    }
+    .select-modal { height: 20; }
+    .modal-title { text-style: bold; margin-bottom: 1; }
+    .confirm { width: 52; }
+    .modal-btn { margin: 1 1 0 0; }
+    .modal-foot { height: 1; margin-top: 1; color: $text-muted; }
+    .preview { height: 1; color: $text-muted; }
+    .spacer { width: 1fr; }
+    """
+
+    BINDINGS = [
+        Binding("a", "add", "add endpoint"),
+        Binding("e", "edit", "edit"),
+        Binding("d", "del", "delete"),
+        Binding("m", "default_model", "default model"),
+        Binding("space", "toggle", "enable/disable"),
+        Binding("ctrl+up", "move_up", "order \u2191"),
+        Binding("ctrl+down", "move_down", "order \u2193"),
+        Binding("r", "refresh", "check now"),
+        Binding("l", "toggle_log", "log"),
+        Binding("q", "quit", "quit"),
+    ]
+
+    def __init__(self, registry: Registry, **kw) -> None:
+        super().__init__(**kw)
+        self.reg = registry
+        self.stats = Stats()
+        self.proxy = Proxy(registry, self.stats, registry.proxy_host, registry.proxy_port)
+        self.checker = Checker(registry)
+        self._refresh_task = None
+        self._log_expanded = True
+        self._log_shown = 0
+        self._endpoints_cols = ["name", "status", "lat", "models", "caps", "load"]
+        self._models_cols = ["model", "endpoints", "caps", "sel"]
+        self._access_cols = ["time", "ep", "requested", "served", "action", "st", "dur", "note"]
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Vertical(
+            Horizontal(
+                Vertical(
+                    Label("ENDPOINTS", classes="section-title"),
+                    ScrollableContainer(DataTable(id="endpoints-table", cursor_type="row",
+                                                  zebra_stripes=True), id="endpoints"),
+                    Label("MODELS", classes="section-title"),
+                    ScrollableContainer(DataTable(id="models-table", cursor_type="row",
+                                                  zebra_stripes=True), id="models"),
+                    id="left",
+                ),
+                Vertical(
+                    Label("STATS / ACCESS", classes="section-title"),
+                    ScrollableContainer(DataTable(id="access-table", cursor_type="row",
+                                                  zebra_stripes=True), id="access"),
+                    id="right",
+                ),
+                id="body",
+            ),
+            Vertical(
+                Horizontal(
+                    Label("DEBUG LOG", classes="section-title", id="log-title"),
+                    Static("", classes="spacer"),
+                    Label("[b]l[/b] collapse", id="log-toggle-hint", classes="log-hint"),
+                    classes="log-bar",
+                ),
+                Log(id="log-widget", highlight=True, max_lines=300, auto_scroll=True),
+                id="log-panel",
+            ),
+            id="root",
+        )
+        yield Footer()
+
+    # ---- lifecycle ----
+    async def on_mount(self) -> None:
+        self._setup_table("#endpoints-table", self._endpoints_cols)
+        self._setup_table("#models-table", self._models_cols)
+        self._setup_table("#access-table", self._access_cols)
+        self._log_widget = self.query_one("#log-widget", Log)
+        self._log_widget.clear()
+        self._log_shown = 0
+        self._refresh_task = self.set_interval(2.0, self._refresh_all)
+        await self.proxy.start()
+        await self.checker.start()
+        self._refresh_all()
+        self.sub_title = (f"proxy http://{self.reg.proxy_host}:{self.reg.proxy_port}/v1"
+                          f"   default_model={self.reg.default_model or '-'}")
+
+    async def on_unmount(self) -> None:
+        if self._refresh_task:
+            self._refresh_task.stop()
+        await self.checker.stop()
+        await self.proxy.stop()
+
+    def _setup_table(self, selector: str, columns: list[str]) -> None:
+        tbl = self.query_one(selector, DataTable)
+        tbl.clear(columns=True)
+        for c in columns:
+            tbl.add_column(c, key=c)
+
+    # ---- refresh ----
+    def _refresh_all(self) -> None:
+        self._refresh_endpoints()
+        self._refresh_models()
+        self._refresh_access()
+        self._refresh_logs()
+
+    def _refresh_logs(self) -> None:
+        if not getattr(self, "_log_widget", None):
+            return
+        buf = _drain_log_buffer()
+        if self._log_shown > len(buf):
+            self._log_shown = 0  # buffer was overwritten; restart at the tail
+        for m in buf[self._log_shown:]:
+            self._log_widget.write(m)
+        self._log_shown = len(buf)
+
+    def _cursor_key(self, tbl: DataTable) -> Optional[str]:
+        try:
+            ck = tbl.coordinate_to_cell_key(tbl.cursor_coordinate)
+        except Exception:  # noqa: BLE001
+            return None
+        if ck is None or ck.row_key is None:
+            return None
+        return str(ck.row_key)
+
+    def _refresh_endpoints(self) -> None:
+        tbl = self.query_one("#endpoints-table", DataTable)
+        sel_key = self._cursor_key(tbl)
+        tbl.clear()
+        for ep in self.reg.ordered():
+            tbl.add_row(
+                Text(f"{ep.name}", style="bold"),
+                self._status_text(ep),
+                Text(f"{ep.latency_ms:.0f}ms" if ep.latency_ms is not None else "—",
+                     style="dim"),
+                Text(str(len(ep.models))),
+                Text(",".join(sorted(ep.capabilities.keys())) or "—", style="dim"),
+                self._load_text(ep),
+                key=ep.id,
+            )
+        if sel_key and sel_key in tbl.rows:
+            tbl.move_cursor(row=tbl.get_row_index(sel_key))
+
+    def _status_text(self, ep: Endpoint) -> Text:
+        if not ep.enabled:
+            return Text("disabled", style="dim")
+        if ep.online is None:
+            return Text("checking…", style="yellow")
+        if ep.online:
+            if ep.metrics.get("ok"):
+                return Text("UP", style="bold green")
+            return Text("online", style="green")
+        return Text("DOWN", style="bold red")
+
+    def _load_text(self, ep: Endpoint) -> Text:
+        m = (ep.metrics.get("metrics") or {})
+        parts = []
+        ts = m.get("tokens_s")
+        if ts is not None:
+            parts.append(f"{ts:.0f}t/s")
+        q = m.get("queue")
+        if q is not None:
+            parts.append(f"q{q:.0f}")
+        r = m.get("running")
+        if r is not None:
+            parts.append(f"run{r:.0f}")
+        gu = m.get("gpu_util")
+        if gu is not None:
+            parts.append(f"gpu{gu:.0f}%")
+        return Text(" ".join(parts), style="cyan") if parts else Text("—", style="dim")
+
+    def _refresh_models(self) -> None:
+        tbl = self.query_one("#models-table", DataTable)
+        tbl.clear()
+        all_models = self.reg.all_models()
+        for m, eps in sorted(all_models.items())[:300]:
+            caps = ",".join(sorted(self._caps_for(m))) or "—"
+            sel = "★" if m == self.reg.default_model else ""
+            tbl.add_row(Text(m), Text(",".join(eps), style="dim"),
+                        Text(caps, style="dim"), Text(sel, style="bold yellow"),
+                        key=m)
+
+    def _caps_for(self, model: str) -> list[str]:
+        caps: set[str] = set()
+        for ep in self.reg.enabled_ordered():
+            for c, models in ep.capabilities.items():
+                if model in models:
+                    caps.add(c)
+        return sorted(caps)
+
+    def _refresh_access(self) -> None:
+        tbl = self.query_one("#access-table", DataTable)
+        tbl.clear()
+        for rec in reversed(self.stats.recent(200)):
+            tbl.add_row(*rec.as_row())
+
+    # ---- actions ----
+    def _selected(self) -> Optional[Endpoint]:
+        tbl = self.query_one("#endpoints-table", DataTable)
+        key = self._cursor_key(tbl)
+        if not key:
+            return None
+        return self.reg.get(key)
+
+    def action_add(self) -> None:
+        def done(res: Optional[dict]) -> None:
+            if not res:
+                return
+            ep = self.reg.add(res["name"], res["url"], res["api_key"])
+            ep.extra["scrape_metrics"] = res["scrape_metrics"]
+            self.reg.save()
+            self.checker.on_endpoints_changed()
+            self._refresh_all()
+            self.notify(f"added {ep.name}")
+        self.push_screen(AddEditModal(self.reg, "add"), done)
+
+    def action_edit(self) -> None:
+        ep = self._selected()
+        if not ep:
+            self.notify("select an endpoint first", severity="warning")
+            return
+        def done(res: Optional[dict]) -> None:
+            if not res:
+                return
+            self.reg.rename(ep.id, res["name"])
+            ep.base_url = res["url"]
+            ep.api_key = res["api_key"]
+            ep.extra["scrape_metrics"] = res["scrape_metrics"]
+            self.reg.save()
+            self.checker.on_endpoints_changed()
+            self._refresh_all()
+        self.push_screen(AddEditModal(self.reg, "edit", ep), done)
+
+    def action_del(self) -> None:
+        ep = self._selected()
+        if not ep:
+            self.notify("select an endpoint first", severity="warning")
+            return
+        def done(ok: Optional[bool]) -> None:
+            if ok:
+                self.reg.remove(ep.id)
+                self.checker.on_endpoints_changed()
+                self._refresh_all()
+                self.notify(f"removed {ep.name}")
+        self.push_screen(ConfirmModal(f"Delete endpoint '{ep.name}'?\n"
+                                      f"[dim]{ep.base_url}[/dim]"), done)
+
+    def action_default_model(self) -> None:
+        def done(m: Optional[str]) -> None:
+            if m:
+                self.reg.default_model = m
+                self.reg.save()
+                self.sub_title = (f"proxy http://{self.reg.proxy_host}:{self.reg.proxy_port}/v1"
+                                  f"   default_model={m}")
+                self._refresh_all()
+        self.push_screen(ModelSelectModal(self.reg), done)
+
+    def action_toggle(self) -> None:
+        ep = self._selected()
+        if not ep:
+            self.notify("select an endpoint first", severity="warning")
+            return
+        self.reg.set_enabled(ep.id, not ep.enabled)
+        self.checker.on_endpoints_changed()
+        self._refresh_all()
+
+    def action_move_up(self) -> None:
+        self._move(-1)
+
+    def action_move_down(self) -> None:
+        self._move(1)
+
+    def _move(self, delta: int) -> None:
+        ep = self._selected()
+        if not ep:
+            return
+        self.reg.move(ep.id, delta)
+        self._refresh_endpoints()
+
+    def action_refresh(self) -> None:
+        self.checker.on_endpoints_changed()
+        self._refresh_all()
+        self.notify("check cycle triggered")
+
+    def action_toggle_log(self) -> None:
+        try:
+            panel = self.query_one("#log-panel")
+            hint = self.query_one("#log-toggle-hint", Label)
+        except Exception:  # noqa: BLE001
+            return
+        self._log_expanded = not self._log_expanded
+        collapsed = not self._log_expanded
+        panel.set_class(collapsed, "collapsed")
+        hint.update("[b]l[/b] expand" if collapsed else "[b]l[/b] collapse")
+
+
+def main() -> None:
+    # Route captured log records to the in-TUI debug panel rather than to
+    # stderr, so they don't overlay the top of the terminal screen.
+    handler = TuiLogHandler()
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler.setLevel(logging.INFO)
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    from .endpoints import Registry
+    reg = Registry()
+    LlmodemApp(reg).run()
+
+
+if __name__ == "__main__":
+    main()

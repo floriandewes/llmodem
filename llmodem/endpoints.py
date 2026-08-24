@@ -1,0 +1,271 @@
+"""Configuration handling and endpoint registry with URL normalization."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+APP_DIR = Path(os.environ.get("LLMODEM_DIR", Path.home() / "quantenland.ai" / "llmodem"))
+CONFIG_PATH = APP_DIR / "config.json"
+LOG_PATH = APP_DIR / "llmodem.log"
+
+DEFAULT_PROXY_HOST = "127.0.0.1"
+DEFAULT_PROXY_PORT = 8000
+DEFAULT_CHECK_INTERVAL = 30  # seconds
+
+# Heuristic markers that suggest a model has associated capabilities.
+_VISION_HINTS = re.compile(
+    r"(?i)(\bvl\b|-vl\b|-vl-|vision|visual|llava|\.5?vl|qwen.*vl|internvl|minicpm-v|"
+    r"gemini.*vision|gpt-4[ot].*vision|moondream|pixtral|llama-3\.2.*vision)"
+)
+_EMBEDDING_HINTS = re.compile(
+    r"(?i)(embedding|embed|bge|e5-|text-embedding|instructor|gte-)"
+)
+_IMAGE_HINTS = re.compile(r"(?i)(tri?gg?er|flux|sdxl|stable-diffusion|mixtral-.*img|image-gen|imagen)")
+_AUDIO_HINTS = re.compile(r"(?i)(whisper|tts|asr|stt|speech|audio)")
+
+
+def normalize_url(raw: str) -> str:
+    """Normalize a user-entered endpoint into http(s)://host[:port]/v1 form.
+
+    Examples:
+        "10.10.1.11:8000"       -> "http://10.10.1.11:8000/v1"
+        "10.10.1.11:8000/"      -> "http://10.10.1.11:8000/v1"
+        "http://10.10.1.11:8000/v1" -> unchanged
+        "https://x.ai/v1"       -> unchanged
+    """
+    s = (raw or "").strip().rstrip("/")
+    if not s:
+        raise ValueError("empty endpoint")
+    if "://" not in s:
+        s = "http://" + s
+    # Now parse out scheme://host:port[/path...]
+    m = re.match(r"^(https?)://([^/]+)(/.*)?$", s, re.I)
+    if not m:
+        raise ValueError(f"unrecognized endpoint format: {raw!r}")
+    scheme, hostport, path = m.groups()
+    # hostport must have a host (and optional :port)
+    hm = re.match(r"^([^\s/:]+)(?::(\d+))?$", hostport)
+    if not hm:
+        raise ValueError(f"bad host/port in: {raw!r}")
+    host = hm.group(1)
+    port = hm.group(2)
+    netloc = f"{host}:{port}" if port else host
+    if path and path != "/":
+        p = path.rstrip("/")  # trust an explicit path (e.g. already /v1, or a proxy path)
+        return f"{scheme}://{netloc}{p}"
+    return f"{scheme}://{netloc}/v1"
+
+
+def detect_capabilities(model_id: str) -> set[str]:
+    """Heuristic capability guess from model name. Conservative."""
+    caps: set[str] = set()
+    if _VISION_HINTS.search(model_id):
+        caps.add("vision")
+    if _EMBEDDING_HINTS.search(model_id):
+        caps.add("embedding")
+    if _IMAGE_HINTS.search(model_id):
+        caps.add("image")
+    if _AUDIO_HINTS.search(model_id):
+        caps.add("audio")
+    return caps
+
+
+class Endpoint:
+    def __init__(
+        self,
+        *,
+        name: str,
+        base_url: str,
+        api_key: str = "",
+        enabled: bool = True,
+        endpoint_id: Optional[str] = None,
+        order: int = 0,
+        **extra: Any,
+    ) -> None:
+        self.id = endpoint_id or uuid.uuid4().hex[:12]
+        self.name = name
+        self.base_url = normalize_url(base_url)
+        self.api_key = api_key
+        self.enabled = enabled
+        self.order = order
+        self.extra: dict[str, Any] = extra
+        # runtime state (not persisted directly)
+        self.online: Optional[bool] = None
+        self.latency_ms: Optional[float] = None
+        self.last_error: Optional[str] = None
+        self.last_checked: Optional[float] = None
+        self.models: list[str] = []
+        self.capabilities: dict[str, list[str]] = {}   # capability -> model ids
+        self.metrics: dict[str, Any] = {}
+        self.metrics_error: Optional[str] = None
+
+    @property
+    def client_base(self) -> str:
+        return self.base_url
+
+    def to_dict(self) -> dict[str, Any]:
+        d = {
+            "id": self.id,
+            "name": self.name,
+            "base_url": self.base_url,
+            "api_key": self.api_key,
+            "enabled": self.enabled,
+            "order": self.order,
+            "check_interval_s": self.extra.get("check_interval_s", DEFAULT_CHECK_INTERVAL),
+            "scrape_metrics": self.extra.get("scrape_metrics", True),
+        }
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Endpoint":
+        return cls(
+            name=d.get("name", "unnamed"),
+            base_url=d.get("base_url", ""),
+            api_key=d.get("api_key", ""),
+            enabled=d.get("enabled", True),
+            endpoint_id=d.get("id"),
+            order=d.get("order", 0),
+            check_interval_s=d.get("check_interval_s", DEFAULT_CHECK_INTERVAL),
+            scrape_metrics=d.get("scrape_metrics", True),
+        )
+
+    def __repr__(self) -> str:
+        return f"<Endpoint {self.name} {self.base_url} online={self.online}>"
+
+
+class Registry:
+    """Owning store for endpoints. Thread-safe-ish (callers hold _lock)."""
+
+    def __init__(self, path: Path = CONFIG_PATH) -> None:
+        self._path = path
+        self._lock = threading.RLock()
+        self.endpoints: list[Endpoint] = []
+        self.default_endpoint_id: Optional[str] = None
+        self.default_model: Optional[str] = None
+        self.fallback_policy = "highest"  # "highest" | "default"
+        self.proxy_host = DEFAULT_PROXY_HOST
+        self.proxy_port = DEFAULT_PROXY_PORT
+        self.load()
+
+    # ---- persistence ----
+    def load(self) -> None:
+        with self._lock:
+            if not self._path.exists():
+                return
+            try:
+                data = json.loads(self._path.read_text())
+            except Exception as e:
+                print(f"[llmodem] config parse error: {e}")
+                return
+            self.endpoints = [Endpoint.from_dict(e) for e in data.get("endpoints", [])]
+            self.endpoints.sort(key=lambda e: e.order)
+            self.default_endpoint_id = data.get("default_endpoint_id")
+            self.default_model = data.get("default_model")
+            self.fallback_policy = data.get("fallback_policy", "highest")
+            self.proxy_host = data.get("proxy", {}).get("host", DEFAULT_PROXY_HOST)
+            self.proxy_port = int(data.get("proxy", {}).get("port", DEFAULT_PROXY_PORT))
+
+    def save(self) -> None:
+        with self._lock:
+            data = {
+                "endpoints": [e.to_dict() for e in self.endpoints],
+                "default_endpoint_id": self.default_endpoint_id,
+                "default_model": self.default_model,
+                "fallback_policy": self.fallback_policy,
+                "proxy": {"host": self.proxy_host, "port": self.proxy_port},
+            }
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+            self._reindex_orders()
+
+    def _reindex_orders(self) -> None:
+        for i, e in enumerate(sorted(self.endpoints, key=lambda x: x.order)):
+            e.order = i
+
+    # ---- CRUD ----
+    def add(self, name: str, base_url: str, api_key: str = "") -> Endpoint:
+        ep = Endpoint(name=name, base_url=base_url, api_key=api_key,
+                      order=len(self.endpoints))
+        with self._lock:
+            self.endpoints.append(ep)
+            if self.default_endpoint_id is None:
+                self.default_endpoint_id = ep.id
+            self._reindex_orders()
+            self.save()
+        return ep
+
+    def remove(self, ep_id: str) -> bool:
+        with self._lock:
+            before = len(self.endpoints)
+            self.endpoints = [e for e in self.endpoints if e.id != ep_id]
+            if self.default_endpoint_id == ep_id:
+                self.default_endpoint_id = self.endpoints[0].id if self.endpoints else None
+            self._reindex_orders()
+            self.save()
+            return len(self.endpoints) != before
+
+    def rename(self, ep_id: str, new_name: str) -> None:
+        with self._lock:
+            for e in self.endpoints:
+                if e.id == ep_id:
+                    e.name = new_name.strip() or e.name
+            self.save()
+
+    def set_enabled(self, ep_id: str, enabled: bool) -> None:
+        with self._lock:
+            for e in self.endpoints:
+                if e.id == ep_id:
+                    e.enabled = enabled
+            self.save()
+
+    def move(self, ep_id: str, delta: int) -> None:
+        """Move endpoint up (-1) or down (+1) in ordering."""
+        with self._lock:
+            ordered = sorted(self.endpoints, key=lambda e: e.order)
+            idx = next((i for i, e in enumerate(ordered) if e.id == ep_id), None)
+            if idx is None:
+                return
+            ni = idx + delta
+            if ni < 0 or ni >= len(ordered):
+                return
+            ordered[idx], ordered[ni] = ordered[ni], ordered[idx]
+            self._reindex_orders()
+            self.save()
+
+    def get(self, ep_id: str) -> Optional[Endpoint]:
+        with self._lock:
+            return next((e for e in self.endpoints if e.id == ep_id), None)
+
+    def ordered(self) -> list[Endpoint]:
+        with self._lock:
+            return sorted(self.endpoints, key=lambda e: e.order)
+
+    def enabled_ordered(self) -> list[Endpoint]:
+        return [e for e in self.ordered() if e.enabled]
+
+    def default_endpoint(self) -> Optional[Endpoint]:
+        if self.default_endpoint_id:
+            return self.get(self.default_endpoint_id)
+        ep = self.enabled_ordered()
+        return ep[0] if ep else None
+
+    def has_model(self, ep: Endpoint, model: str) -> bool:
+        return model in ep.models
+
+    def find_endpoints_with_model(self, model: str) -> list[Endpoint]:
+        return [e for e in self.enabled_ordered() if self.has_model(e, model)]
+
+    def all_models(self) -> dict[str, list[str]]:
+        """model_id -> list of endpoint names offering it."""
+        out: dict[str, list[str]] = {}
+        with self._lock:
+            for e in self.enabled_ordered():
+                for m in e.models:
+                    out.setdefault(m, []).append(e.name)
+        return out
