@@ -513,7 +513,11 @@ class LlmodemApp(App):
         tbl = self.query_one("#access-table", DataTable)
         tbl.clear()
         for rec in reversed(self.stats.recent(200)):
-            tbl.add_row(*rec.as_row())
+            # A request that has been answered (completed back to the client)
+            # is de-emphasised; anything unresolved or errored stays at full
+            # brightness so it stands out.
+            style = "dim" if rec.status == 200 else "bold"
+            tbl.add_row(*(Text(str(v), style=style) for v in rec.as_row()))
 
     # ---- actions ----
     def _window_widgets(self) -> "list[object]":

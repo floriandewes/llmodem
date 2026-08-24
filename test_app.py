@@ -232,6 +232,29 @@ async def main():
         assert panel.styles.display != "none", f"panel not restored: {panel.styles.display}"
         print("PASS log panel re-expanded on second 'l'")
 
+        # ---- access table: answered (200) dimmed, others bold (regression) ----
+        import io as _io
+        import time as _time
+        from rich.console import Console as _C
+        from llmodem.stats import AccessRecord as _AR
+        _st = test_app.stats
+        _st.record(_AR(ts=_time.time(), endpoint_name="gold", requested_model="m",
+                       served_model="m", action="chat", status=200, duration_ms=1, note="ok"))
+        _st.record(_AR(ts=_time.time(), endpoint_name="gold", requested_model="m",
+                       served_model="m", action="chat", status=502, duration_ms=1, note="err"))
+        test_app._refresh_access()
+        await pilot.pause(0.2)
+        _at = test_app.query_one("#access-table")
+        rendered = []
+        for rk in _at.rows:
+            buf = _io.StringIO()
+            _C(force_terminal=True, color_system="standard", file=buf).print(*_at.get_row(rk))
+            rendered.append(buf.getvalue())
+        joined = "".join(rendered)
+        assert "\x1b[2m" in joined, "no dim (answered) rows"
+        assert "\x1b[1m" in joined, "no bold (errored) rows"
+        print("PASS access table dims answered rows, bolds errored rows")
+
     if tmp.exists():
         tmp.unlink()
     print("\nTUI smoke tests passed")
