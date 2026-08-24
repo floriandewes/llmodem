@@ -122,6 +122,20 @@ async def main():
         await pilot.press("escape")
         await pilot.pause(0.2)
 
+        # ---- models table cursor preserved across refresh (regression) ----
+        mt = test_app.query_one("#models-table")
+        mt.focus()
+        await pilot.pause(0.1)
+        await pilot.press("down")
+        await pilot.pause(0.2)
+        before = test_app._cursor_key(mt)
+        assert before == "model-beta", before
+        test_app._refresh_models()   # simulate the 2s refresh tick
+        await pilot.pause(0.1)
+        after = test_app._cursor_key(mt)
+        assert after == "model-beta", f"cursor jumped: {before} -> {after}"
+        print("PASS models-table cursor preserved across refresh:", after)
+
         # ---- log panel: usable height (multi-line) ----
         lw_h = test_app.query_one("#log-widget").size.height
         assert lw_h >= 6, f"log widget too short: {lw_h}"

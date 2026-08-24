@@ -379,8 +379,11 @@ class LlmodemApp(App):
                 self._load_text(ep),
                 key=ep.id,
             )
-        if sel_key and sel_key in tbl.rows:
-            tbl.move_cursor(row=tbl.get_row_index(sel_key))
+        if sel_key:
+            try:
+                tbl.move_cursor(row=tbl.get_row_index(sel_key))
+            except Exception:  # noqa: BLE001 - selected row may no longer exist
+                pass
 
     def _status_text(self, ep: Endpoint) -> Text:
         if not ep.enabled:
@@ -412,6 +415,7 @@ class LlmodemApp(App):
 
     def _refresh_models(self) -> None:
         tbl = self.query_one("#models-table", DataTable)
+        sel_key = self._cursor_key(tbl)
         tbl.clear()
         all_models = self.reg.all_models()
         for m, eps in sorted(all_models.items())[:300]:
@@ -420,6 +424,13 @@ class LlmodemApp(App):
             tbl.add_row(Text(m), Text(",".join(eps), style="dim"),
                         Text(caps, style="dim"), Text(sel, style="bold yellow"),
                         key=m)
+        # preserve the cursor across the refresh, else it would snap back to
+        # the first model on every 2s update
+        if sel_key:
+            try:
+                tbl.move_cursor(row=tbl.get_row_index(sel_key))
+            except Exception:  # noqa: BLE001 - selected row may no longer exist
+                pass
 
     def _caps_for(self, model: str) -> list[str]:
         caps: set[str] = set()
