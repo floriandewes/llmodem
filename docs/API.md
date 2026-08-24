@@ -102,10 +102,29 @@ bodies are passed through without JSON rewriting).
 
 ## Fallback semantics
 
-The proxy never returns "model not found" if a non-empty model was requested;
-instead it applies the configured policy and serves a fallback model from the
-default endpoint. The model name in the response reflects the actual served
-model. Distinguish routed-vs-fallback via the access log `note`.
+Down endpoints never receive traffic. What happens instead is configured in
+the TUI Settings popup (`s`) and stored as `offline_policy` /
+`unknown_model_policy` in `config.json`.
+
+**Requested model exists, but every host that has it is down** (`offline_policy`):
+
+- `error` (default) — HTTP **503**, `code: endpoint_down`
+- `message` — chat/completions: HTTP 200 synthetic assistant text. Other
+  actions: same 503 (an embedding cannot carry a notice)
+- `fallback` — rewrite onto the default model on an *online* endpoint
+
+**Requested model is not advertised on any enabled endpoint**
+(`unknown_model_policy`):
+
+- `fallback` — silent rewrite onto the default model
+- `fallback_notice` (default for new configs) — rewrite onto the default
+  model and insert a leading `system` message starting `[llmodem] …`
+- `error` — HTTP **404**, `code: model_not_found`
+
+A request with no `model` field always picks the default online model.
+
+Distinguish routed-vs-fallback via the access log `note` (and, for
+`fallback_notice`, via the injected system message).
 
 ---
 

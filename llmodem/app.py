@@ -19,7 +19,8 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
 from textual.widgets import (Header, Footer, DataTable, Static, Input, Select,
-                             Label, OptionList, Log)
+                             Label, OptionList, Log, TabbedContent, TabPane,
+                             RadioSet, RadioButton)
 from textual.screen import ModalScreen
 from rich.text import Text
 
@@ -347,6 +348,93 @@ class ChatModal(ModalScreen):
         self.dismiss()
 
 
+_OFFLINE_BTN = {
+    "error": "off-error",
+    "message": "off-message",
+    "fallback": "off-fallback",
+}
+_OFFLINE_FROM_BTN = {v: k for k, v in _OFFLINE_BTN.items()}
+_UNKNOWN_BTN = {
+    "fallback": "unk-fallback",
+    "fallback_notice": "unk-notice",
+    "error": "unk-error",
+}
+_UNKNOWN_FROM_BTN = {v: k for k, v in _UNKNOWN_BTN.items()}
+
+
+class SettingsModal(ModalScreen[Optional[dict]]):
+    """App settings. Tabbed; only General is populated for now.
+
+    Enter saves, Esc cancels. Radio sets are the exclusive choices for the
+    two routing policies (down endpoints / unknown model).
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("enter", "save", "Save", priority=True),
+    ]
+
+    def __init__(self, registry: Registry, **kw) -> None:
+        super().__init__(**kw)
+        self.reg = registry
+
+    def compose(self) -> ComposeResult:
+        off = self.reg.offline_policy
+        unk = self.reg.unknown_model_policy
+        with Container(classes="modal settings-modal"):
+            yield Label("Settings", classes="modal-title")
+            with TabbedContent(initial="general", id="settings-tabs"):
+                with TabPane("General", id="general"):
+                    yield Label("When every endpoint for the requested model is down")
+                    yield RadioSet(
+                        RadioButton(
+                            "HTTP 503 error",
+                            value=(off == "error"), id="off-error"),
+                        RadioButton(
+                            "Chat text: endpoints are down",
+                            value=(off == "message"), id="off-message"),
+                        RadioButton(
+                            "Reroute to default model",
+                            value=(off == "fallback"), id="off-fallback"),
+                        id="offline-policy",
+                    )
+                    yield Label("When the requested model is unknown")
+                    yield RadioSet(
+                        RadioButton(
+                            "Fall back to default model",
+                            value=(unk == "fallback"), id="unk-fallback"),
+                        RadioButton(
+                            "Fall back, and insert a notice for the agent",
+                            value=(unk == "fallback_notice"), id="unk-notice"),
+                        RadioButton(
+                            "HTTP 404 error",
+                            value=(unk == "error"), id="unk-error"),
+                        id="unknown-policy",
+                    )
+            yield Static("[b]Enter[/b] save    [dim]Esc[/dim] cancel",
+                         classes="modal-foot")
+
+    def on_mount(self) -> None:
+        self.query_one("#offline-policy", RadioSet).focus()
+
+    def _pressed(self, set_id: str, mapping: dict[str, str], current: str) -> str:
+        btn = self.query_one(f"#{set_id}", RadioSet).pressed_button
+        if btn is None or btn.id is None:
+            return current
+        return mapping.get(btn.id, current)
+
+    def action_save(self) -> None:
+        self.dismiss({
+            "offline_policy": self._pressed(
+                "offline-policy", _OFFLINE_FROM_BTN, self.reg.offline_policy),
+            "unknown_model_policy": self._pressed(
+                "unknown-policy", _UNKNOWN_FROM_BTN, self.reg.unknown_model_policy),
+        })
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 # ---------------------------------------------------------------------------
 # Main App
 # ---------------------------------------------------------------------------
@@ -394,6 +482,8 @@ class LlmodemApp(App):
     }
     .select-modal { height: 20; }
     .chat-modal { width: 78; height: 28; }
+    .settings-modal { width: 78; height: 26; }
+    #settings-tabs { height: 1fr; }
     #chat-log { height: 1fr; border: round #3a3a3a; }
     .modal-title { text-style: bold; margin-bottom: 1; }
     .confirm { width: 52; }
@@ -416,6 +506,7 @@ class LlmodemApp(App):
         Binding("space", "toggle", "enable/disable"),
         Binding("x", "del", "delete"),
         Binding("m", "default_model", "default model"),
+        Binding("s", "settings", "settings"),
         Binding("c", "chat", "chat"),
         Binding("r", "refresh", "check now"),
         Binding("l", "toggle_log", "log"),
@@ -763,6 +854,18 @@ class LlmodemApp(App):
                                   f"   default_model={m}")
                 self._refresh_all()
         self.push_screen(ModelSelectModal(self.reg), done)
+
+    def action_settings(self) -> None:
+        def done(res: Optional[dict]) -> None:
+            if not res:
+                return
+            self.reg.offline_policy = res["offline_policy"]
+            self.reg.unknown_model_policy = res["unknown_model_policy"]
+            self.reg.save()
+            self.notify(
+                f"offline={self.reg.offline_policy}  "
+                f"unknown={self.reg.unknown_model_policy}")
+        self.push_screen(SettingsModal(self.reg), done)
 
     def action_toggle(self) -> None:
         ep = self._selected()

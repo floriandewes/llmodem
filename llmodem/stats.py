@@ -25,7 +25,8 @@ class AccessRecord:
     def as_row(self) -> tuple:
         t = time.strftime("%H:%M:%S", time.localtime(self.ts))
         return (t, self.endpoint_name, self.requested_model or "-",
-                self.action, f"{self.status}", f"{self.duration_ms:.0f}ms", self.note)
+                self.served_model or "-", self.action, f"{self.status}",
+                f"{self.duration_ms:.0f}ms", self.note)
 
 
 @dataclass

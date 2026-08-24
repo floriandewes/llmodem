@@ -18,6 +18,22 @@ DEFAULT_PROXY_HOST = "127.0.0.1"
 DEFAULT_PROXY_PORT = 8000
 DEFAULT_CHECK_INTERVAL = 30  # seconds
 
+# When every endpoint that has the requested model is down.
+# "error" | "message" | "fallback"  — see docs/PROPOSED_FIXES.md
+OFFLINE_POLICIES = ("error", "message", "fallback")
+DEFAULT_OFFLINE_POLICY = "error"
+
+# When no enabled endpoint has advertised the requested model.
+# "fallback" | "fallback_notice" | "error"
+UNKNOWN_MODEL_POLICIES = ("fallback", "fallback_notice", "error")
+DEFAULT_UNKNOWN_MODEL_POLICY = "fallback_notice"
+
+
+def _coerce_choice(value: Any, allowed: tuple[str, ...], default: str) -> str:
+    if isinstance(value, str) and value in allowed:
+        return value
+    return default
+
 # Heuristic markers that suggest a model has associated capabilities.
 _VISION_HINTS = re.compile(
     r"(?i)(\bvl\b|-vl\b|-vl-|vision|visual|llava|\.5?vl|qwen.*vl|internvl|minicpm-v|"
@@ -148,7 +164,9 @@ class Registry:
         self.endpoints: list[Endpoint] = []
         self.default_endpoint_id: Optional[str] = None
         self.default_model: Optional[str] = None
-        self.fallback_policy = "highest"  # "highest" | "default"
+        self.fallback_policy = "highest"  # persisted, unused by the router
+        self.offline_policy = DEFAULT_OFFLINE_POLICY
+        self.unknown_model_policy = DEFAULT_UNKNOWN_MODEL_POLICY
         self.proxy_host = DEFAULT_PROXY_HOST
         self.proxy_port = DEFAULT_PROXY_PORT
         self.load()
@@ -168,6 +186,11 @@ class Registry:
             self.default_endpoint_id = data.get("default_endpoint_id")
             self.default_model = data.get("default_model")
             self.fallback_policy = data.get("fallback_policy", "highest")
+            self.offline_policy = _coerce_choice(
+                data.get("offline_policy"), OFFLINE_POLICIES, DEFAULT_OFFLINE_POLICY)
+            self.unknown_model_policy = _coerce_choice(
+                data.get("unknown_model_policy"), UNKNOWN_MODEL_POLICIES,
+                DEFAULT_UNKNOWN_MODEL_POLICY)
             self.proxy_host = data.get("proxy", {}).get("host", DEFAULT_PROXY_HOST)
             self.proxy_port = int(data.get("proxy", {}).get("port", DEFAULT_PROXY_PORT))
 
@@ -178,6 +201,8 @@ class Registry:
                 "default_endpoint_id": self.default_endpoint_id,
                 "default_model": self.default_model,
                 "fallback_policy": self.fallback_policy,
+                "offline_policy": self.offline_policy,
+                "unknown_model_policy": self.unknown_model_policy,
                 "proxy": {"host": self.proxy_host, "port": self.proxy_port},
             }
             self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -251,17 +276,32 @@ class Registry:
     def enabled_ordered(self) -> list[Endpoint]:
         return [e for e in self.ordered() if e.enabled]
 
+    def online_enabled_ordered(self) -> list[Endpoint]:
+        """Enabled endpoints whose last probe succeeded. Down / checking are omitted."""
+        return [e for e in self.enabled_ordered() if e.online is True]
+
     def default_endpoint(self) -> Optional[Endpoint]:
         if self.default_endpoint_id:
             return self.get(self.default_endpoint_id)
         ep = self.enabled_ordered()
         return ep[0] if ep else None
 
+    def default_online_endpoint(self) -> Optional[Endpoint]:
+        """Default endpoint if it is online; otherwise the highest-priority online one."""
+        ep = self.default_endpoint()
+        if ep is not None and ep.enabled and ep.online is True:
+            return ep
+        online = self.online_enabled_ordered()
+        return online[0] if online else None
+
     def has_model(self, ep: Endpoint, model: str) -> bool:
         return model in ep.models
 
     def find_endpoints_with_model(self, model: str) -> list[Endpoint]:
         return [e for e in self.enabled_ordered() if self.has_model(e, model)]
+
+    def find_online_endpoints_with_model(self, model: str) -> list[Endpoint]:
+        return [e for e in self.online_enabled_ordered() if self.has_model(e, model)]
 
     def all_models(self) -> dict[str, list[str]]:
         """model_id -> list of endpoint names offering it."""
