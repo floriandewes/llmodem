@@ -392,7 +392,7 @@ class LlmodemApp(App):
         tbl = self.query_one(selector, DataTable)
         tbl.clear(columns=True)
         for c in columns:
-            tbl.add_column(c, key=c)
+            tbl.add_column(c.upper(), key=c)
 
     # ---- refresh ----
     def _refresh_all(self) -> None:
