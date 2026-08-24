@@ -18,7 +18,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
 from textual.widgets import (Header, Footer, DataTable, Static, Input, Select,
-                             Label, OptionList, Log)
+                             Label, OptionList, Log, Button)
 from textual.screen import ModalScreen
 from rich.text import Text
 
@@ -195,10 +195,19 @@ class ConfirmModal(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         yield Container(
             Label(self.message),
-            Horizontal(Static("[b]y[/b] yes", classes="modal-btn"),
-                      Static("[dim]esc / n[/dim] no", classes="modal-btn")),
+            Horizontal(
+                Button("Yes", id="confirm-yes", variant="success"),
+                Button("No", id="confirm-no", variant="warning"),
+            ),
+            Static("[dim]y / n / esc[/dim]", classes="modal-foot"),
             classes="modal confirm",
         )
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "confirm-yes":
+            self.dismiss(True)
+        elif event.button.id == "confirm-no":
+            self.dismiss(False)
 
     def action_yes(self) -> None:
         self.dismiss(True)

@@ -125,8 +125,13 @@ async def main():
         from textual.screen import ModalScreen
         assert isinstance(test_app.screen, ModalScreen), type(test_app.screen).__name__
         print("PASS delete confirmed via modal (no 'select an endpoint first')")
-        await pilot.press("escape")
+        # a real "No" button cancels the delete and leaves the endpoint intact
+        count_before = len(reg.ordered())
+        await pilot.click("#confirm-no")
         await pilot.pause(0.2)
+        assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
+        assert len(reg.ordered()) == count_before, "No button should cancel the delete"
+        print("PASS click No cancels delete, endpoint kept")
 
         # ---- model select modal (arrow-key selection, focus on option list) ----
         await pilot.press("m")
