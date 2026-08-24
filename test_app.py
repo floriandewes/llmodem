@@ -150,24 +150,28 @@ async def main():
         _lg.setLevel(_logging.INFO)
         _lg.addHandler(_lh)
         _lg.info("hello-log-panel")
+        _lg.info("second-log-entry")
         test_app._refresh_logs()
         lw = test_app.query_one("#log-widget")
-        assert any("hello-log-panel" in ln for ln in lw.lines), lw.lines
-        print("PASS log panel received captured log")
+        joined = "\n".join(lw.lines)
+        assert "hello-log-panel" in joined and "second-log-entry" in joined, lw.lines
+        # entries must appear on separate lines (Log.write concatenates without
+        # a trailing newline) — reject single concatenated line
+        flat = "".join(lw.lines)
+        assert "hello-log-panelsecond-log-entry" not in flat, lw.lines
+        print("PASS log panel received captured log on separate lines")
 
         panel = test_app.query_one("#log-panel")
         assert not panel.has_class("collapsed"), "panel should start expanded"
-        hint = lambda: test_app.query_one("#log-toggle-hint").render().plain  # noqa: E731
-        assert "collapse" in hint(), hint()
         await pilot.press("l")
-        await pilot.pause(0.2)
+        await pilot.pause(0.3)
         assert panel.has_class("collapsed"), "panel not collapsed after 'l'"
-        assert "expand" in hint(), hint()
-        print("PASS log panel collapsed on 'l'")
+        assert panel.styles.display == "none", f"panel not fully hidden: {panel.styles.display}"
+        print("PASS log panel fully hidden when collapsed")
         await pilot.press("l")
-        await pilot.pause(0.2)
+        await pilot.pause(0.3)
         assert not panel.has_class("collapsed"), "panel not re-expanded after second 'l'"
-        assert "collapse" in hint(), hint()
+        assert panel.styles.display != "none", f"panel not restored: {panel.styles.display}"
         print("PASS log panel re-expanded on second 'l'")
 
     if tmp.exists():

@@ -230,8 +230,7 @@ class LlmodemApp(App):
     #log-widget { height: 1fr; }
     .log-bar { height: 1; }
     .log-hint { color: $text-muted; padding: 0 1; }
-    #log-panel.collapsed { height: 1; border: none; margin-top: 0; }
-    #log-panel.collapsed #log-widget { display: none; }
+    #log-panel.collapsed { display: none; }
     .modal {
         width: 64;
         padding: 1 2;
@@ -349,7 +348,10 @@ class LlmodemApp(App):
         if self._log_shown > len(buf):
             self._log_shown = 0  # buffer was overwritten; restart at the tail
         for m in buf[self._log_shown:]:
-            self._log_widget.write(m)
+            # Log.write() appends to the current line unless the entry ends in
+            # a newline, which would concatenate all entries onto one line.
+            # Terminate each entry so it lands on its own line.
+            self._log_widget.write(m + "\n")
         self._log_shown = len(buf)
 
     def _cursor_key(self, tbl: DataTable) -> Optional[str]:
@@ -537,13 +539,10 @@ class LlmodemApp(App):
     def action_toggle_log(self) -> None:
         try:
             panel = self.query_one("#log-panel")
-            hint = self.query_one("#log-toggle-hint", Label)
         except Exception:  # noqa: BLE001
             return
         self._log_expanded = not self._log_expanded
-        collapsed = not self._log_expanded
-        panel.set_class(collapsed, "collapsed")
-        hint.update("[b]l[/b] expand" if collapsed else "[b]l[/b] collapse")
+        panel.set_class(not self._log_expanded, "collapsed")
 
 
 def main() -> None:
