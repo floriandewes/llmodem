@@ -57,10 +57,11 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `e` / `↵`   | edit / rename selected        |
 | `⇧D` / `x`  | delete selected               |
 | `m`         | set default model             |
+| `c`         | open chat window              |
 | `space`     | enable / disable selected     |
 | `r`         | trigger check cycle           |
 | `l`         | collapse / expand debug log   |
-| `q`         | quit                          |
+| `q`         | quit (asks for confirmation)  |
 
 WASD-style navigation: `a`/`d` cycle focus between the windows (ENDPOINTS,
 MODELS, STATS/ACCESS, DEBUG LOG), and `w`/`s` reorder the selected endpoint
@@ -68,6 +69,11 @@ up/down. In the model picker (`m`), use the ↑/↓ arrow keys to select a model
 typing a name in the field is optional. macOS Terminal doesn't transmit
 Ctrl+arrows, so `w`/`s` (not Ctrl+↑/↓) are the reliable reorder keys here;
 Ctrl+↑/↓ remain as an alternative where the terminal supports them.
+
+`c` opens a small chat window for quick chit-chat that talks to the LLM through
+the local proxy (so traffic is routed/fallbacked and appears in the access
+table). The `q` quit key asks "Quit llmodem?" and **defaults to No** — a stray
+`q` won't tear the app down; confirm with `y` / the Yes button.
 
 ## Config
 

@@ -23,7 +23,7 @@ from llmodem.proxy import Proxy  # noqa: E402
 # Build the app object manually (bypass __init__ config path) by constructing
 # the registry first with a temp path and low proxy port.
 from llmodem import app as appmod
-from llmodem.app import LlmodemApp, AddEditModal, ModelSelectModal
+from llmodem.app import LlmodemApp, AddEditModal, ModelSelectModal, ConfirmModal, ChatModal
 from rich.text import Text as _T
 
 reg = Registry(path=tmp)
@@ -259,6 +259,51 @@ async def main():
         assert "\x1b[2m" in joined, "no dim (answered) rows"
         assert "\x1b[1m" in joined, "no bold (errored) rows"
         print("PASS access table dims answered rows, bolds errored rows")
+
+        # ---- chat window (feature: c opens ChatModal, sends via proxy) ----
+        await pilot.press("c")
+        await pilot.pause(0.3)
+        assert isinstance(test_app.screen, ChatModal), type(test_app.screen).__name__
+        chat = test_app.screen
+        chat_in = chat.query_one("#chat-input")
+        assert test_app.focused is chat_in, "chat input should receive focus on open"
+        chat_in.value = "hello there"
+        await pilot.press("enter")
+        await pilot.pause(1.0)
+        # user msg queued; assistant reply arrives via the real proxy pipeline
+        assert len(chat.history) == 2, chat.history
+        assert chat.history[0] == ("user", "hello there")
+        assert chat.history[1][0] == "assistant"
+        assert len(chat.history[1][1].strip()) > 0
+        print("PASS chat sent via proxy, assistant reply present (len=",
+              len(chat.history[1][1]), ")")
+        await pilot.press("escape")
+        await pilot.pause(0.3)
+        assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
+        print("PASS escape closes ChatModal")
+
+        # ---- quit approval (feature: q defaults to No) ----
+        await pilot.press("q")
+        await pilot.pause(0.3)
+        assert isinstance(test_app.screen, ConfirmModal), type(test_app.screen).__name__
+        cm = test_app.screen
+        assert cm.default_focus == "no", cm.default_focus
+        confirm_no = cm.query_one("#confirm-no")
+        assert test_app.focused is confirm_no, f"q should focus No, got {test_app.focused}"
+        # Enter activates the default-focused No -> app must keep running
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        assert type(test_app.screen).__name__ == "Screen", type(test_app.screen).__name__
+        assert getattr(test_app, "_exit", False) is False
+        print("PASS q asks for confirmation, Enter on default No keeps app alive")
+        # y confirms -> app exits
+        await pilot.press("q")
+        await pilot.pause(0.3)
+        assert isinstance(test_app.screen, ConfirmModal)
+        await pilot.press("y")
+        await pilot.pause(0.3)
+        assert getattr(test_app, "_exit", False) is True
+        print("PASS y confirms quit -> app exits")
 
     if tmp.exists():
         tmp.unlink()

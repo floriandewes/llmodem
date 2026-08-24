@@ -227,19 +227,28 @@ roles; this is the largest file (~460 loc).
   Add/edit form: URL input with **live normalisation preview** (auto-fills the
   name field from host for `add` mode), name, API key (masked), Prometheus
   scrape toggle. Enter submits, Esc cancels.
-- `ConfirmModal(message)` → `bool`. Yes `y` / no `Esc|n`.
+- `ConfirmModal(message, *, default_focus="yes"|"no")` → `bool`. Yes `y` / no
+  `Esc|n`. `default_focus` controls which button is focused on open (delete
+  defaults to `yes`; the quit confirmation passes `"no"`).
 - `ModelSelectModal(registry)` → `Optional[str]`. Pick/set the default model
   from the union of discovered models (or type a custom id). The option list is
   focused on open so ↑/↓ arrow keys drive selection by default; the text field
   is an optional override/filter.
+- `ChatModal(registry)` → no result. A small chat window for quick chit-chat:
+  an `Input` + a read-only `Log` history. Submitting a message POSTs the whole
+  conversation to the local proxy's `/v1/chat/completions` (default model) so
+  traffic flows through real routing/fallback and shows up in the access table.
+  Replies are streamed back into the log; `Esc` closes. Uses an
+  `httpx.AsyncClient` worker (120s timeout).
 
 ### `class LlmodemApp(App)`
 - Binds keys (WASD-style): `a`/`d` cycle focus between the real windows
   (ENDPOINTS/MODELS/STATS-ACCESS/DEBUG LOG, via `_focus_window`), `n` add,
   `e`/`enter` edit, `space` toggle enable/disable, `w`/`s` move selected up/down
   (reorder; Ctrl+↑/↓ kept as an alternative where supported), `⇧D`/`x` delete,
-  `m` default model, `r` check-now, `l` collapse/expand the debug log,
-  `q` quit.
+  `m` default model, `c` chat window, `r` check-now, `l` collapse/expand the
+  debug log, `q` quit (opens a confirmation that **defaults to No**, so a stray
+  `q` won't exit; confirm with `y`/Yes).
 - The ENDPOINTS table is an `EndpointTable` (a `DataTable` subclass) whose
   priority `enter` binding opens the edit popup for the selected row, because a
   plain `DataTable` consumes Enter for cursor selection and never bubbles it.
@@ -250,9 +259,10 @@ roles; this is the largest file (~460 loc).
   `Log` widget fed from a bounded in-memory buffer that a
   `TuiLogHandler` (a `logging.Handler`) writes captured application log records
   into. `_refresh_logs()` drains new records on each refresh tick; `l` toggles
-  the panel between expanded and collapsed (collapsed hides the content,
-  leaving only a thin "DEBUG LOG … expand" handle). History is retained while
-  collapsed and re-shown on re-open.
+  the panel between expanded and collapsed. Collapsed state uses
+  `display: none` — the panel is **fully removed** from the layout, not shrunk
+  to a thin handle. History is retained while collapsed and re-shown on
+  re-open.
 - Lifecycle: `on_mount` starts proxy + checker and sets the subtitle to the
   proxy URL; `on_unmount` stops refresh, checker, proxy.
 - Status rendering: disabled / checking… / UP (with metrics) / online / DOWN.

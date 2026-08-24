@@ -12,6 +12,7 @@ import threading
 from collections import deque
 from typing import Optional
 
+import httpx
 from rich.cells import cell_len
 
 from textual.app import App, ComposeResult
@@ -188,9 +189,10 @@ class ConfirmModal(ModalScreen[bool]):
     BINDINGS = [Binding("y", "yes", "Yes"), Binding("escape", "no", "No"),
                 Binding("n", "no", "No")]
 
-    def __init__(self, message: str, **kw) -> None:
+    def __init__(self, message: str, *, default_focus: str = "yes", **kw) -> None:
         super().__init__(**kw)
         self.message = message
+        self.default_focus = default_focus  # "yes" | "no"
 
     def compose(self) -> ComposeResult:
         yield Container(
@@ -202,6 +204,13 @@ class ConfirmModal(ModalScreen[bool]):
             Static("[dim]y / n / esc[/dim]", classes="modal-foot"),
             classes="modal confirm",
         )
+
+    def on_mount(self) -> None:
+        btn_id = "confirm-yes" if self.default_focus == "yes" else "confirm-no"
+        try:
+            self.query_one(f"#{btn_id}", Button).focus()
+        except Exception:  # noqa: BLE001
+            pass
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "confirm-yes":
@@ -256,6 +265,86 @@ class ModelSelectModal(ModalScreen[Optional[str]]):
         self.dismiss(None)
 
 
+class ChatModal(ModalScreen):
+    """Small in-app chat window to talk to an LLM through the proxy.
+
+    Sends a keep-context conversation to the router's OpenAI-compatible
+    `/v1/chat/completions` endpoint on the loopback listener, so traffic flows
+    through the real routing/fallback/statistics path (it shows up in the
+    access table). For "quick chit chat" only — no model picker, uses the
+    configured default model.
+    """
+
+    BINDINGS = [Binding("escape", "close", "Close")]
+
+    def __init__(self, registry: Registry, **kw) -> None:
+        super().__init__(**kw)
+        self.reg = registry
+        self.history: list[tuple[str, str]] = []  # (role, content)
+
+    def compose(self) -> ComposeResult:
+        default_model = self.reg.default_model or "(default)"
+        yield Container(
+            Label(f"CHAT — via proxy, model: {default_model}", classes="modal-title"),
+            Log(id="chat-log", highlight=True, max_lines=300, auto_scroll=True),
+            Input(placeholder="message… (Enter to send)", id="chat-input"),
+            Static("[b]Enter[/b] send    [dim]Esc[/dim] close", classes="modal-foot"),
+            classes="modal chat-modal",
+        )
+
+    def on_mount(self) -> None:
+        self.query_one("#chat-input", Input).focus()
+
+    def _chat_log(self) -> Log:
+        return self.query_one("#chat-log", Log)
+
+    def _refresh(self) -> None:
+        log = self._chat_log()
+        log.clear()
+        for role, content in self.history:
+            who = "you" if role == "user" else "llm"
+            log.write(f"[{who}] {content}")
+            log.write("\n")
+
+    def on_input_submitted(self, ev: Input.Submitted) -> None:
+        text = ev.input.value.strip()
+        if not text:
+            return
+        ev.input.value = ""
+        self.history.append(("user", text))
+        self._refresh()
+        self._chat_log().write("… (waiting for the model)…\n")
+        self.run_worker(self._send(), group="chat")
+
+    async def _send(self) -> None:
+        url = f"http://127.0.0.1:{self.reg.proxy_port}/v1/chat/completions"
+        payload: dict = {
+            "messages": [{"role": role, "content": content}
+                         for role, content in self.history],
+            "stream": False,
+        }
+        if self.reg.default_model:
+            payload["model"] = self.reg.default_model
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
+                r = await client.post(url, json=payload)
+            if r.status_code == 200:
+                reply = r.json()["choices"][0]["message"]["content"].strip()
+            else:
+                try:
+                    err = r.json().get("error", {}).get("message", r.text[:200])
+                except Exception:  # noqa: BLE001
+                    err = r.text[:200]
+                reply = f"(error {r.status_code}) {err}"
+        except Exception as e:  # noqa: BLE001
+            reply = f"(error) {e}"
+        self.history.append(("assistant", reply))
+        self._refresh()
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
 # ---------------------------------------------------------------------------
 # Main App
 # ---------------------------------------------------------------------------
@@ -300,6 +389,8 @@ class LlmodemApp(App):
         background: $surface;
     }
     .select-modal { height: 20; }
+    .chat-modal { width: 78; height: 28; }
+    #chat-log { height: 1fr; border: round #3a3a3a; }
     .modal-title { text-style: bold; margin-bottom: 1; }
     .confirm { width: 52; }
     .modal-btn { margin: 1 1 0 0; }
@@ -323,6 +414,7 @@ class LlmodemApp(App):
         Binding("shift+d", "del", "delete"),
         Binding("x", "del", "delete"),
         Binding("m", "default_model", "default model"),
+        Binding("c", "chat", "chat"),
         Binding("r", "refresh", "check now"),
         Binding("l", "toggle_log", "log"),
         Binding("q", "quit", "quit"),
@@ -667,6 +759,18 @@ class LlmodemApp(App):
             return
         self._log_expanded = not self._log_expanded
         panel.set_class(not self._log_expanded, "collapsed")
+
+    def action_chat(self) -> None:
+        self.push_screen(ChatModal(self.reg))
+
+    async def action_quit(self) -> None:  # noqa: D102
+        def _done(ok: Optional[bool]) -> None:
+            if ok:
+                self.exit()
+
+        # Quit confirmation defaults to *No* so a stray press of q won't tear
+        # the app down; the user must explicitly confirm Yes (or press y).
+        self.push_screen(ConfirmModal("Quit llmodem?", default_focus="no"), _done)
 
 
 def main() -> None:
