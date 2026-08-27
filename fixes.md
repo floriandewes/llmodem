@@ -1,71 +1,75 @@
 # Remaining fixes
 
-Findings from the engineering review that are **not done yet**.
-Already shipped: online-only routing, Settings (`s`) General tab
-(`offline_policy` / `unknown_model_policy`), `/v1/{tail}` passthrough, access
-log `served` column, SSE Content-Type taken from upstream.
+All items below the "Later" line are **done** in this tree (branch
+`cursor/settings-online-routing`). This file is kept as the single source of
+truth for the items that were on the backlog; the "Later" section is
+production-shaped work that is intentionally **not** part of this experimental
+vLLM switcher.
 
-This is still an experimental vLLM switcher. Items under **Later** are real,
-but they are production-shaped and not the next work.
+Items still under **Later** are real, but they are production-shaped and not
+the next work.
 
 ---
 
-## Routing / proxy
+## Routing / proxy — DONE
 
 - **Mid-flight failover.** If the chosen online endpoint 5xxs or times out,
-  try the next online host that has the same model before applying
-  `offline_policy`. One retry, same request body, is enough.
-- **`r` does not probe.** `action_refresh` only reconciles checker tasks.
-  Make `r` call `_check` immediately on every enabled endpoint.
-- **Load is display-only.** Queue / GPU / running are scraped then ignored
-  at pick time. Among *online* endpoints that have the model, prefer lowest
-  `queue`, then lowest `running`.
-- **`tokens/s` is a counter.** `vllm:iteration_tokens_total` is cumulative,
-  not a rate, and the extractor can also match `vllm_num_preemptions_total`.
-  Compute a delta over the check interval, or stop labelling it `t/s`.
-- **`/v1/models` last-writer-wins.** Two hosts serving the same id show a
-  single `owned_by`. Accumulate `endpoints: [...]` instead.
-- **ChatModal binds `127.0.0.1`.** Use `proxy_host` when it is a real bind
-  address; when it is `0.0.0.0`, keep `127.0.0.1`.
-- **`fallback_policy` is dead.** Still loaded/saved (`highest` | `default`)
-  but the router never reads it. Remove it, or stop writing it.
+  the proxy retries the next eligible online host that serves the same model
+  (lowest load first) — one retry, same request body — before applying
+  `offline_policy`. A non-5xx upstream response (e.g. 4xx) is relayed, not
+  retried.
+- **`r` probes now.** `action_refresh` runs an immediate `_check` on every
+  enabled endpoint (reusing the checker's shared client), not just task
+  reconciliation.
+- **Load-aware pick.** Among *online* endpoints that have the requested model,
+  routing prefers lowest `queue`, then lowest `running`, then the existing
+  priority order.
+- **`tokens/s` is a real rate.** The scraper returns a cumulative
+  `tokens_total`; the checker derives a genuine tokens/s rate as its delta over
+  the check interval. `vllm_num_preemptions_total` is no longer matched.
+- **`/v1/models` accumulates.** Each model id aggregates every serving
+  endpoint into `endpoints: [...]` (and `owned_by` lists them); no more
+  last-writer-wins.
+- **ChatModal bind address.** Uses `proxy_host` when it is a real bind
+  address; keeps `127.0.0.1` for the `0.0.0.0` catch-all.
+- **`fallback_policy` removed.** Dead symbol deleted from code and config.
 
-## Runtime
+## Runtime — DONE
 
-- New `aiohttp.ClientSession` per proxied request and new
-  `httpx.AsyncClient` per checker probe. Reuse one of each for the process
-  lifetime.
-- `Registry.save()` is a non-atomic `write_text`. Write `*.tmp` then
-  `os.replace`.
-- `config.json` holds API keys in plaintext with no `chmod 600`.
+- One `aiohttp.ClientSession` (proxy) and one `httpx.AsyncClient` (checker) are
+  reused for the process lifetime and closed on shutdown.
+- `Registry.save()` writes `*.tmp` then `os.replace` (atomic), then `chmod
+  600` since `config.json` holds API keys in plaintext.
 
-## TUI
+## TUI — DONE
 
-- **Priority reorder has no key.** `action_move_up` / `action_move_down`
-  exist; nothing binds them. README still says you can move endpoints
-  up/down. Add keys that do not fight ↑/↓ selection, e.g. `[` / `]`.
-- Settings tabs exist but only **General** is filled. Optional later: Proxy
-  (bind host/port) and Checker (interval, scrape on/off).
+- Priority reorder keys bound: `+` moves the selection up, `-` moves it down.
+  They do not conflict with ↑/↓ selection.
+- Settings tabs still only populate **General** (Proxy / Checker tabs are an
+  optional later item, deliberately not added).
 
-## Tests
+## Tests — DONE
 
-- Three standalone scripts, not pytest. Shared `.test-config.json` and
-  fixed ports (`10001–10003`, `18000`, `18001`) so they cannot run in
-  parallel. Switch to pytest + ephemeral ports.
-- Chat Pilot test treats any non-empty assistant string as success,
-  including a 502 error body.
-- No coverage for streaming relay, `r` actually probing, or load-based
-  pick (once that exists).
+- Converted the three standalone scripts to a **pytest** suite in `tests/`
+  with ephemeral ports and per-test temp configs, so they run in parallel
+  (verified under `pytest -n 3`).
+- Coverage added for: mid-flight failover (retry + exhaustion→offline policy),
+  load-based pick (queue, running, priority tiebreak), `r` actually probing,
+  streaming relay, `/v1/models` endpoint accumulation, and the ChatModal using
+  the correct bind address.
+- The Chat Pilot test asserts a **genuine upstream reply** (real mock tag), not
+  merely a non-empty string, and verifies a non-2xx error body is surfaced as
+  an error rather than a successful assistant reply.
 
-## Docs / dead code
+## Docs / dead code — DONE
 
-- README install path is `~/quantenland.ai/llmodem` (this tree is
-  `llmodem-dev`) and Python 3.14, while `requires-python` is `>=3.11`.
-- `LOG_PATH` is defined and unused.
-- `_CONTENT_TYPES` in `proxy.py` and `NGINX_DEFAULT` in `checker.py` are
-  unused.
-- `ARCHITECTURE.md` / `MODULES.md` still describe the old silent-fallback
-  router and unused `fallback_policy`.
+- README install path + Python-version drift corrected (`>=3.11`).
+- `LOG_PATH` (endpoints.py), `_CONTENT_TYPES` (proxy.py), `NGINX_DEFAULT`
+  (checker.py) deleted.
+- `ARCHITECTURE.md` / `MODULES.md` / `API.md` updated to reflect the new
+  load-aware, failover router and the removal of `fallback_policy`.
+
+---
 
 ## Later (not this app yet)
 
@@ -77,3 +81,5 @@ but they are production-shaped and not the next work.
 - The proxy’s own Prometheus `/metrics`.
 - XDG config dir. Keep `~/quantenland.ai/llmodem/config.json` +
   `LLMODEM_DIR` for now.
+- Settings tabs for **Proxy** (bind host/port) and **Checker** (interval,
+  global scrape on/off). Only **General** is populated.

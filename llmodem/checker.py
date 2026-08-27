@@ -22,8 +22,6 @@ from . import metrics as metrics_mod
 
 log = logging.getLogger("llmodem.checker")
 
-NGINX_DEFAULT = {"error": "nginx closed connection", "latency_ms": None, "online": False}
-
 
 class Checker:
     def __init__(self, registry: Registry, on_update: Optional[Callable[[], None]] = None) -> None:
@@ -31,6 +29,14 @@ class Checker:
         self.on_update = on_update
         self._tasks: dict[str, asyncio.Task] = {}
         self._stop = False
+        # One httpx.AsyncClient for the process lifetime (reused for every
+        # probe and /metrics scrape), closed on shutdown.
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
+        return self._client
 
     async def start(self) -> None:
         self._stop = False
@@ -63,6 +69,9 @@ class Checker:
         for t in self._tasks.values():
             t.cancel()
         self._tasks.clear()
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
 
     async def _loop(self, ep: Endpoint) -> None:
         interval = float(ep.extra.get("check_interval_s", DEFAULT_CHECK_INTERVAL))
@@ -90,8 +99,7 @@ class Checker:
         url = ep.base_url.rstrip("/") + "/models"
         start = time.time()
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                r = await client.get(url, headers=headers)
+            r = await self._http().get(url, headers=headers)
             duration = (time.time() - start) * 1000.0
             if r.status_code == 200:
                 try:
@@ -112,8 +120,10 @@ class Checker:
                 ep.capabilities = caps
                 if ep.extra.get("scrape_metrics", True):
                     try:
-                        ep.metrics = await metrics_mod.scrape_endpoint(ep.base_url, ep.api_key)
+                        ep.metrics = await metrics_mod.scrape_endpoint(
+                            ep.base_url, ep.api_key, client=self._http())
                         ep.metrics_error = None
+                        self._derive_tokens_rate(ep)
                     except Exception as e:  # noqa: BLE001
                         ep.metrics_error = str(e)
                         ep.metrics = {}
@@ -133,3 +143,35 @@ class Checker:
             ep.latency_ms = None
             ep.last_error = f"error: {e}"
             ep.last_checked = time.time()
+
+    def _derive_tokens_rate(self, ep: Endpoint) -> None:
+        """Convert a cumulative token counter into a tokens/s rate.
+
+        The scraper hands us a cumulative `tokens_total` counter (it is not a
+        rate, and `vllm_num_preemptions_total` is not matched). We compute a
+        real rate as the delta of that counter over the elapsed time between
+        this and the previous probe. With only one sample there is no rate, so
+        `tokens_s` is left absent (the TUI hides it rather than mis-label it).
+        """
+        m = (ep.metrics.get("metrics") or {})
+        total = m.get("tokens_total")
+        if total is None:
+            m.pop("tokens_s", None)
+            ep._tokens_prev_total = None
+            ep._tokens_prev_ts = None
+            return
+        now = time.time()
+        prev_total = ep._tokens_prev_total
+        prev_ts = ep._tokens_prev_ts
+        if (prev_total is not None and prev_ts is not None and now > prev_ts
+                and total >= prev_total):
+            dt = now - prev_ts
+            if dt > 0:
+                m["tokens_s"] = (total - prev_total) / dt
+            else:
+                m.pop("tokens_s", None)
+        else:
+            # first sample (or counter reset) — no rate yet
+            m.pop("tokens_s", None)
+        ep._tokens_prev_total = total
+        ep._tokens_prev_ts = now

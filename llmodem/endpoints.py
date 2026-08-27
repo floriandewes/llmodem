@@ -12,7 +12,6 @@ from typing import Any, Optional
 
 APP_DIR = Path(os.environ.get("LLMODEM_DIR", Path.home() / "quantenland.ai" / "llmodem"))
 CONFIG_PATH = APP_DIR / "config.json"
-LOG_PATH = APP_DIR / "llmodem.log"
 
 DEFAULT_PROXY_HOST = "127.0.0.1"
 DEFAULT_PROXY_PORT = 8000
@@ -27,6 +26,12 @@ DEFAULT_OFFLINE_POLICY = "error"
 # "fallback" | "fallback_notice" | "error"
 UNKNOWN_MODEL_POLICIES = ("fallback", "fallback_notice", "error")
 DEFAULT_UNKNOWN_MODEL_POLICY = "fallback_notice"
+
+# When enabled, fallback resolution that targets a single default model is
+# extended: if the default model itself is unreachable, llmodem walks an
+# ordered chain of other reachable models (highest-priority first) instead of
+# erroring. Opt-in; see docs/PROPOSED_FIXES.md.
+DEFAULT_MODEL_FALLBACK = False
 
 
 def _coerce_choice(value: Any, allowed: tuple[str, ...], default: str) -> str:
@@ -120,6 +125,10 @@ class Endpoint:
         self.capabilities: dict[str, list[str]] = {}   # capability -> model ids
         self.metrics: dict[str, Any] = {}
         self.metrics_error: Optional[str] = None
+        # Runtime token-counter state for deriving a tokens/s rate from
+        # cumulative vLLM counters across check intervals. Not persisted.
+        self._tokens_prev_total: Optional[float] = None
+        self._tokens_prev_ts: Optional[float] = None
 
     @property
     def client_base(self) -> str:
@@ -164,9 +173,10 @@ class Registry:
         self.endpoints: list[Endpoint] = []
         self.default_endpoint_id: Optional[str] = None
         self.default_model: Optional[str] = None
-        self.fallback_policy = "highest"  # persisted, unused by the router
         self.offline_policy = DEFAULT_OFFLINE_POLICY
         self.unknown_model_policy = DEFAULT_UNKNOWN_MODEL_POLICY
+        self.model_fallback_enabled = DEFAULT_MODEL_FALLBACK
+        self.model_order: list[str] = []
         self.proxy_host = DEFAULT_PROXY_HOST
         self.proxy_port = DEFAULT_PROXY_PORT
         self.load()
@@ -185,12 +195,15 @@ class Registry:
             self.endpoints.sort(key=lambda e: e.order)
             self.default_endpoint_id = data.get("default_endpoint_id")
             self.default_model = data.get("default_model")
-            self.fallback_policy = data.get("fallback_policy", "highest")
             self.offline_policy = _coerce_choice(
                 data.get("offline_policy"), OFFLINE_POLICIES, DEFAULT_OFFLINE_POLICY)
             self.unknown_model_policy = _coerce_choice(
                 data.get("unknown_model_policy"), UNKNOWN_MODEL_POLICIES,
                 DEFAULT_UNKNOWN_MODEL_POLICY)
+            self.model_fallback_enabled = bool(
+                data.get("model_fallback_enabled", DEFAULT_MODEL_FALLBACK))
+            self.model_order = [m for m in data.get("model_order", [])
+                                if isinstance(m, str)]
             self.proxy_host = data.get("proxy", {}).get("host", DEFAULT_PROXY_HOST)
             self.proxy_port = int(data.get("proxy", {}).get("port", DEFAULT_PROXY_PORT))
 
@@ -200,13 +213,23 @@ class Registry:
                 "endpoints": [e.to_dict() for e in self.endpoints],
                 "default_endpoint_id": self.default_endpoint_id,
                 "default_model": self.default_model,
-                "fallback_policy": self.fallback_policy,
                 "offline_policy": self.offline_policy,
                 "unknown_model_policy": self.unknown_model_policy,
+                "model_fallback_enabled": self.model_fallback_enabled,
+                "model_order": list(self.model_order),
                 "proxy": {"host": self.proxy_host, "port": self.proxy_port},
             }
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+            # Write atomically (tmp + os.replace) so a crash mid-save can never
+            # truncate config.json, then tighten permissions since API keys are
+            # stored in plaintext.
+            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+            os.replace(tmp, self._path)
+            try:
+                os.chmod(self._path, 0o600)
+            except OSError:  # pragma: no cover - non-POSIX / exotic fs
+                pass
             self._reindex_orders()
 
     def _reindex_orders(self) -> None:
@@ -265,6 +288,30 @@ class Registry:
             self._reindex_orders()
             self.save()
 
+    def move_model(self, model: str, delta: int) -> None:
+        """Move a model up (-1) or down (+1) in the user model order.
+
+        Operates on the full current display order (`ordered_models`, which
+        includes models not yet explicitly ordered) and persists the resulting
+        whole order, so a move always swaps with a real neighbour even when the
+        user has not touched every model.
+        """
+        with self._lock:
+            ordered = self.ordered_models()
+            if model not in ordered:
+                return
+            idx = ordered.index(model)
+            ni = idx + delta
+            if ni < 0 or ni >= len(ordered):
+                # No room to move, but still commit the current order so the
+                # model is registered (a first press on an unordered model).
+                self.model_order = list(ordered)
+                self.save()
+                return
+            ordered[idx], ordered[ni] = ordered[ni], ordered[idx]
+            self.model_order = list(ordered)
+            self.save()
+
     def get(self, ep_id: str) -> Optional[Endpoint]:
         with self._lock:
             return next((e for e in self.endpoints if e.id == ep_id), None)
@@ -311,3 +358,49 @@ class Registry:
                 for m in e.models:
                     out.setdefault(m, []).append(e.name)
         return out
+
+    def ordered_models(self) -> list[str]:
+        """Discovered models in user order for display and fallback.
+
+        Explicit user model order comes first; any model not yet in the order
+        (newly discovered) is appended in sorted order so it never disappears
+        from the window. Includes models from enabled endpoints regardless of
+        online state (down hosts keep their last-known models visible).
+        """
+        with self._lock:
+            available = list(self.all_models().keys())
+            result = [m for m in self.model_order if m in available]
+            seen = set(result)
+            for m in sorted(available):
+                if m not in seen:
+                    seen.add(m)
+                    result.append(m)
+            return result
+
+    def model_fallback_chain(self) -> list[str]:
+        """Reachable models in user fallback order.
+
+        Fallback follows the **user's model order** (`ordered_models`), filtered
+        to models that an online endpoint currently serves — a down box can't
+        carry traffic. Deliberately NOT endpoint priority: model preference is
+        owned by the MODELS window order you set (`+`/`-`), not host order.
+        """
+        chain: list[str] = []
+        with self._lock:
+            for m in self.ordered_models():
+                if self.find_online_endpoints_with_model(m):
+                    chain.append(m)
+        return chain
+
+    def fallback_model_order(self) -> list[str]:
+        """Ordered model candidates for fallback: default model first, then the
+        remaining reachable models in user model order (deduped against default).
+
+        The default model is deliberately the first preference even though the
+        chain reflects user order — "fall back to the default model; if it is
+        *not* reachable, then the other models."
+        """
+        chain = self.model_fallback_chain()
+        if self.default_model and self.default_model in chain:
+            chain.remove(self.default_model)
+        return ([self.default_model] if self.default_model else []) + chain

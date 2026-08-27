@@ -33,14 +33,19 @@ def _parse_metrics_text(text: str) -> dict[str, float]:
 
 
 def _extract(parsed: dict[str, float]) -> dict[str, Any]:
-    """Pick the interesting counters out of the flat {name: value} map."""
+    """Pick the interesting counters out of the flat {name: value} map.
+
+    `tokens_total` is the raw *cumulative* counter (a delta over time gives a
+    rate). `vllm_num_preemptions_total` is deliberately NOT matched here — it
+    is a different counter (preemptions, not generated tokens).
+    """
     want: dict[str, Optional[float]] = {
-        "tokens_s": None, "queue": None, "running": None,
+        "tokens_total": None, "queue": None, "running": None,
         "gpu_util": None, "cache_util": None, "swapped": None,
     }
     for key, pat in {
-        "tokens_s": r"(?i)vllm:iteration_tokens_total|vllm:generation_tokens_total|"
-                   r"vllm_num_preemptions_total|llm:.*tokens.*_s|vllm:(.*)tokens.*sum",
+        "tokens_total": r"(?i)vllm:iteration_tokens_total|vllm:generation_tokens_total|"
+                        r"llm:.*tokens.*_s|vllm:(.*)tokens.*sum",
         "queue": r"(?i)vllm:num_requests_waiting|vllm_num_requests_waiting",
         "running": r"(?i)vllm:num_requests_running|vllm_num_requests_running|"
                    r"vllm:num_requests_swapped",
@@ -57,13 +62,22 @@ def _extract(parsed: dict[str, float]) -> dict[str, Any]:
     return {"metrics": want, "raw_count": len(parsed)}
 
 
-async def scrape_endpoint(base_url: str, api_key: str = "", timeout: float = 8.0) -> dict[str, Any]:
-    """Try to scrape prometheus metrics from an endpoint. Returns dict or raises."""
+async def scrape_endpoint(base_url: str, api_key: str = "", timeout: float = 8.0,
+                          client: Optional[httpx.AsyncClient] = None) -> dict[str, Any]:
+    """Try to scrape prometheus metrics from an endpoint. Returns dict or raises.
+
+    `client` may be a long-lived `httpx.AsyncClient` to reuse (the checker's
+    single shared client). When omitted, a short-lived client is created for
+    this call.
+    """
     url = base_url.rstrip("/")
     candidates = [url + "/metrics", url.replace("/v1", "", 1) + "/metrics"]
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     last_err: Optional[Exception] = None
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    owned = client is None
+    if owned:
+        client = httpx.AsyncClient(timeout=timeout)
+    try:
         for cand in candidates:
             try:
                 r = await client.get(cand, headers=headers)
@@ -76,4 +90,7 @@ async def scrape_endpoint(base_url: str, api_key: str = "", timeout: float = 8.0
                 last_err = RuntimeError(f"HTTP {r.status_code}")
             except Exception as e:  # noqa: BLE001
                 last_err = e
+    finally:
+        if owned:
+            await client.aclose()
     raise RuntimeError(f"no /metrics at {base_url}: {last_err}")

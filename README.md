@@ -1,4 +1,6 @@
-# llmodem — transparent OpenAI-compatible endpoint switch + router
+# llmodem ("buzzard") — transparent OpenAI-compatible endpoint switch + router
+
+Alias: **buzzard**.
 
 Multi-endpoint management, routing and monitoring for your changing LLM
 infrastructure. Runs a **local OpenAI-compatible proxy** that your other tools
@@ -8,12 +10,22 @@ it.
 ## What it does
 
 - **Transparent proxy**: point any tool at `http://127.0.0.1:8000/v1`.
-  llmodem routes the request to the highest-priority available endpoint that
-  serves the requested model and rewrites model names in both directions.
+  llmodem routes the request to the best *online* endpoint that serves the
+  requested model and rewrites model names in both directions. Among online
+  endpoints that have the model it prefers the lowest loaded (queue, then
+  running), falling back to the priority order as the tiebreak; a chosen
+  endpoint that 5xxs or times out triggers one failover to the next eligible
+  online host before `offline_policy` applies.
 - **Fallback**: if a requested model isn't available, behaviour is chosen in
   Settings (`s`): silent fallback, fallback with an agent-visible notice, or
   HTTP 404. Down endpoints never receive traffic — also configurable
   (503 / chat notice / reroute to default). See `docs/PROPOSED_FIXES.md`.
+- **Model fallback chain**: optionally (Settings → *Model fallback chain*)
+  llmodem falls back to the **default model** first, and if *that* is
+  unreachable, walks the other currently-reachable models in **your model
+  order** instead of erroring. Model order is set in the MODELS window with
+  `+` / `-` (same gesture as endpoints), persisted in
+  `config.json` as `model_order`.
 - **Background engine**: constantly checks endpoint availability, discovers
   available models, guesses capabilities (vision / embedding / image / audio
   from model names), and scrapes Prometheus `/metrics` where available
@@ -26,6 +38,9 @@ it.
   instead of printing over the top of the terminal — so it no longer corrupts
   the display. Messages are only shown while the window is open (a bounded
   history is kept and shown again on re-open).
+- **Record inspection**: select a row in the ACCESS window and press `i` for
+  a detail view — the exact prompt and answer, per-request latency, token
+  usage, and routing note. Prompts/answers are stored as bounded previews.
 - **URL autocomplete / normalisation**: typing `10.10.1.11:8000` becomes
   `http://10.10.1.11:8000/v1`.
 
@@ -33,8 +48,8 @@ it.
 
 ```bash
 cd ~/quantenland.ai/llmodem
-uv venv --python 3.14 .venv
-uv pip install --python .venv/bin/python textual aiohttp httpx
+uv venv --python 3.12 .venv        # Python >= 3.11 (requires-python >=3.11)
+uv pip install --python .venv/bin/python textual aiohttp httpx pytest
 .venv/bin/python seed_config.py        # optional: seed with known endpoints
 .venv/bin/python -m llmodem            # start TUI + proxy
 ```
@@ -50,24 +65,44 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## Keys (TUI)
 
-Navigation uses the **cursor keys only**, and the same set of keys applies in
-every window (ENDPOINTS / MODELS / STATS-ACCESS / DEBUG LOG). ↑/↓ move the
-selection, ←/→ switch windows. All four windows share one identical legend.
+Each window (ENDPOINTS / MODELS / STATS-ACCESS / DEBUG LOG) shares one
+identical legend. Navigation is split cleanly:
 
-| Key         | Action                        |
-|-------------|-------------------------------|
-| `←` / `→`   | previous / next window        |
-| `↑` / `↓`   | move selection up / down      |
-| `n`         | add endpoint                  |
-| `e`         | edit / rename selected        |
-| `x`         | delete selected               |
-| `m`         | set default model             |
-| `s`         | settings                      |
-| `c`         | open chat window              |
-| `space`     | enable / disable selected     |
-| `r`         | trigger check cycle           |
-| `l`         | collapse / expand debug log   |
-| `q`         | quit (asks for confirmation)  |
+- **`Tab` / `Shift+Tab` switch windows.** One press moves straight to the next
+  real window — the layout wrapper boxes around each window are kept out of the
+  focus order so Tab never stalls on them.
+- **Arrow keys navigate *within* the current window.** `↑`/`↓` move the
+  selection; `←`/`→` move horizontally within the window.
+
+| Key            | Action                              |
+|----------------|-------------------------------------|
+| `Tab`          | next window                         |
+| `Shift+Tab`    | previous window                     |
+| `↑` / `↓`      | move selection up / down (in-window)|
+| `←` / `→`      | move left / right (in-window)       |
+| `+` / `-`      | move selected row up / down (endpoint or model) |
+| `n`            | add endpoint                        |
+| `e`            | edit / rename selected            |
+| `x`            | delete selected                   |
+| `m`            | set default model                 |
+| `s`            | settings                          |
+| `i`            | inspect selected ACCESS record (prompt/answer/stats) |
+| `c`            | open chat window                  |
+| `h`            | show keyboard reference (help)    |
+| `space`        | enable / disable selected         |
+| `r`            | trigger check cycle               |
+| `l`            | collapse / expand debug log       |
+| `q`            | quit (asks for confirmation)      |
+| `Ctrl+P`       | command palette (run commands)    |
+
+`h` opens a full keyboard reference listing every key above with a short
+description. The on-screen footer repeats this same general legend, leading
+with `Tab` and the cursor keys, then the bound commands. `Ctrl+P` opens
+Textual's command palette (switch screens, run actions). **Note for macOS
+Terminal users:** Terminal may swallow `Ctrl+P`
+(it's bound to "Previous Line" in some profiles) before it reaches llmodem —
+disable that remap (Terminal → Settings → Keyboard) if the palette doesn't open;
+`h` always works regardless.
 
 Enter also edits the selected endpoint, but that's intuitive so it's kept off
 the legend. Confirmation popups (delete and quit) are keyboard-only — no
@@ -76,8 +111,11 @@ triggers the destructive/quit action by accident.
 
 `c` opens a small chat window for quick chit-chat that talks to the LLM through
 the local proxy (so traffic is routed/fallbacked and appears in the access
-table). The `q` quit key asks "Quit llmodem?" and a stray `q` (or `enter`) won't
-tear the app down; confirm with `y`.
+table). The window has its own **model picker** — the request uses whatever is
+selected there (it starts at the default model but is never silently forced to
+it); move to the picker with `Tab`/`Space` to change it. The `q` quit key asks
+"Quit llmodem?" and a stray `q` (or `enter`) won't tear the app down; confirm
+with `y`.
 
 ## Config
 

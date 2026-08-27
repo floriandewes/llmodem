@@ -1,0 +1,444 @@
+"""Textual Pilot headless TUI tests on ephemeral ports.
+
+Covers: app composition, end-to-end CRUD flows, `r` actually probing, the
+ChatModal talking through the real proxy (asserting a genuine upstream reply,
+NOT merely a non-empty string — a 502 body must not count as success), quit
+confirmation, and the ChatModal bind-address fix.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+
+import pytest
+
+from _helpers import make_upstream, serve, free_port
+
+from llmodem.endpoints import Registry
+from llmodem.app import LlmodemApp, _chat_bind
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+# ---- bind-address fix (pure function, no pilot) ---------------------------
+
+def test_chat_bind_address():
+    # proxy_host is a real bind address -> used directly
+    assert _chat_bind("127.0.0.1") == "127.0.0.1"
+    assert _chat_bind("10.1.2.3") == "10.1.2.3"
+    # catch-all / empty -> loopback
+    assert _chat_bind("0.0.0.0") == "127.0.0.1"
+    assert _chat_bind("") == "127.0.0.1"
+    assert _chat_bind(None) == "127.0.0.1"
+
+
+# ---- full TUI pilot -------------------------------------------------------
+
+def test_tui_smoke_and_r_probes_and_chat(tmp_path):
+    async def go():
+        # real mock upstream so probes and chat have something real to hit
+        upstream, _reg = make_upstream(["model-alpha"], id_tag="mockup")
+        port = free_port()
+
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = port
+            reg.offline_policy = "error"
+            reg.unknown_model_policy = "fallback_notice"
+            ep = reg.add("mockup", base + "/v1")
+            ep.online = None
+            ep.models = []
+            reg.default_model = "model-alpha"
+
+            app = LlmodemApp(reg)
+
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause()
+                await pilot.pause(0.2)
+
+                # endpoints table lists the seeded endpoint
+                et = app.query_one("#endpoints-table")
+                assert et.row_count == 1, et.row_count
+                assert str(port) in app.sub_title, app.sub_title
+
+                # ---- r actually probes: reset state, press r, state returns ----
+                ep.online = None
+                ep.models = []
+                await pilot.press("r")
+                await pilot.pause(0.8)
+                assert ep.online is True, f"manual check did not probe: {ep.last_error}"
+                assert "model-alpha" in ep.models, ep.models
+                print("r probed endpoint: online=%s models=%s" % (ep.online, ep.models))
+
+                # ---- add endpoint modal + autocomplete preview ----
+                await pilot.press("n")
+                await pilot.pause(0.2)
+                modal = app.screen
+                url_in = modal.query_one("#f-url")
+                url_in.value = "10.20.30.40:7777"
+                await pilot.pause(0.2)
+                preview = modal.query_one("#f-preview").render()
+                plain = preview.plain if hasattr(preview, "plain") else str(preview)
+                assert "10.20.30.40:7777/v1" in plain, plain
+                url_in.value = "10.20.30.40:7777"
+                modal.query_one("#f-name").value = "temp-new"
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                assert et.row_count == 2
+                assert "temp-new" in [e.name for e in reg.ordered()]
+
+                # ---- ChatModal: real proxy round-trip, NOT 502-as-success ----
+                await pilot.press("c")
+                await pilot.pause(0.3)
+                from llmodem.app import ChatModal
+                assert isinstance(app.screen, ChatModal)
+                chat_in = app.screen.query_one("#chat-input")
+                chat_in.value = "hello"
+                await pilot.press("enter")
+                await pilot.pause(1.2)
+                h = app.screen.history
+                assert h[0] == ("user", "hello")
+                asst = h[1][1]
+                assert "reply-mockup-model-alpha" in asst, f"502/error body accepted as success: {asst!r}"
+                print("ChatModal got a genuine upstream reply:", asst)
+                await pilot.press("escape")
+                await pilot.pause(0.2)
+
+                # ---- a non-2xx error body must NOT look like assistant success ----
+                reg.offline_policy = "error"
+                for e in reg.ordered():
+                    if e.enabled:
+                        e.online = False
+                await pilot.press("c")
+                await pilot.pause(0.3)
+                chat2 = app.screen
+                chat2.query_one("#chat-input").value = "ping"
+                await pilot.press("enter")
+                await pilot.pause(1.0)
+                reply2 = chat2.history[1][1]
+                assert reply2.startswith("(error"), \
+                    f"non-2xx error body mistaken for a successful reply: {reply2!r}"
+                print("ChatModal surfaced the error, not a fake success:", reply2)
+                await pilot.press("escape")
+                await pilot.pause(0.2)
+
+                # ---- settings modal: save routing policies ----
+                await pilot.press("s")
+                await pilot.pause(0.3)
+                from llmodem.app import SettingsModal
+                assert isinstance(app.screen, SettingsModal)
+                # legend must teach the Space-to-select control, not assume it
+                foot = app.screen.query_one(".modal-foot").render().plain
+                assert "space" in foot and "select" in foot, foot
+                app.screen.query_one("#off-fallback").value = True
+                app.screen.query_one("#unk-error").value = True
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                assert reg.offline_policy == "fallback"
+                assert reg.unknown_model_policy == "error"
+
+                # ---- quit: keyboard-only, no buttons, Enter = No ----
+                await pilot.press("q")
+                await pilot.pause(0.3)
+                from llmodem.app import ConfirmModal
+                assert isinstance(app.screen, ConfirmModal)
+                assert not app.screen.query("Button")
+                await pilot.press("enter")  # No -> stays alive
+                await pilot.pause(0.3)
+                assert getattr(app, "_exit", False) is False
+                assert type(app.screen).__name__ == "Screen", type(app.screen).__name__
+                await pilot.press("q")
+                await pilot.pause(0.3)
+                await pilot.press("y")  # Yes -> quits
+                await pilot.pause(0.3)
+                assert getattr(app, "_exit", False) is True
+
+    _run(go())
+
+
+def test_reorder_keys_are_bound(tmp_path):
+    """The + / - reorder keys must be bound without stealing plain up/down."""
+    from llmodem.app import LlmodemApp
+    bindings = {b.key for b in LlmodemApp.BINDINGS}
+    assert "+" in bindings and "-" in bindings
+    for b in LlmodemApp.BINDINGS:
+        # cursor-key selection (up/down) is owned by DataTable natively; the
+        # app-level bindings must not rebind plain up/down.
+        assert b.key not in ("up", "down"), b.key
+
+
+def test_plus_minus_moves_model_in_models_window(tmp_path):
+    """Pressing - on a model in the MODELS window moves it down in model_order.
+
+    Also guards that + / - do NOT steal the keystroke: the gating only fires
+    when the MODELS/ENDPOINTS window is focused, so ordinary input is safe.
+    """
+    from llmodem.app import LlmodemApp
+    from _helpers import free_port
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.offline_policy = "error"
+        reg.unknown_model_policy = "fallback_notice"
+        ep = reg.add("mockup", "http://127.0.0.1:1/v1")
+        ep.online = False
+        ep.models = ["model-a", "model-b"]
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            # focus the MODELS window (one Tab from ENDPOINTS)
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#models-table"), app.focused
+            # move to the first model and press - to move it DOWN
+            await pilot.press("up")
+            await pilot.pause(0.05)
+            await pilot.press("-")
+            await pilot.pause(0.2)
+            assert reg.model_order == ["model-b", "model-a"], reg.model_order
+            # pressing + moves it back up
+            await pilot.press("+")
+            await pilot.pause(0.2)
+            assert reg.model_order == ["model-a", "model-b"], reg.model_order
+    _run(go())
+
+
+def test_footer_general_legend_lists_navigation_first(tmp_path):
+    """The on-screen general legend (footer) leads with Tab and the cursor
+    keys, and still lists the bound commands after them."""
+    from llmodem.app import LlmodemApp, GeneralFooter
+    from textual.widgets._footer import FooterKey
+    from textual.widgets import Footer
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.offline_policy = "error"
+        reg.unknown_model_policy = "fallback_notice"
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            footer = app.query_one(Footer)
+            assert isinstance(footer, GeneralFooter)
+            items = [(k.key_display, k.description)
+                     for k in footer.query(FooterKey)]
+            assert items[0] == ("Tab", "window"), items
+            # cursor keys grouped as one nav item with a real description
+            assert items[1] == ("↑ ↓ ← →", "nav"), items
+            # Shift+Tab was intentionally dropped from the general legend
+            assert not any(d == "Shift+Tab" for d, _ in items), items
+            # every key has a non-empty description (nothing rendered bare)
+            assert all(d for _g, d in items), items
+            # then the bound commands, then the palette
+            texts = [d for _d, d in items]
+            assert "add endpoint" in texts and "palette" in texts
+    _run(go())
+
+
+def test_chat_uses_selected_model_not_default(tmp_path):
+    """The chat request carries the model picked in the chat window, not the
+    global default model."""
+    async def go():
+        upstream, _reg = make_upstream(
+            ["model-alpha", "model-beta"], id_tag="mockup")
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            reg.offline_policy = "error"
+            reg.unknown_model_policy = "fallback_notice"
+            ep = reg.add("mockup", base + "/v1")
+            ep.online = None
+            ep.models = []
+            reg.default_model = "model-alpha"  # the *wrong* one on purpose
+
+            app = LlmodemApp(reg)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                await pilot.press("c")
+                await pilot.pause(0.3)
+                from llmodem.app import ChatModal
+                assert isinstance(app.screen, ChatModal)
+                picker = app.screen.query_one("#chat-model")
+                # starts at the default, but is freely changeable
+                assert picker.value == "model-alpha"
+                # choose a different model in this window
+                picker.value = "model-beta"
+                await pilot.pause(0.3)
+                assert app.screen._model == "model-beta"
+                title = app.screen.query_one("#chat-title").render().plain
+                assert "model-beta" in title and "model-alpha" not in title
+                # send and confirm the selected model was routed, not default
+                app.screen.query_one("#chat-input").value = "hi"
+                await pilot.press("enter")
+                await pilot.pause(1.2)
+                reply = app.screen.history[1][1]
+                assert "reply-mockup-model-beta" in reply, reply
+                assert "model-alpha" not in reply, reply
+                print("chat routed to selected model (not default):", reply)
+    _run(go())
+
+
+def test_inspect_opens_detail_modal(tmp_path):
+    """Pressing i on a selected ACCESS row opens the inspect modal with the
+    prompt/answer; Esc closes it. `i` does nothing when the ACCESS window is
+    not focused."""
+    from llmodem.app import LlmodemApp, InspectModal
+    from llmodem.stats import AccessRecord
+    from _helpers import free_port
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.offline_policy = "error"
+        reg.unknown_model_policy = "fallback_notice"
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            # inject an access record the same shape the proxy writes
+            app.stats.record(AccessRecord(
+                ts=time.time(), endpoint_name="dummy", requested_model="mod-a",
+                served_model="mod-a", action="chat/completions", status=200,
+                duration_ms=12.3, tokens_in=5, tokens_out=9,
+                note="", prompt="user: hello inspect", reply="this is the answer"))
+            app._refresh_all()
+            await pilot.pause(0.1)
+            # focus the ACCESS window: Tab twice from ENDPOINTS
+            await pilot.press("tab")
+            await pilot.pause(0.05)
+            await pilot.press("tab")
+            await pilot.pause(0.05)
+            assert app.focused is app.query_one("#access-table"), app.focused
+            # selection defaults to the (single) top row
+            await pilot.press("i")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, InspectModal), type(app.screen).__name__
+            parts = []
+            for s in app.screen.query(".inspect-content"):
+                r = s.render()
+                parts.append(r.plain if hasattr(r, "plain") else str(r))
+            texts = " ".join(parts)
+            assert "user: hello inspect" in texts
+            assert "this is the answer" in texts
+            # metadata rows (endpoint/model/status/latency) are present too
+            row_texts = []
+            for s in app.screen.query("#inspect-body Static"):
+                r = s.render()
+                pt = r.plain if hasattr(r, "plain") else str(r)
+                row_texts.append(pt)
+            joined = " ".join(row_texts)
+            assert "mod-a" in joined
+            assert "chat/completions" in joined
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            assert type(app.screen).__name__ == "Screen"
+    _run(go())
+
+
+def test_help_screen_lists_all_keys_incl_palette(tmp_path):
+    """`h` opens the keyboard reference listing every key incl. the palette.
+
+    Also guards that the command palette (Ctrl+P) is actually wired up, since
+    the user relies on it — a regression here would re-break discoverability.
+    """
+    from llmodem.app import LlmodemApp, HelpModal, _HELP_ROWS
+    from _helpers import free_port
+    from textual.command import CommandPalette
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.offline_policy = "error"
+        reg.unknown_model_policy = "fallback_notice"
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            # palette key must be bound (Textual auto-adds it)
+            assert any(
+                getattr(b[1] if isinstance(b, tuple) else b, "action", None)
+                == "command_palette" for b in app._bindings)
+            # h opens the reference
+            await pilot.press("h")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, HelpModal), type(app.screen).__name__
+            body = app.screen.query_one(".help-body").render().plain
+            for key, _desc in _HELP_ROWS:
+                assert key in body, f"{key!r} missing from help"
+            assert "Ctrl+P" in body and "Command palette" in body
+            # close via h
+            await pilot.press("h")
+            await pilot.pause(0.2)
+            assert type(app.screen).__name__ == "Screen"
+            # reopen, close via Esc
+            await pilot.press("h")
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, HelpModal)
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            assert type(app.screen).__name__ == "Screen"
+            # Ctrl+P still opens the real command palette (not swallowed by h)
+            await pilot.press("ctrl+p")
+            await pilot.pause(0.4)
+            assert isinstance(app.screen, CommandPalette), type(app.screen).__name__
+    _run(go())
+
+
+def test_tab_advances_one_window_per_press(tmp_path):
+    """Tab must move to the next real window in ONE press (no wrapper detour).
+
+    The ScrollableContainer wrappers around each window are layout boxes, not
+    windows; they must not be focusable, otherwise Tab lands on them first and
+    the user has to press Tab twice (or more) to reach the next window.
+    """
+    from llmodem.app import LlmodemApp
+    from _helpers import free_port
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.offline_policy = "error"
+        reg.unknown_model_policy = "fallback_notice"
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            # focus starts on the first real window, not a wrapper
+            assert app.focused is app.query_one("#endpoints-table"), app.focused
+            # In-window navigation: arrows must stay inside the window, NOT
+            # switch windows — only Tab switches windows (per design).
+            await pilot.press("right")
+            await pilot.pause(0.05)
+            assert app.focused is app.query_one("#endpoints-table"), \
+                f"right arrow switched window: {app.focused}"
+            await pilot.press("down")
+            await pilot.pause(0.05)
+            assert app.focused is app.query_one("#endpoints-table"), \
+                f"down arrow switched window: {app.focused}"
+            # one Tab = directly to the next real window
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#models-table"), \
+                f"Tab landed on {app.focused} (wrapper detour?)"
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#access-table"), app.focused
+            await pilot.press("shift+tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#models-table"), app.focused
+            # no wrapper is ever focused
+            wrappers = {"endpoints", "models", "access"}
+            assert app.focused.id not in wrappers, app.focused
+    _run(go())

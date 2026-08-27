@@ -37,7 +37,6 @@ config = {
     "endpoints": endpoints,
     "default_endpoint_id": endpoints[0]["id"],
     "default_model": "deepseek-v4-flash-0731",
-    "fallback_policy": "highest",
     "offline_policy": "error",
     "unknown_model_policy": "fallback_notice",
     "proxy": {"host": "127.0.0.1", "port": 8000},

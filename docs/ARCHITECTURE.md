@@ -103,14 +103,23 @@ recomputed on each startup.
 
 Given a requested model:
 
-1. **Exact match available** → route to the **highest-priority** endpoint that
-   serves that model (from `Registry.find_endpoints_with_model`).
-2. **Not available anywhere** → fall back to the **default endpoint**
-   (`default_endpoint`) serving `default_model` (or its first discovered model,
-   or the requested model itself if the endpoint has no discovered models yet).
-   > Note: `fallback_policy` is **persisted but not consulted** by the router —
-   > both `"highest"` and `"default"` currently produce identical behaviour.
-3. **No endpoints configured** → `503 no_endpoint`.
+1. **Eligible set** = enabled endpoints that are *online* and have advertised
+   the model (`Registry.find_online_endpoints_with_model`).
+2. **Load-aware pick** — sort that set by `(queue, running, priority order)`
+   (lowest queue, then lowest running, then the existing priority order).
+   Missing load data sorts last.
+3. **Mid-flight failover** — forward to the first choice; if it 5xxs or times
+   out, retry **one** other eligible online endpoint with the same body. A
+   non-5xx upstream response (e.g. 404/422) is relayed to the client, not
+   retried.
+4. If the requested model is known but every host serving it is down **or**
+   every eligible host failed at runtime → `offline_policy` decides (503 /
+   chat notice / reroute to the default model).
+5. **Not advertised anywhere** → `unknown_model_policy` decides (fallback /
+   fallback-notice / 404).
+6. **No endpoints configured** → `503 no_endpoint`.
+
+`fallback_policy` was removed — the two settings above fully replace it.
 
 Model names are rewritten in **both** the outgoing request and the response so
 the client sees a stable, consistent model id.
@@ -124,8 +133,12 @@ the client sees a stable, consistent model id.
 | `endpoints[]` | array | ordered list of endpoint configs (id, name, base_url, api_key, enabled, order, check_interval_s, scrape_metrics) |
 | `default_endpoint_id` | str | which endpoint receives fallback traffic |
 | `default_model` | str | model used for fallback |
-| `fallback_policy` | "highest"\|"default" | fallback behaviour |
+| `offline_policy` | "error"\|"message"\|"fallback" | behaviour when every host for the model is down |
+| `unknown_model_policy` | "fallback"\|"fallback_notice"\|"error" | behaviour when the model is unadvertised |
 | `proxy.host` / `proxy.port` | str/int | local listener address |
+
+`save()` writes atomically (tmp + `os.replace`) and `chmod 600`s the file
+because API keys are stored in plaintext.
 
 Endpoint `order` is a derived field — `Registry.save()` re-normalises order
 indices to `0..n-1` before writing, so order is always contiguous.
@@ -136,10 +149,11 @@ indices to `0..n-1` before writing, so order is always contiguous.
   fine; for anything crossing untrusted networks, terminate TLS in front or use
   `https://` endpoints and add TLS to the proxy itself (not currently
   implemented).
-- API keys are stored **in plaintext** in `config.json`. The local listener
-  (`0.0.0.0:8000` in the shipped config) is open on all interfaces — anyone on
-  the network can reach the proxy and, in turn, the configured backends. No
-  authentication is required of local clients.
+- API keys are stored **in plaintext** in `config.json` (the file is `chmod
+  600` on save). The local listener (`0.0.0.0:8000` in the shipped config) is
+  open on all interfaces — anyone on the network can reach the proxy and, in
+  turn, the configured backends. No authentication is required of local
+  clients.
 - Only a fixed subset of upstream headers are forwarded (`content-type`,
   `accept`, `authorization`, and any `x-*` headers) — other headers are not
   passed through.
@@ -153,20 +167,27 @@ indices to `0..n-1` before writing, so order is always contiguous.
 - Capabilities (vision/embedding/image/audio) are **guessed from model names**,
   not confirmed — these can be wrong for exotic naming schemes.
 - Prometheus scraping targets both `/metrics` and `${base_without_/v1}/metrics`;
-  it is opportunistic and best-effort.
-- `fallback_policy` is persisted but **not read** by the router — both values
-  behave identically today (see §5).
-- The proxy does not retry across endpoints if an upstream call fails mid-flight.
+  it is opportunistic and best-effort. `tokens_s` is a real rate (delta of the
+  cumulative counter over the check interval), not the raw counter.
+- The proxy makes at most **one** failover attempt to another online endpoint;
+  if that also fails, `offline_policy` applies. A mid-stream failure after the
+  response has started is committed (best effort), not retried.
 - Header forwarding is intentionally narrow, so some clients may lose
   custom headers.
 
 ## 9. Testing
 
-Semantic, headless integration/smoke tests exist as standalone scripts (not a
-pytest suite), each spinning up mock aiohttp upstreams:
+Headless integration/smoke tests live in `tests/` as a **pytest suite**, each
+spinning up mock aiohttp upstreams on **ephemeral ports** with isolated temp
+configs, so they can be run in parallel:
 
-- `test_proxy.py` — routing + rewriting + fallback against two mock servers.
-- `test_checker.py` — probing + capability detection + metrics parsing.
-- `test_app.py` — Textual Pilot-driven TUI smoke test.
+- `tests/test_proxy.py` — routing, load-aware pick, failover, rewriting,
+  fallback, `/v1/models` accumulation, streaming relay.
+- `tests/test_checker.py` — probing, capability detection, metrics parsing,
+  tokens/s rate derivation.
+- `tests/test_app.py` — Textual Pilot-driven TUI smoke test, `r` probing,
+  ChatModal bind + genuine-reply assertion.
 
-See DEVELOPMENT.md for how to run them.
+Run with `.venv/bin/python -m pytest tests/ [-n N]`.
+
+See DEVELOPMENT.md for details.
