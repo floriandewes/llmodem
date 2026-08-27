@@ -35,10 +35,6 @@ _FORWARD = {"ok", "fallback", "fallback_notice"}
 # body, is enough" — so at most the first candidate plus one failover.
 _MAX_ATTEMPTS = 2
 
-# Inspect previews are bounded so the access log never holds unbounded user
-# content: prompt and answer are stored truncated to this many characters.
-_PREVIEW_LIMIT = 1000
-
 
 class _UpstreamFailed(Exception):
     """The upstream attempt failed (5xx, timeout, or transport error).
@@ -428,7 +424,7 @@ class Proxy:
 
     def _accum_sse(self, parts: list[str], usage: dict, sse_buf: bytes,
                    chunk: bytes, action: str) -> bytes:
-        """Accumulate a bounded reply preview + usage from an SSE byte stream."""
+        """Accumulate the full reply + usage from an SSE byte stream."""
         sse_buf += chunk
         while b"\n\n" in sse_buf:
             ev, sse_buf = sse_buf.split(b"\n\n", 1)
@@ -472,12 +468,11 @@ class Proxy:
             duration_ms=duration * 1000.0, note=note,
             tokens_in=int(usage.get("prompt_tokens", 0) or 0),
             tokens_out=int(usage.get("completion_tokens", 0) or 0),
-            prompt=prompt[:_PREVIEW_LIMIT], reply=reply[:_PREVIEW_LIMIT],
-            usage_raw=usage,
+            prompt=prompt, reply=reply, usage_raw=usage,
         ))
 
     def _prompt_preview(self, payload: Optional[dict]) -> str:
-        """Best-effort preview of the user's prompt (bounded)."""
+        """Full prompt text (all messages/roles) from the request payload."""
         if not isinstance(payload, dict):
             return ""
         msgs = payload.get("messages")
@@ -490,14 +485,14 @@ class Proxy:
                 if isinstance(content, str) and content:
                     parts.append(f"{m.get('role', '?')}: {content}")
             if parts:
-                return "\n".join(parts)[:_PREVIEW_LIMIT]
+                return "\n".join(parts)
         prompt = payload.get("prompt")
         if isinstance(prompt, str):
-            return prompt[:_PREVIEW_LIMIT]
+            return prompt
         return ""
 
     def _extract_reply(self, action: str, raw: bytes) -> tuple[str, dict]:
-        """Pull a reply preview + usage from a non-stream upstream JSON body."""
+        """Pull a reply + usage from a non-stream upstream JSON body."""
         try:
             obj = json.loads(raw)
         except Exception:  # noqa: BLE001

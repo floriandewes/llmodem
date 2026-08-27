@@ -40,7 +40,8 @@ it.
   history is kept and shown again on re-open).
 - **Record inspection**: select a row in the ACCESS window and press `i` for
   a detail view — the exact prompt and answer, per-request latency, token
-  usage, and routing note. Prompts/answers are stored as bounded previews.
+  usage, and routing note, in full (bounded only by the ACCESS window's
+  500-record buffer).
 - **URL autocomplete / normalisation**: typing `10.10.1.11:8000` becomes
   `http://10.10.1.11:8000/v1`.
 

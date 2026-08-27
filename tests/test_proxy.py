@@ -366,6 +366,38 @@ def test_captures_prompt_and_reply(tmp_path):
     _run(go())
 
 
+def test_captures_full_prompt_not_truncated(tmp_path):
+    """Inspect content is stored in FULL — a long prompt/answer is not cut to a
+    head (regression: previews used to be truncated at 1000 chars)."""
+    async def go():
+        long_content = "S" * 5000
+        upstream, _reg = make_upstream(["mod-xl"], id_tag="box")
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "c.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            ep = reg.add("box", base + "/v1")
+            ep.online = True
+            ep.models = ["mod-xl"]
+            stats = Stats()
+            proxy = Proxy(reg, stats, "127.0.0.1", reg.proxy_port)
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as c:
+                    r = await c.post(
+                        f"http://127.0.0.1:{reg.proxy_port}/v1/chat/completions",
+                        json={"model": "mod-xl",
+                              "messages": [{"role": "user", "content": long_content}]})
+                assert r.status_code == 200
+                rec = stats.recent(10)[-1]
+                assert long_content in rec.prompt, "prompt must not be truncated"
+                assert rec.prompt.endswith(long_content)
+                assert "reply-box-mod-xl" in rec.reply
+            finally:
+                await proxy.stop()
+    _run(go())
+
+
 def test_captures_reply_from_stream(tmp_path):
     """SSE streams also accumulate the assistant reply into the access log."""
     async def go():

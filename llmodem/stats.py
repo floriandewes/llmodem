@@ -21,7 +21,7 @@ class AccessRecord:
     tokens_in: int = 0
     tokens_out: int = 0
     note: str = ""
-    # Inspect detail: bounded previews of what was sent / returned.
+    # Inspect detail: full prompt/reply for the ACCESS window.
     prompt: str = ""
     reply: str = ""
     usage_raw: dict = field(default_factory=dict)
