@@ -5,6 +5,12 @@ requests to the highest-priority *online* endpoint that can serve the
 requested model. Down endpoints never receive traffic. Unknown-model and
 all-down behaviour is configured in Settings (offline_policy /
 unknown_model_policy).
+
+Routing is **load-aware** within the eligible set: among online endpoints
+that have the requested model we prefer lowest queue, then lowest running,
+then the existing priority order. If the chosen online endpoint 5xxs or times
+out, we make **one** retry to the next eligible online host with the same
+body, then apply `offline_policy` if that also fails.
 """
 
 from __future__ import annotations
@@ -12,7 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from aiohttp import web, ClientSession, ClientTimeout
@@ -22,18 +28,25 @@ from .stats import Stats, AccessRecord
 
 log = logging.getLogger("llmodem.proxy")
 
-_CONTENT_TYPES = {
-    "chat/completions": "chat/completions",
-    "embeddings": "embeddings",
-    "completions": "completions",
-    "images/generations": "images/generations",
-    "audio/speech": "audio/speech",
-    "audio/transcriptions": "audio/transcriptions",
-    "moderations": "moderations",
-}
-
 # Outcomes from _resolve. "ok" / "fallback*" forward; the rest short-circuit.
 _FORWARD = {"ok", "fallback", "fallback_notice"}
+
+# Upper bound on forwarding attempts for one request. "One retry, same request
+# body, is enough" — so at most the first candidate plus one failover.
+_MAX_ATTEMPTS = 2
+
+# Inspect previews are bounded so the access log never holds unbounded user
+# content: prompt and answer are stored truncated to this many characters.
+_PREVIEW_LIMIT = 1000
+
+
+class _UpstreamFailed(Exception):
+    """The upstream attempt failed (5xx, timeout, or transport error).
+
+    Raised by the forwarding path so the handler can fail over to the next
+    eligible online endpoint before applying `offline_policy`. A 4xx upstream
+    response is *not* a failure — it is relayed to the client verbatim.
+    """
 
 
 @dataclass
@@ -42,6 +55,9 @@ class RouteDecision:
     serve_model: str
     note: str
     outcome: str  # ok | fallback | fallback_notice | offline_error | offline_message | unknown_error | no_endpoint
+    # Eligible online endpoints (load-sorted) for failover. Non-empty only on
+    # the direct-match path; the fallback path carries a single endpoint.
+    candidates: list[Endpoint] = field(default_factory=list)
 
 
 class Proxy:
@@ -53,6 +69,9 @@ class Proxy:
         self.port = port
         self._app = web.Application()
         self._runner: Optional[web.AppRunner] = None
+        # One aiohttp.ClientSession for the process lifetime, created lazily in
+        # start() (needs a running loop) and closed on stop().
+        self._session: Optional[ClientSession] = None
         self._setup_routes()
 
     def _setup_routes(self) -> None:
@@ -70,6 +89,8 @@ class Proxy:
         app.router.add_route("*", "/v1/{tail:.*}", self._route("passthrough"))
 
     async def start(self) -> None:
+        self._session = ClientSession(timeout=ClientTimeout(total=900, connect=10,
+                                                            sock_read=120))
         self._runner = web.AppRunner(self._app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self.host, self.port)
@@ -79,21 +100,27 @@ class Proxy:
     async def stop(self) -> None:
         if self._runner:
             await self._runner.cleanup()
+            self._runner = None
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
 
     # ---- handlers ----
     async def _health(self, request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "uptime_s": int(self.stats.uptime)})
 
     async def _models(self, request: web.Request) -> web.Response:
+        # Accumulate endpoint names per model id (no more last-writer-wins).
         agg: dict[str, dict] = {}
         for ep in self.registry.enabled_ordered():
             for m in ep.models:
-                agg[m] = {
-                    "id": m,
-                    "object": "model",
-                    "owned_by": ep.name,
-                    "endpoints": [ep.name],
-                }
+                entry = agg.setdefault(m, {
+                    "id": m, "object": "model", "owned_by": "", "endpoints": [],
+                })
+                if ep.name not in entry["endpoints"]:
+                    entry["endpoints"].append(ep.name)
+        for entry in agg.values():
+            entry["owned_by"] = ", ".join(entry["endpoints"]) or "llmodem"
         if self.registry.default_model and self.registry.default_model not in agg:
             agg[self.registry.default_model] = {
                 "id": self.registry.default_model, "object": "model",
@@ -107,9 +134,30 @@ class Proxy:
             return await self._handle(request, action)
         return handler
 
+    def _load_key(self, ep: Endpoint) -> tuple[float, float, int]:
+        """Sort key for load-aware pick: (queue, running, priority order).
+
+        Missing queue/running (no /metrics) sorts last via +inf so hosts we
+        have load data for are preferred; the existing priority `order` is the
+        final tiebreak.
+        """
+        m = ep.metrics.get("metrics") or {}
+        q = m.get("queue")
+        r = m.get("running")
+        return ((q if q is not None else float("inf")),
+                (r if r is not None else float("inf")),
+                ep.order)
+
+    def _eligible_online(self, model: str) -> list[Endpoint]:
+        """Online endpoints serving `model`, sorted lowest-load-first."""
+        eps = self.registry.find_online_endpoints_with_model(model)
+        return sorted(eps, key=self._load_key)
+
     def _pick_fallback_target(self, requested_model: Optional[str]) -> tuple[Optional[Endpoint], str, str]:
         """Choose an online endpoint + model for fallback. Never a down box."""
         reg = self.registry
+        if reg.model_fallback_enabled:
+            return self._pick_chain_fallback(requested_model)
         if reg.default_model:
             hosts = reg.find_online_endpoints_with_model(reg.default_model)
             if hosts:
@@ -130,13 +178,33 @@ class Proxy:
             return None, requested_model, "no online endpoint has a discovered model"
         return None, "", "no model available"
 
+    def _pick_chain_fallback(self, requested_model: Optional[str]) -> tuple[Optional[Endpoint], str, str]:
+        """Resolve a fallback target through the ordered model-fallback chain.
+
+        Tries the default model first, then the remaining reachable models in
+        the user's model order (MODELS window order), serving the first one
+        that has an online endpoint. Never returns a down box.
+        """
+        reg = self.registry
+        for m in reg.fallback_model_order():
+            hosts = reg.find_online_endpoints_with_model(m)
+            if hosts:
+                note = ""
+                if requested_model and requested_model != m:
+                    note = f"fallback -> {m}"
+                return hosts[0], m, note
+        if requested_model:
+            return None, requested_model, "no online fallback model"
+        return None, "", "no model available"
+
     def _resolve(self, requested_model: Optional[str]) -> RouteDecision:
         """Pick an online endpoint, or a configured short-circuit outcome."""
         reg = self.registry
         if requested_model:
-            online = reg.find_online_endpoints_with_model(requested_model)
-            if online:
-                return RouteDecision(online[0], requested_model, "", "ok")
+            candidates = self._eligible_online(requested_model)
+            if candidates:
+                return RouteDecision(candidates[0], requested_model, "", "ok",
+                                     candidates=candidates)
             known_offline = reg.find_endpoints_with_model(requested_model)
             if known_offline:
                 return self._apply_offline_policy(requested_model)
@@ -146,10 +214,14 @@ class Proxy:
             return RouteDecision(None, serve, note or "no endpoints configured", "no_endpoint")
         return RouteDecision(ep, serve, note, "ok")
 
-    def _apply_offline_policy(self, requested_model: str) -> RouteDecision:
+    def _apply_offline_policy(self, requested_model: str,
+                              runtime_note: Optional[str] = None) -> RouteDecision:
         policy = self.registry.offline_policy
-        names = ", ".join(e.name for e in self.registry.find_endpoints_with_model(requested_model))
-        down_note = f"all endpoints serving '{requested_model}' are down ({names})"
+        if runtime_note:
+            down_note = runtime_note
+        else:
+            names = ", ".join(e.name for e in self.registry.find_endpoints_with_model(requested_model))
+            down_note = f"all endpoints serving '{requested_model}' are down ({names})"
         if policy == "fallback":
             ep, serve, note = self._pick_fallback_target(requested_model)
             if ep is None:
@@ -176,10 +248,10 @@ class Proxy:
         requested_model: Optional[str] = None
         body_bytes = await request.read()
         payload: Optional[dict] = None
-        is_form = request.content_type and (
+        is_form = bool(request.content_type and (
             "application/x-www-form-urlencoded" in request.content_type
             or "multipart/form-data" in request.content_type
-        )
+        ))
         stream = False
         if body_bytes and not is_form:
             try:
@@ -191,8 +263,14 @@ class Proxy:
             stream = bool(payload.get("stream"))
 
         decision = self._resolve(requested_model)
-        start = time.time()
+        return await self._run(decision, request, action, requested_model,
+                               payload, is_form, stream, body_bytes)
 
+    async def _run(self, decision: RouteDecision, request: web.Request,
+                   action: str, requested_model: Optional[str],
+                   payload: Optional[dict], is_form: bool, stream: bool,
+                   body_bytes: bytes) -> web.StreamResponse:
+        """Execute a resolved decision: short-circuit or forward (with failover)."""
         if decision.outcome == "offline_message":
             text = (
                 f"llmodem: all endpoints that serve '{requested_model}' are currently "
@@ -202,23 +280,27 @@ class Proxy:
             )
             if action in ("chat/completions", "completions"):
                 self._record(requested_model, decision.serve_model, action, "(llmodem)",
-                             200, time.time() - start, decision.note)
+                             200, 0.0, decision.note,
+                             prompt=self._prompt_preview(payload))
                 return _notice_response(action, requested_model or "", text, stream)
-            decision = RouteDecision(None, decision.serve_model, decision.note, "offline_error")
+            decision = RouteDecision(None, decision.serve_model, decision.note,
+                                     "offline_error")
 
         if decision.outcome not in _FORWARD or decision.endpoint is None:
             status, code, err_type = _error_shape(decision.outcome)
             self._record(requested_model, decision.serve_model, action,
                          decision.endpoint.name if decision.endpoint else "(llmodem)",
-                         status, time.time() - start, decision.note)
+                         status, 0.0, decision.note,
+                         prompt=self._prompt_preview(payload))
             return web.json_response({
                 "error": {"message": f"llmodem: {decision.note}", "type": err_type,
                           "code": code,
                           "param": "model" if decision.outcome == "unknown_error" else None},
             }, status=status)
 
-        ep = decision.endpoint
         serve_model = decision.serve_model or requested_model or ""
+        note = decision.note
+        prompt = self._prompt_preview(payload)
 
         if isinstance(payload, dict) and not is_form:
             out_payload = dict(payload)
@@ -227,12 +309,48 @@ class Proxy:
                 out_payload = _with_fallback_notice(out_payload, requested_model, serve_model)
             body_bytes = json.dumps(out_payload).encode()
 
-        return await self._forward(request, ep, action, serve_model,
-                                   requested_model, body_bytes, decision.note)
+        candidates = decision.candidates or [decision.endpoint]
+
+        # Failover: try up to _MAX_ATTEMPTS eligible online endpoints with the
+        # same body. A 4xx upstream response is a terminal reply (relayed), not
+        # a failover trigger; only 5xx / timeout / transport errors fail over.
+        attempts = 0
+        for cand in candidates:
+            if attempts >= _MAX_ATTEMPTS:
+                break
+            attempts += 1
+            try:
+                return await self._forward(request, cand, action, serve_model,
+                                           requested_model, body_bytes, note,
+                                           prompt=prompt)
+            except _UpstreamFailed:
+                continue
+
+        # All eligible attempts failed at runtime. If this was the direct-match
+        # path (we had candidates for the requested model), apply offline_policy.
+        if decision.candidates:
+            ep_names = ", ".join(e.name for e in decision.candidates)
+            runtime_note = (f"all {len(decision.candidates)} online endpoint(s) for "
+                            f"'{requested_model}' failed at runtime ({ep_names})")
+            off = self._apply_offline_policy(requested_model or "", runtime_note)
+            return await self._run(off, request, action, requested_model,
+                                   payload, is_form, stream, body_bytes)
+        # Fallback target itself failed (no candidates) — no recursion.
+        fail_note = note or "upstream forward failed"
+        self._record(requested_model, serve_model, action, "(llmodem)", 502,
+                     0.0, fail_note, prompt=prompt)
+        return web.json_response({
+            "error": {"message": f"llmodem: {fail_note}", "type": "proxy_error",
+                      "code": "proxy_error"},
+        }, status=502)
 
     async def _forward(self, request: web.Request, ep: Endpoint, action: str,
                        serve_model: str, requested_model: Optional[str],
-                       body_bytes: bytes, note: str) -> web.StreamResponse:
+                       body_bytes: bytes, note: str,
+                       prompt: str = "") -> web.StreamResponse:
+        """Forward to a single upstream. Raises `_UpstreamFailed` on 5xx /
+        timeout / transport error so the caller can fail over; returns a
+        response on any terminal reply (200 or non-5xx)."""
         start = time.time()
         target = _upstream_target(ep, action, request)
         headers = {k: v for k, v in request.headers.items()
@@ -241,53 +359,163 @@ class Proxy:
         if ep.api_key:
             headers["authorization"] = f"Bearer {ep.api_key}"
         status = 0
+        session = self._session
+        if session is None:
+            raise _UpstreamFailed()  # proxy not started / already stopped
         try:
-            timeout = ClientTimeout(total=900)
-            async with ClientSession(timeout=timeout) as session:
-                async with session.request(
-                    request.method, target, headers=headers, data=body_bytes
-                ) as up:
-                    status = up.status
-                    if up.status != 200:
-                        raw = (await up.read()).decode("utf-8", "replace")
-                        self._record(requested_model, serve_model, action, ep.name,
-                                     up.status, time.time() - start, note)
-                        try:
-                            return web.json_response(status=up.status, body=raw.encode("utf-8"))
-                        except Exception:
-                            return web.Response(status=up.status, text=raw,
-                                                content_type="application/json")
-                    up_sse = (up.headers.get("content-type") or "").startswith(
-                        "text/event-stream")
-                    if up_sse:
-                        resp = web.StreamResponse(status=200,
-                                                  headers={"content-type": "text/event-stream"})
-                        await resp.prepare(request)
+            async with session.request(
+                request.method, target, headers=headers, data=body_bytes
+            ) as up:
+                status = up.status
+                if status >= 500:
+                    raw = (await up.read()).decode("utf-8", "replace")
+                    self._record(requested_model, serve_model, action, ep.name,
+                                 up.status, time.time() - start, note,
+                                 prompt=prompt)
+                    raise _UpstreamFailed()
+                if up.status != 200:
+                    raw = (await up.read()).decode("utf-8", "replace")
+                    self._record(requested_model, serve_model, action, ep.name,
+                                 up.status, time.time() - start, note,
+                                 prompt=prompt)
+                    try:
+                        return web.json_response(status=up.status, body=raw.encode("utf-8"))
+                    except Exception:
+                        return web.Response(status=up.status, text=raw,
+                                            content_type="application/json")
+                up_sse = (up.headers.get("content-type") or "").startswith(
+                    "text/event-stream")
+                if up_sse:
+                    resp = web.StreamResponse(status=200,
+                                              headers={"content-type": "text/event-stream"})
+                    await resp.prepare(request)
+                    parts: list[str] = []
+                    usage_detected: dict = {}
+                    sse_buf = b""
+                    try:
                         async for chunk in up.content.iter_any():
                             await resp.write(chunk)
+                            sse_buf = self._accum_sse(
+                                parts, usage_detected, sse_buf, chunk, action)
+                    except Exception as e:  # noqa: BLE001 — already committed
+                        self._record(requested_model, serve_model, action, ep.name, 0,
+                                     time.time() - start, f"stream error: {e}",
+                                     prompt=prompt, reply="".join(parts),
+                                     usage=usage_detected)
                         await resp.write_eof()
-                        self._record(requested_model, serve_model, action, ep.name,
-                                     status, time.time() - start, note)
                         return resp
-                    raw = await up.read()
-                    ct = up.headers.get("content-type", "application/json")
+                    await resp.write_eof()
                     self._record(requested_model, serve_model, action, ep.name,
-                                 up.status, time.time() - start, note)
-                    return web.Response(status=200, body=raw,
-                                        headers={"Content-Type": ct})
-        except Exception as e:  # noqa: BLE001
+                                 status, time.time() - start, note,
+                                 prompt=prompt, reply="".join(parts),
+                                 usage=usage_detected)
+                    return resp
+                raw = await up.read()
+                ct = up.headers.get("content-type", "application/json")
+                reply, usage = self._extract_reply(action, raw)
+                self._record(requested_model, serve_model, action, ep.name,
+                             up.status, time.time() - start, note,
+                             prompt=prompt, reply=reply, usage=usage)
+                return web.Response(status=200, body=raw,
+                                    headers={"Content-Type": ct})
+        except _UpstreamFailed:
+            raise
+        except Exception as e:  # noqa: BLE001 — timeout / transport → failover
             self._record(requested_model, serve_model, action, ep.name, 0,
-                         time.time() - start, f"forward error: {e}")
-            return web.json_response({"error": {"message": str(e), "type": "proxy_error"}},
-                                     status=502)
+                         time.time() - start, f"forward error: {e}",
+                         prompt=prompt)
+            raise _UpstreamFailed() from e
+
+    def _accum_sse(self, parts: list[str], usage: dict, sse_buf: bytes,
+                   chunk: bytes, action: str) -> bytes:
+        """Accumulate a bounded reply preview + usage from an SSE byte stream."""
+        sse_buf += chunk
+        while b"\n\n" in sse_buf:
+            ev, sse_buf = sse_buf.split(b"\n\n", 1)
+            line = ev.split(b"\n", 1)[0].strip()
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[len(b"data:"):].strip()
+            if payload == b"[DONE]":
+                continue
+            try:
+                obj = json.loads(payload)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+                usage.clear()
+                usage.update(obj["usage"])
+            choices = obj.get("choices") if isinstance(obj, dict) else []
+            if not isinstance(choices, list):
+                continue
+            for ch in choices:
+                if not isinstance(ch, dict):
+                    continue
+                if action == "chat/completions":
+                    delta = (ch.get("delta") or {}).get("content")
+                    if isinstance(delta, str) and delta:
+                        parts.append(delta)
+                elif action == "completions":
+                    text = ch.get("text")
+                    if isinstance(text, str) and text:
+                        parts.append(text)
+        return sse_buf
 
     def _record(self, requested: Optional[str], served: str, action: str,
-                ep_name: str, status: int, duration: float, note: str) -> None:
+                ep_name: str, status: int, duration: float, note: str,
+                prompt: str = "", reply: str = "",
+                usage: Optional[dict] = None) -> None:
+        usage = usage or {}
         self.stats.record(AccessRecord(
             ts=time.time(), endpoint_name=ep_name, requested_model=requested or "",
             served_model=served, action=action, status=status,
             duration_ms=duration * 1000.0, note=note,
+            tokens_in=int(usage.get("prompt_tokens", 0) or 0),
+            tokens_out=int(usage.get("completion_tokens", 0) or 0),
+            prompt=prompt[:_PREVIEW_LIMIT], reply=reply[:_PREVIEW_LIMIT],
+            usage_raw=usage,
         ))
+
+    def _prompt_preview(self, payload: Optional[dict]) -> str:
+        """Best-effort preview of the user's prompt (bounded)."""
+        if not isinstance(payload, dict):
+            return ""
+        msgs = payload.get("messages")
+        if isinstance(msgs, list):
+            parts = []
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                content = m.get("content")
+                if isinstance(content, str) and content:
+                    parts.append(f"{m.get('role', '?')}: {content}")
+            if parts:
+                return "\n".join(parts)[:_PREVIEW_LIMIT]
+        prompt = payload.get("prompt")
+        if isinstance(prompt, str):
+            return prompt[:_PREVIEW_LIMIT]
+        return ""
+
+    def _extract_reply(self, action: str, raw: bytes) -> tuple[str, dict]:
+        """Pull a reply preview + usage from a non-stream upstream JSON body."""
+        try:
+            obj = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            return "", {}
+        usage = obj.get("usage") if isinstance(obj, dict) else {}
+        choices = obj.get("choices") if isinstance(obj, dict) else []
+        if not isinstance(choices, list):
+            choices = []
+        text = ""
+        if action == "chat/completions" and choices:
+            msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                text = msg["content"]
+        elif action == "completions" and choices:
+            txt = choices[0].get("text") if isinstance(choices[0], dict) else None
+            if isinstance(txt, str):
+                text = txt
+        return text, (usage if isinstance(usage, dict) else {})
 
 
 def _upstream_target(ep: Endpoint, action: str, request: web.Request) -> str:

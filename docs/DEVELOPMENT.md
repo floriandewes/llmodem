@@ -24,21 +24,23 @@ or just `./run.sh`.
 
 ## Running the tests
 
-The tests are standalone asyncio scripts (they are **not** a `pytest` suite —
-no fixtures or discovery), each starting mock aiohttp upstreams on fixed local
-ports:
+The tests are a **pytest** suite in `tests/`, each spinning up mock aiohttp
+upstreams on **ephemeral ports** with an isolated temp config, so they can run
+in parallel:
 
 ```bash
-.venv/bin/python test_proxy.py     # routing / rewriting / fallback
-.venv/bin/python test_checker.py   # probing / capabilities / metrics
-.venv/bin/python test_app.py       # Textual Pilot TUI smoke test (headless)
+.venv/bin/python -m pytest tests/                    # full suite
+.venv/bin/python -m pytest tests/test_proxy.py       # routing / failover / load
+.venv/bin/python -m pytest tests/test_checker.py     # probing / metrics / rate
+.venv/bin/python -m pytest tests/test_app.py         # Textual Pilot TUI smoke
+.venv/bin/python -m pytest tests/ -n 3               # parallel (pytest-xdist)
 ```
 
-Note: the test files write a temporary `.test-config.json` in the project root
-and clean up after themselves. Don't run two tests concurrently (fixed ports,
-shared temp file).
+Tests use Random-allocated ports and per-test temp configs, so they do not
+clash and need no shared scratch files.
 
-If `.venv` tooling changes, reinstall deps with the `uv pip install` line above.
+If `.venv` tooling changes, reinstall deps with the `uv pip install` line above
+(plus `pytest` / `pytest-xdist`).
 
 ## Extending
 
@@ -48,9 +50,8 @@ In `proxy.py` `_setup_routes()`:
 ```python
 app.router.add_post("/v1/your/new/path", self._route("your/action"))
 ```
-The `_CONTENT_TYPES` map in `proxy.py` is documentation only — update it for
-consistency. Routing, rewriting and stats handling are generic; most new routes
-need nothing else.
+Routing, rewriting and stats handling are generic; most new routes need nothing
+else (there is no static `_CONTENT_TYPES` registry to keep in sync).
 
 ### Add a capability heuristic
 
@@ -88,8 +89,9 @@ an unknown schema is silently ignored on load).
 
 ## Health-checking your change
 
-After modifying the checker or proxy, run the three test scripts and confirm
-"all ... tests passed". Then start `llmodem` and smoke-test the proxy with:
+After modifying the checker or proxy, run the pytest suite
+(`.venv/bin/python -m pytest tests/`) and confirm all pass. Then start
+`llmodem` and smoke-test the proxy with:
 
 ```bash
 curl http://127.0.0.1:8000/v1/models | jq '.data[].id'
@@ -97,3 +99,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -H 'content-type: application/json' \
   -d '{"model":"deepseek-v4-flash-0731","messages":[{"role":"user","content":"hi"}]}'
 ```
+
+An optional standalone smoke (`smoke.py`) spins up two mock upstreams sharing a
+model to exercise `/v1/models` accumulation, load-aware pick, mid-flight
+failover and the `+`/`-` reorder bindings headlessly.

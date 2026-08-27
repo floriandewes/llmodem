@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import deque
 from typing import Optional
 
@@ -20,7 +21,8 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
 from textual.widgets import (Header, Footer, DataTable, Static, Input, Select,
                              Label, OptionList, Log, TabbedContent, TabPane,
-                             RadioSet, RadioButton)
+                             RadioSet, RadioButton, Checkbox)
+from textual.widgets._footer import FooterKey
 from textual.screen import ModalScreen
 from rich.text import Text
 
@@ -34,11 +36,25 @@ except ImportError:  # pragma: no cover - version-dependent
     from textual.widgets._option_list import Option
 
 from .endpoints import Registry, Endpoint, normalize_url
-from .stats import Stats
+from .stats import Stats, AccessRecord
 from .checker import Checker
 from .proxy import Proxy
 
 log = logging.getLogger("llmodem.tui")
+
+
+def _chat_bind(proxy_host: Optional[str]) -> str:
+    """Resolve the ChatModal's bind address.
+
+    The ChatModal talks to the local proxy over loopback. Use the configured
+    `proxy_host` when it is a real bind address (e.g. a specific LAN IP), but
+    keep `127.0.0.1` for the catch-all `0.0.0.0` bind so the request always
+    reaches the local listener.
+    """
+    bind = proxy_host or "127.0.0.1"
+    if bind in ("0.0.0.0", ""):
+        return "127.0.0.1"
+    return bind
 
 # ---------------------------------------------------------------------------
 # Log capture for the in-TUI debug panel
@@ -238,7 +254,9 @@ class ModelSelectModal(ModalScreen[Optional[str]]):
 
     def compose(self) -> ComposeResult:
         options = []
-        for m, eps in sorted(self.reg.all_models().items()):
+        all_models = self.reg.all_models()
+        for m in self.reg.ordered_models():
+            eps = all_models.get(m, [])
             options.append(Option(f"{m}  [dim]({', '.join(eps)})[/dim]", id=m))
         yield Container(
             Label("Select default model (or type one)"),
@@ -274,8 +292,8 @@ class ChatModal(ModalScreen):
     Sends a keep-context conversation to the router's OpenAI-compatible
     `/v1/chat/completions` endpoint on the loopback listener, so traffic flows
     through the real routing/fallback/statistics path (it shows up in the
-    access table). For "quick chit chat" only — no model picker, uses the
-    configured default model.
+    access table). The request uses the model picked in this window — it starts
+    at the configured default, but is never silently forced to it.
     """
 
     BINDINGS = [Binding("escape", "close", "Close")]
@@ -284,19 +302,62 @@ class ChatModal(ModalScreen):
         super().__init__(**kw)
         self.reg = registry
         self.history: list[tuple[str, str]] = []  # (role, content)
+        self._model: Optional[str] = registry.default_model
+
+    def _model_options(self) -> "list[tuple[str, str]]":
+        options: "list[tuple[str, str]]" = []
+        seen: set[str] = set()
+        all_models = self.reg.all_models()
+        for model in self.reg.ordered_models():
+            eps = all_models.get(model, [])
+            seen.add(model)
+            suffix = f"  [dim]({', '.join(eps)})[/dim]" if eps else ""
+            options.append((f"{model}{suffix}", model))
+        # Keep the current window selection reachable even if no endpoint
+        # currently advertises it, so a running chat keeps its model.
+        if self._model and self._model not in seen:
+            options.append((self._model, self._model))
+        return options
 
     def compose(self) -> ComposeResult:
-        default_model = self.reg.default_model or "(default)"
+        model = self._model or "(none)"
         yield Container(
-            Label(f"CHAT — via proxy, model: {default_model}", classes="modal-title"),
+            Label(f"CHAT — via proxy, model: {model}", id="chat-title",
+                  classes="modal-title"),
+            Horizontal(
+                Label("Model: ", classes="chat-model-label"),
+                Select(
+                    self._model_options(),
+                    value=self._model,
+                    allow_blank=True,
+                    prompt="model",
+                    id="chat-model",
+                ),
+                classes="chat-model-row",
+            ),
             Log(id="chat-log", highlight=True, max_lines=300, auto_scroll=True),
             Input(placeholder="message… (Enter to send)", id="chat-input"),
-            Static("[b]Enter[/b] send    [dim]Esc[/dim] close", classes="modal-foot"),
+            Static(
+                "[b]space[/b] on the picker changes model    "
+                "[b]Enter[/b] send    [dim]Esc[/dim] close",
+                classes="modal-foot",
+            ),
             classes="modal chat-modal",
         )
 
     def on_mount(self) -> None:
         self.query_one("#chat-input", Input).focus()
+
+    def on_select_changed(self, ev: Select.Changed) -> None:
+        if ev.select.id == "chat-model":
+            value = ev.value
+            self._model = value if isinstance(value, str) else None
+            self._refresh_title()
+
+    def _refresh_title(self) -> None:
+        model = self._model or "(none)"
+        self.query_one("#chat-title", Label).update(
+            f"CHAT — via proxy, model: {model}")
 
     def _chat_log(self) -> Log:
         return self.query_one("#chat-log", Log)
@@ -320,14 +381,16 @@ class ChatModal(ModalScreen):
         self.run_worker(self._send(), group="chat")
 
     async def _send(self) -> None:
-        url = f"http://127.0.0.1:{self.reg.proxy_port}/v1/chat/completions"
+        url = f"http://{_chat_bind(self.reg.proxy_host)}:{self.reg.proxy_port}/v1/chat/completions"
         payload: dict = {
             "messages": [{"role": role, "content": content}
                          for role, content in self.history],
             "stream": False,
         }
-        if self.reg.default_model:
-            payload["model"] = self.reg.default_model
+        # Use the model selected in this window — not the global default.
+        model = self.query_one("#chat-model", Select).value
+        if isinstance(model, str) and model:
+            payload["model"] = model
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
                 r = await client.post(url, json=payload)
@@ -343,6 +406,111 @@ class ChatModal(ModalScreen):
             reply = f"(error) {e}"
         self.history.append(("assistant", reply))
         self._refresh()
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
+# (key, description) pairs shown in HelpModal. Order matches the legend: Tab
+# (window switch) first, then in-window arrows, then every bound function key,
+# then the command palette and the confirm-popup convention.
+_HELP_ROWS: "list[tuple[str, str]]" = [
+    ("Tab", "Switch to the next window"),
+    ("Shift+Tab", "Switch to the previous window"),
+    ("↑ / ↓", "Move selection up / down within the window"),
+    ("← / →", "Move left / right within the window"),
+    ("+ / -", "Move selected item up / down (endpoint or model)"),
+    ("n", "Add endpoint"),
+    ("e", "Edit / rename selected endpoint"),
+    ("x", "Delete selected endpoint"),
+    ("m", "Set default model"),
+    ("s", "Settings"),
+    ("i", "Inspect the selected record in the ACCESS window"),
+    ("c", "Open chat window"),
+    ("r", "Check all endpoints now (probe)"),
+    ("l", "Collapse / expand the debug log"),
+    ("q", "Quit llmodem (asks for confirmation)"),
+    ("Ctrl+P", "Command palette (switch screens / run commands)"),
+    ("Enter", "Edit selected endpoint"),
+    ("y", "Confirm in validation popups"),
+    ("n / Esc", "Cancel in validation popups"),
+]
+
+
+class HelpModal(ModalScreen[None]):
+    """Keyboard-only help: every function key with a one-line description.
+
+    Reached via `h`; closes with `h`, `Esc`, or `Enter`. Lists the full key
+    map including the command palette. No buttons and no mouse requirement.
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("h", "close", "Close"),
+        Binding("enter", "close", "Close"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        width = max((len(k) for k, _ in _HELP_ROWS), default=0)
+        lines = "\n".join(f"{k:<{width}}   {d}" for k, d in _HELP_ROWS)
+        yield Container(
+            Label("KEYBOARD REFERENCE", classes="modal-title"),
+            Static(lines, classes="help-body"),
+            Static("[b]h[/b] / [b]Esc[/b] / [b]Enter[/b] close", classes="modal-foot"),
+            classes="modal help-modal",
+        )
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
+class InspectModal(ModalScreen[None]):
+    """Inspect a recorded access entry: prompt, answer, latency, details.
+
+    Reached with `i` on a selected row in the ACCESS window. Content is shown
+    as plain Text so model/user text can't be misread as rich markup. Scrolls
+    when the prompt or answer is long.
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("q", "close", "Close"),
+        Binding("enter", "close", "Close"),
+    ]
+
+    def __init__(self, rec: AccessRecord, **kw) -> None:
+        super().__init__(**kw)
+        self.rec = rec
+
+    def compose(self) -> ComposeResult:
+        r = self.rec
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.ts))
+        rows = [
+            ("When", when),
+            ("Endpoint", r.endpoint_name or "-"),
+            ("Action", r.action or "-"),
+            ("Requested model", r.requested_model or "-"),
+            ("Served model", r.served_model or "-"),
+            ("Status", str(r.status)),
+            ("Latency (total)", f"{r.duration_ms:.0f} ms"),
+            ("Tokens in / out", f"{r.tokens_in} / {r.tokens_out}"),
+            ("Note", r.note or "-"),
+        ]
+        with Container(classes="modal inspect-modal"):
+            yield Label("RECORD INSPECTION", classes="modal-title")
+            with ScrollableContainer(id="inspect-body"):
+                for k, v in rows:
+                    t = Text(f"{k}: ", style="bold") + Text(str(v))
+                    yield Static(t)
+                if r.prompt:
+                    yield Static(Text("Prompt", style="bold"),
+                                 classes="inspect-label")
+                    yield Static(Text(r.prompt), classes="inspect-content")
+                if r.reply:
+                    yield Static(Text("Answer", style="bold"),
+                                 classes="inspect-label")
+                    yield Static(Text(r.reply), classes="inspect-content")
+            yield Static("[b]Esc[/b] / [b]q[/b] close", classes="modal-foot")
 
     def action_close(self) -> None:
         self.dismiss()
@@ -411,8 +579,18 @@ class SettingsModal(ModalScreen[Optional[dict]]):
                             value=(unk == "error"), id="unk-error"),
                         id="unknown-policy",
                     )
-            yield Static("[b]Enter[/b] save    [dim]Esc[/dim] cancel",
-                         classes="modal-foot")
+                    yield Label("Model fallback chain")
+                    yield Checkbox(
+                        "When the default model is unreachable, route to the "
+                        "next available model (highest priority first)",
+                        value=bool(self.reg.model_fallback_enabled),
+                        id="model-fallback",
+                    )
+            yield Static(
+                "[b]space[/b] select option    "
+                "[b]Enter[/b] save    [dim]Esc[/dim] cancel",
+                classes="modal-foot",
+            )
 
     def on_mount(self) -> None:
         self.query_one("#offline-policy", RadioSet).focus()
@@ -429,6 +607,8 @@ class SettingsModal(ModalScreen[Optional[dict]]):
                 "offline-policy", _OFFLINE_FROM_BTN, self.reg.offline_policy),
             "unknown_model_policy": self._pressed(
                 "unknown-policy", _UNKNOWN_FROM_BTN, self.reg.unknown_model_policy),
+            "model_fallback_enabled": bool(
+                self.query_one("#model-fallback", Checkbox).value),
         })
 
     def action_cancel(self) -> None:
@@ -438,6 +618,62 @@ class SettingsModal(ModalScreen[Optional[dict]]):
 # ---------------------------------------------------------------------------
 # Main App
 # ---------------------------------------------------------------------------
+
+class GeneralFooter(Footer):
+    """The general legend.
+
+    Textual's stock Footer only shows bindings that win their key in the
+    keyed `active_bindings` map, so already-claimed keys like `Tab` and the
+    cursor arrows never appear. This subclass prepends them as first items
+    (most concise possible: a bare key) and then renders the normal bound
+    keys. Purely presentational — the extra entries are non-priority no-ops,
+    so real key handling is unchanged.
+    """
+
+    NAV: "list[tuple[str, str, str]]" = [
+        ("tab", "Tab", "window"),
+        # cursor keys grouped as one item (keeps the legend compact): the
+        # key_display shows all four glyphs, the description labels the nav.
+        ("nav", "↑ ↓ ← →", "nav"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        if not self._bindings_ready:
+            return
+        nav = [(k, d, desc, "noop") for k, d, desc in self.NAV]
+        items: "list[tuple[str, str, str, str, bool, str]]" = []
+        for _key, binding, enabled, tooltip in self.screen.active_bindings.values():
+            if binding.show and binding.action != "command_palette":
+                items.append((binding.key, self.app.get_key_display(binding),
+                              binding.description, binding.action,
+                              enabled, tooltip or ""))
+        try:
+            pk = self.app.COMMAND_PALETTE_BINDING
+            _node, binding, enabled, tooltip = self.screen.active_bindings[pk]
+            palette = (binding.key, self.app.get_key_display(binding),
+                       binding.description, binding.action, enabled,
+                       binding.tooltip or binding.description)
+        except KeyError:
+            palette = None
+        self.styles.grid_size_columns = len(nav) + len(items) + (1 if palette else 0)
+        keys: "list[FooterKey]" = []
+        for key, disp, description, action in nav:
+            keys.append(FooterKey(key, disp, description, action))
+        for key, disp, description, action, enabled, tooltip in items:
+            keys.append(FooterKey(key, disp, description, action,
+                                  disabled=not enabled, tooltip=tooltip))
+        if palette:
+            key, disp, description, action, enabled, tooltip = palette
+            keys.append(FooterKey(key, disp, description, action,
+                                  classes="-command-palette", disabled=not enabled,
+                                  tooltip=tooltip))
+        # Keyboard-only footer keys jam keys and descriptions together when
+        # compacted; the non-compact style adds the spacing between a key and
+        # its label so the legend is readable.
+        for key in keys:
+            key.compact = False
+        for key in keys:
+            yield key
 
 class EndpointTable(DataTable):
     """Endpoints table where Enter opens the edit popup for the selected row.
@@ -482,7 +718,16 @@ class LlmodemApp(App):
     }
     .select-modal { height: 20; }
     .chat-modal { width: 78; height: 28; }
-    .settings-modal { width: 78; height: 26; }
+    .chat-model-row { height: 3; align-vertical: middle; }
+    .chat-model-label { content-align: left middle; margin-right: 1; }
+    .chat-modal #chat-model { max-width: 60; }
+    .settings-modal { width: 82; height: 32; }
+    .help-modal { width: 82; height: 28; }
+    .help-body { color: $text; }
+    .inspect-modal { width: 88; height: 30; }
+    #inspect-body { height: 1fr; }
+    .inspect-label { margin-top: 1; color: #9aa; }
+    .inspect-content { width: 100%; color: $text; }
     #settings-tabs { height: 1fr; }
     #chat-log { height: 1fr; border: round #3a3a3a; }
     .modal-title { text-style: bold; margin-bottom: 1; }
@@ -494,21 +739,22 @@ class LlmodemApp(App):
     """
 
     BINDINGS = [
-        # Cursor-key-only navigation, uniform across every window: ←/→ switch
-        # window, ↑/↓ move the selection (handled natively by DataTable). These
-        # are priority so they preempt DataTable's own horizontal scrolling —
-        # consistency across windows matters more here. macOS Terminal doesn't
-        # transmit Ctrl+arrows, and the game-style WASD keys were dropped.
-        Binding("left", "focus_window_prev", "window ←", priority=True),
-        Binding("right", "focus_window_next", "window →", priority=True),
+        # Window navigation is Tab-only (the screen's native focus_next) and
+        # arrows are owned by each window for in-window navigation — neither
+        # needs an app-level binding here. The footer legend (GeneralFooter)
+        # lists Tab and the cursor keys on its own.
         Binding("n", "add", "add endpoint"),
         Binding("e", "edit", "edit"),
         Binding("space", "toggle", "enable/disable"),
         Binding("x", "del", "delete"),
         Binding("m", "default_model", "default model"),
         Binding("s", "settings", "settings"),
+        Binding("i", "inspect", "inspect"),
         Binding("c", "chat", "chat"),
+        Binding("h", "help", "help"),
         Binding("r", "refresh", "check now"),
+        Binding("+", "move_up", "move up"),
+        Binding("-", "move_down", "move down"),
         Binding("l", "toggle_log", "log"),
         Binding("q", "quit", "quit"),
     ]
@@ -526,6 +772,9 @@ class LlmodemApp(App):
         self._models_cols = ["model", "endpoints", "caps", "sel"]
         self._access_cols = ["time", "ep", "requested", "served", "action", "st", "dur", "note"]
         self._table_cols: dict[str, list[str]] = {}
+        # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
+        # can look up the exact record for the selected row.
+        self._access_by_key: dict[str, AccessRecord] = {}
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -560,10 +809,15 @@ class LlmodemApp(App):
             ),
             id="root",
         )
-        yield Footer()
+        yield GeneralFooter()
 
     # ---- lifecycle ----
     async def on_mount(self) -> None:
+        # The ScrollableContainer wrappers are layout boxes, not windows.
+        # Keep them out of the focus order so Tab advances directly to the
+        # next real window in one press instead of landing on a wrapper first.
+        for wid in ("endpoints", "models", "access"):
+            self.query_one(f"#{wid}").can_focus = False
         self._setup_table("#endpoints-table", self._endpoints_cols)
         self._setup_table("#models-table", self._models_cols)
         self._setup_table("#access-table", self._access_cols)
@@ -713,7 +967,8 @@ class LlmodemApp(App):
         tbl.clear()
         all_models = self.reg.all_models()
         rows, ids = [], []
-        for m, eps in sorted(all_models.items())[:300]:
+        for m in self.reg.ordered_models()[:300]:
+            eps = all_models.get(m, [])
             caps = ",".join(sorted(self._caps_for(m))) or "—"
             sel = "★" if m == self.reg.default_model else ""
             rows.append([Text(m), Text(",".join(eps), style="dim"),
@@ -742,59 +997,25 @@ class LlmodemApp(App):
 
     def _refresh_access(self) -> None:
         tbl = self.query_one("#access-table", DataTable)
+        sel_key = self._cursor_key(tbl)
         tbl.clear()
-        for rec in reversed(self.stats.recent(200)):
+        self._access_by_key = {}
+        recent = self.stats.recent(200)
+        for idx, rec in enumerate(reversed(recent)):
+            key = str(len(recent) - 1 - idx)
+            self._access_by_key[key] = rec
             # A request that has been answered (completed back to the client)
             # is de-emphasised; anything unresolved or errored stays at full
             # brightness so it stands out.
             style = "dim" if rec.status == 200 else "bold"
-            tbl.add_row(*(Text(str(v), style=style) for v in rec.as_row()))
+            tbl.add_row(*(Text(str(v), style=style) for v in rec.as_row()), key=key)
+        if sel_key:
+            try:
+                tbl.move_cursor(row=tbl.get_row_index(sel_key))
+            except Exception:  # noqa: BLE001 - selected row may no longer exist
+                pass
 
     # ---- actions ----
-    def _window_widgets(self) -> "list[object]":
-        wins = []
-        for wid in ("endpoints-table", "models-table", "access-table", "log-widget"):
-            try:
-                wins.append(self.query_one(f"#{wid}"))
-            except Exception:  # noqa: BLE001
-                pass
-        return wins
-
-    def _current_window(self, wins: "list[object]") -> int:
-        """Index of the currently focused window, or -1 if none / outside a window."""
-        cur = self.focused
-        if cur is None:
-            return -1
-        for i, w in enumerate(wins):
-            if w is cur:
-                return i
-        # focus may have landed on a wrapper of one of our windows
-        node = cur
-        for _ in range(20):
-            for i, w in enumerate(wins):
-                if node is w:
-                    return i
-            node = getattr(node, "parent", None)
-            if node is None:
-                break
-        return -1
-
-    def _focus_window(self, delta: int) -> None:
-        """Cycle focus among the real windows (endpoints/models/access/log)."""
-        wins = self._window_widgets()
-        if not wins:
-            return
-        idx = self._current_window(wins)
-        if idx == -1:
-            idx = 0
-        wins[(idx + delta) % len(wins)].focus()
-
-    def action_focus_window_prev(self) -> None:
-        self._focus_window(-1)
-
-    def action_focus_window_next(self) -> None:
-        self._focus_window(1)
-
     def _selected(self) -> Optional[Endpoint]:
         tbl = self.query_one("#endpoints-table", DataTable)
         key = self._cursor_key(tbl)
@@ -861,11 +1082,32 @@ class LlmodemApp(App):
                 return
             self.reg.offline_policy = res["offline_policy"]
             self.reg.unknown_model_policy = res["unknown_model_policy"]
+            self.reg.model_fallback_enabled = res["model_fallback_enabled"]
             self.reg.save()
             self.notify(
                 f"offline={self.reg.offline_policy}  "
-                f"unknown={self.reg.unknown_model_policy}")
+                f"unknown={self.reg.unknown_model_policy}  "
+                f"model_fallback={'on' if self.reg.model_fallback_enabled else 'off'}")
         self.push_screen(SettingsModal(self.reg), done)
+
+    def action_inspect(self) -> None:
+        """Open the inspect modal for the selected ACCESS-window record."""
+        tbl = self.query_one("#access-table", DataTable)
+        try:
+            focused = self.focused
+        except Exception:  # noqa: BLE001
+            focused = None
+        # Only act when the ACCESS window is focused; elsewhere `i` is an
+        # ordinary keystroke (typing in inputs).
+        if focused is not tbl:
+            return
+        key = self._cursor_key(tbl)
+        rec = self._access_by_key.get(key) if key else None
+        if rec is None:
+            self.notify("nothing to inspect on the selected row",
+                        severity="warning")
+            return
+        self.push_screen(InspectModal(rec))
 
     def action_toggle(self) -> None:
         ep = self._selected()
@@ -882,17 +1124,62 @@ class LlmodemApp(App):
     def action_move_down(self) -> None:
         self._move(1)
 
+    def _models_focused(self) -> bool:
+        try:
+            focused = self.focused
+        except Exception:  # noqa: BLE001
+            return False
+        return focused is self.query_one("#models-table", DataTable)
+
+    def _endpoints_focused(self) -> bool:
+        try:
+            focused = self.focused
+        except Exception:  # noqa: BLE001
+            return False
+        return focused is self.query_one("#endpoints-table", DataTable)
+
     def _move(self, delta: int) -> None:
+        # + / - moves whichever list has focus: the selected endpoint in the
+        # ENDPOINTS window, or the selected model in the MODELS window. Gated on
+        # a table having focus so + / - never steal keystrokes from inputs or
+        # modals (where they are ordinary text).
+        if self._models_focused():
+            self._move_model(delta)
+        elif self._endpoints_focused():
+            self._move_endpoint(delta)
+
+    def _move_endpoint(self, delta: int) -> None:
         ep = self._selected()
         if not ep:
             return
         self.reg.move(ep.id, delta)
         self._refresh_endpoints()
 
+    def _move_model(self, delta: int) -> None:
+        tbl = self.query_one("#models-table", DataTable)
+        key = self._cursor_key(tbl)
+        if not key:
+            return
+        self.reg.move_model(key, delta)
+        self._refresh_models()
+
     def action_refresh(self) -> None:
+        # r must *probe* now, not just reconcile checker task bookkeeping. Run
+        # one immediate check on every enabled endpoint (the checker's shared
+        # client is reused); the per-endpoint background loops are left alone.
         self.checker.on_endpoints_changed()
+
+        async def _probe_now() -> None:
+            for ep in [e for e in self.reg.ordered() if e.enabled]:
+                try:
+                    await self.checker._check(ep)
+                except Exception:  # noqa: BLE001
+                    log.exception("manual check failed for %s", ep.name)
+            self._refresh_all()
+            self.notify("check cycle run")
+
+        self.run_worker(_probe_now(), group="refresh", exclusive=True)
         self._refresh_all()
-        self.notify("check cycle triggered")
 
     def action_toggle_log(self) -> None:
         try:
@@ -904,6 +1191,12 @@ class LlmodemApp(App):
 
     def action_chat(self) -> None:
         self.push_screen(ChatModal(self.reg))
+
+    def action_help(self) -> None:
+        self.push_screen(HelpModal())
+
+    def action_noop(self) -> None:
+        """No-op sink for legend-only bindings (never reached in practice)."""
 
     async def action_quit(self) -> None:  # noqa: D102
         def _done(ok: Optional[bool]) -> None:

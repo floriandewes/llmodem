@@ -47,8 +47,22 @@ it) (`unknown_model_policy`):
 A request with **no** `model` field always picks the default online model; it
 does not 404.
 
-`fallback_policy` (`highest` / `default`) is still written to config for
-compatibility but is **not** consulted. The two settings above replace it.
+**Model fallback chain** (`model_fallback_enabled`, default **off**): an
+opt-in extension of fallback resolution. When enabled, fallback tries the
+**default model** first, and if the default model is itself unreachable,
+walks an ordered chain of the other currently-reachable models in the
+**user's model order** (set in the MODELS window with `+`/`-`, persisted as
+`model_order`) and serves the first one that has an online
+endpoint — rewriting the model name exactly like any other fallback, recorded
+in the access-log note. It applies to every fallback path (offline fallback,
+unknown-model fallback/notice, and bare no-model requests), since all of those
+already resolve through the default model. If *no* model is reachable it still
+errors. Toggle under Settings (`s`); persists in `config.json` as
+`model_fallback_enabled`. The chain deliberately follows **model order, not
+endpoint priority.**
+
+`fallback_policy` was removed entirely (no longer written or read). The two
+settings above fully replace it.
 
 ### Catch-all `/v1/*` forwards the rest of the path
 
@@ -72,6 +86,10 @@ under **served**.
 ---
 
 ## Open — worth doing next (still experimental)
+
+> **Status: all items below are now DONE** in this tree (see `fixes.md`,
+> which is kept as the authoritative backlog and now records everything below
+> as complete). They are listed here only for history.
 
 ### P1 — routing / proxy
 
@@ -106,10 +124,11 @@ under **served**.
 
 ### P1 — TUI leftovers
 
-- Restore **priority reorder** keys (they exist as `action_move_up/down`
-  with no Binding; README still mentions move up/down). Cursor-only nav
-  made WASD go away; add something that does not fight ↑/↓ selection,
-  e.g. `[` / `]`.
+- Restore **reorder** keys (they exist as `action_move_up/down` with no
+  Binding; README still mentions move up/down). Cursor-only nav made WASD go
+  away; add `+`/`-` to move the selected row (endpoint *or* model), which does
+  not fight ↑/↓ selection (and works on international keyboards and macOS
+  Terminal, where Ctrl+arrow is unreliable).
 - Settings tabs are ready for **Proxy** (bind host/port) and **Checker**
   (interval, scrape on/off globally) later. Not required.
 

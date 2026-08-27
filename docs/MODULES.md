@@ -16,7 +16,6 @@ normalisation, and capability-name heuristics.
 |---|---|---|
 | `APP_DIR` | `$LLMODEM_DIR` or `~/quantenland.ai/llmodem` | base dir override via env var |
 | `CONFIG_PATH` | `APP_DIR/config.json` | |
-| `LOG_PATH` | `APP_DIR/llmodem.log` | **defined but unused** — no module writes it |
 | `DEFAULT_PROXY_HOST` | `"127.0.0.1"` | |
 | `DEFAULT_PROXY_PORT` | `8000` | |
 | `DEFAULT_CHECK_INTERVAL` | `30` | seconds |
@@ -63,8 +62,8 @@ Constructor auto-loads from `path` (`CONFIG_PATH` default).
 Persistence:
 - `load()` — reads JSON, builds `Endpoint`s, sorts by order; resets defaults on
   parse error (prints, keeps previous in-memory state).
-- `save()` — serialises config, writes atomically-ish (plain `write_text`),
-  then re-normalises orders.
+- `save()` — serialises config, writes atomically (`.tmp` + `os.replace`), then
+  `chmod 600`s the file (plaintext API keys), then re-normalises orders.
 - `_reindex_orders()` — rewrites `order` to contiguous `0..n-1`.
 
 CRUD / queries:
@@ -86,10 +85,6 @@ Each mutating method calls `save()`, so config is persisted on every change.
 
 Implements the OpenAI-compatible proxy over aiohttp.
 
-### Constants
-`_CONTENT_TYPES` — a static map of action names (not actually consulted by the
-routing logic beyond documentation).
-
 ### `class Proxy(registry, stats, host, port)`
 - `_setup_routes()` registers:
   - `GET /health`
@@ -98,39 +93,52 @@ routing logic beyond documentation).
     `/v1/moderations`, `/v1/images/generations`, `/v1/audio/transcriptions`,
     `/v1/audio/speech`
   - `* /v1/{tail:.*}` → passthrough (generic).
-- `start()` / `stop()` manage the aiohttp runner/site lifecycle.
+- `start()` / `stop()` manage the aiohttp runner/site lifecycle. `start()`
+  creates a **single** long-lived `aiohttp.ClientSession` (15-min total
+  timeout, 10s connect, 120s socket-read); `stop()` closes it.
 
 Handlers:
 - `_health` — returns `{status: ok, uptime_s}`.
-- `_models` — aggregates discovered models across enabled endpoints, tagging
-  `owned_by` with the owning endpoint name; injects `default_model` if absent.
+- `_models` — aggregates discovered models across enabled endpoints; for a
+  model id served by multiple hosts it **accumulates** every endpoint name
+  into `endpoints: [...]` (and `owned_by` lists them). Injects `default_model`
+  if absent.
 - `_route(action)` — little factory returning the per-action handler.
-- `_resolve(requested_model)` → `(Endpoint|None, serve_model, note)` — the
-  routing/fallback logic described in ARCHITECTURE §5.
-- `_handle(request, action)` — reads/parses the body (JSON vs form/multipart),
-  extracts `model` + `stream`, calls `_resolve`, rewrites the outgoing body's
-  `model`, then delegates to `_forward`.
-- `_forward(...)` — streams to the upstream, handles non-200, streams SSE back
-  or returns full body, records stats.
+- `_load_key(ep)` / `_eligible_online(model)` — score online endpoints by
+  `(queue, running, priority order)`; `_eligible_online` returns the
+  load-sorted candidate list for a model.
+- `_resolve(requested_model)` → `RouteDecision` — the routing logic described
+  in ARCHITECTURE §5. On a direct model match it carries the load-sorted
+  `candidates` for failover.
+- `_handle(request, action)` — reads/parses the body, extracts `model` +
+  `stream`, calls `_resolve`, rewrites the outgoing body's `model`, then runs
+  the decision.
+- `_run(decision, ...)` — executes a decision: short-circuits error outcomes,
+  otherwise forwards. For the direct-match path it iterates the load-sorted
+  candidates (at most `_MAX_ATTEMPTS = 2`), failing over on `_UpstreamFailed`
+  (5xx / timeout / transport), then applies `offline_policy` when all fail.
+- `_forward(...)` — streams to one upstream via the shared session, handles
+  non-200 (relays, except 5xx which raises `_UpstreamFailed`), streams SSE or
+  returns the full body, records stats.
 - `_record(...)` — writes an `AccessRecord` to `Stats`.
 
-Helpers: `_map_action(action)` (maps action name to URL path suffix;
-`passthrough` → `""`), `_json_dumps(obj)`.
+Helpers: `_upstream_target(action, request)` (maps action → URL path suffix;
+`passthrough` → captured `{tail}`).
 
 ### Streaming behaviour
 - If the request had `stream=true`, or the action is chat and the upstream
-  replied `text/event-stream`, llmodem relays chunks with `StreamResponse` and
-  increments a heuristic token counter per chunk that looks like a
-  `"delta"/"text"/"data:"` chunk.
-- Non-200 upstream responses are relayed verbatim (body + status) as JSON or
-  text.
-- Upstream `ClientTimeout(total=900)` (15 min).
-- On any exception → `502` with the error message.
+  replied `text/event-stream`, llmodem relays chunks with `StreamResponse`.
+  A failure after the stream has started is committed (best effort) — it is
+  **not** failed over, since the client already received bytes.
+- Non-200 upstream responses are relayed verbatim (body + status) except
+  5xx, which the proxy treats as a failover trigger.
 
 ### Limitations
-- No cross-endpoint retry on upstream failure.
+- At most one failover attempt (two attempts total). If both fail, the
+  `offline_policy` applies.
 - TLS termination is not implemented; the listener is plain HTTP.
-- Connectivity/misconfig errors surface as `502 proxy_error`.
+- Connectivity/misconfig errors that can't be failed over surface as
+  `502 proxy_error`.
 
 ---
 
@@ -140,22 +148,27 @@ Background health-check & model-discovery engine.
 
 ### `class Checker(registry, on_update=None)`
 Maintains one asyncio task per **enabled** endpoint, reconciled against the
-registry:
+registry. Reuses a **single** `httpx.AsyncClient` for the process lifetime
+(lazily created, closed by `stop()`):
 - `start()` — spawns tasks for all enabled endpoints.
 - `_spawn(ep)` / `_drop(ep_id)` — create/cancel tasks.
 - `on_endpoints_changed()` — reconciles running tasks with the current registry
   (call after add/remove/toggle).
-- `stop()` — cancels all tasks.
+- `stop()` — cancels all tasks and closes the shared client.
 - `_loop(ep)` — per-endpoint loop: calls `_check`, fires `_emit`, sleeps
   `check_interval_s`.
 - `_check(ep)` — performs one probe:
   - `GET {base}/models` with Bearer auth if an API key is set (10s timeout).
   - **On 200**: sets `online=True`, latency, clears `last_error`, records model
     list + capability map; if `scrape_metrics`, calls
-    `metrics.scrape_endpoint` (on failure records `metrics_error`).
+    `metrics.scrape_endpoint` (reusing the shared client) and derives a real
+    `tokens_s` rate via `_derive_tokens_rate`.
   - **On non-200**: marks offline with `HTTP <status>`.
   - **On transport error**: marks offline with `unreachable (<type>)`.
   - **On other exception**: offline with `error: <e>`.
+- `_derive_tokens_rate(ep)` — converts the cumulative `tokens_total` counter
+  into a tokens/s rate as its delta over the elapsed time since the previous
+  probe. With only one sample there is no rate, so `tokens_s` is left absent.
 - `_emit()` — calls the `on_update` callback defensively; any exception logged
   and swallowed.
 
@@ -199,14 +212,17 @@ Lightweight Prometheus `/metrics` scraper.
 - `_parse_metrics_text(text) -> dict[str, float]` — returns `{name: value}` for
   the **last** occurrence of each metric name; ignores comments/`#` lines and
   unparseable lines; never raises.
-- `_extract(parsed)` — selects the counters of interest (`tokens_s`, `queue`,
-  `running`, `gpu_util`, `cache_util`, `swapped`) by regex over metric names;
-  picks the first alphabetical match for stability. Returns `{"metrics": ...,
+- `_extract(parsed)` — selects the counters of interest (`tokens_total`,
+  `queue`, `running`, `gpu_util`, `cache_util`, `swapped`) by regex over metric
+  names; picks the first alphabetical match for stability. `tokens_total` is
+  the raw cumulative token counter (a delta gives a rate);
+  `vllm_num_preemptions_total` is **not** matched. Returns `{"metrics": ...,
   "raw_count": N}`.
-- `scrape_endpoint(base_url, api_key="", timeout=8.0)` — tries
+- `scrape_endpoint(base_url, api_key="", timeout=8.0, client=None)` — tries
   `{base}/metrics` and `{base_minus_/v1}/metrics`; returns the extracted info on
-  the first 200 or raises `RuntimeError("no /metrics at ...")`. Never crashes on
-  malformed bodies.
+  the first 200 or raises `RuntimeError("no /metrics at ...")`. `client` may be
+  a long-lived `httpx.AsyncClient` to reuse (the checker's shared client); when
+  omitted a short-lived client is created. Never crashes on malformed bodies.
 
 ---
 
@@ -235,21 +251,48 @@ roles; this is the largest file (~460 loc).
   focused on open so ↑/↓ arrow keys drive selection by default; the text field
   is an optional override/filter.
 - `ChatModal(registry)` → no result. A small chat window for quick chit-chat:
-  an `Input` + a read-only `Log` history. Submitting a message POSTs the whole
-  conversation to the local proxy's `/v1/chat/completions` (default model) so
-  traffic flows through real routing/fallback and shows up in the access table.
-  Replies are streamed back into the log; `Esc` closes. Uses an
-  `httpx.AsyncClient` worker (120s timeout).
+  an `Input` + a read-only `Log` history plus a **model picker** (`Select`,
+  `#chat-model`). Submitting a message POSTs the whole conversation to the local
+  proxy's `/v1/chat/completions` with the model **selected in this window** —
+  it starts at the configured default but is never silently forced to it; see
+  `_model_options()`/`on_select_changed()`. Traffic flows through real
+  routing/fallback and shows up in the access table. `Esc` closes. Uses an
+  `httpx.AsyncClient` worker (120s timeout). The request targets `_chat_bind(
+  proxy_host)`: the configured `proxy_host` when it is a real bind address,
+  loopback (`127.0.0.1`) for the `0.0.0.0` catch-all.
+- `HelpModal` → no result. **Keyboard reference** reached via `h`: lists every
+  function key (`_HELP_ROWS`) with a one-line description, including the
+  `Ctrl+P` command palette. Keyboard-only; closes with `h`, `Esc`, or `Enter`.
+  No buttons and no mouse requirement.
 
 ### `class LlmodemApp(App)`
-- Binds a **uniform, cursor-only** keymap shared by every window: `←`/`→`
-  switch window (intentionally `priority`, so DataTable's own horizontal
-  scrolling is preempted — consistency across windows wins), `↑`/`↓` move the
-  selection (native), `n` add, `e` edit, `space` toggle enable/disable, `x`
-  delete, `m` default model, `c` chat window, `r` check-now, `l`
-  collapse/expand the debug log, `q` quit. The game-style `a`/`d`/`w`/`s` and
-  `⇧D` delete alias were removed; the WASD-style reorder keys are gone, so
-  reordering is only available via `Registry.move()` (kept as a no-key API).
+- **Window switching is Tab-only**: the screen's native `Tab` / `Shift+Tab`
+  bindings (`app.focus_next` / `app.focus_previous`) move focus between the
+  real windows — one press, straight to the next window. The three
+  `ScrollableContainer` wrappers (`#endpoints`, `#models`, `#access`) are set
+  `can_focus = False` in `on_mount` so Tab never stalls on a layout box. The
+  arrow keys are deliberately **not** bound at app level, so they fall through
+  to the focused window and perform in-window navigation only: `↑`/`↓` move the
+  selection, `←`/`→` move horizontally. (There is no app-level
+  `focus_window_*` arrow handling — window focus helpers were removed.)
+- **The general legend is `GeneralFooter`** (a `Footer` subclass). Textual's
+  stock Footer only shows a binding if it wins its key in the keyed
+  `active_bindings` map, so already-claimed keys (`Tab`, the cursor arrows)
+  never render on their own. `GeneralFooter.compose` therefore prepends them
+  as the first items (bare key, most concise) and then emits the normal
+  `show=True` bindings plus the command palette. Purely presentational — the
+  nav entries map to the `noop` action and never intercept real keys.
+- Other keys are uniform across windows: `+`/`-` move the selected
+  row up/down (the selected endpoint in the ENDPOINTS window, or the selected
+  model in the MODELS window), `n` add, `e` edit, `space` toggle
+  enable/disable, `x` delete,
+  `m` default model, `s` settings, `c` chat window, `h` show the keyboard
+  reference (`HelpModal`), `i` opens the inspect modal for the selected
+  ACCESS-window record (prompt/answer/latency/tokens), `r` check-now (runs an
+  immediate probe of every
+  enabled endpoint via the checker's shared client), `l` collapse/expand the
+  debug log, `q` quit. `Ctrl+P` is bound to the Textual **command palette**
+  (`command_palette`, auto-added since no conflicting binding exists).
 - The ENDPOINTS table is an `EndpointTable` (a `DataTable` subclass) whose
   priority `enter` binding opens the edit popup for the selected row, because a
   plain `DataTable` consumes Enter for cursor selection and never bubbles it.

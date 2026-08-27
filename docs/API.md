@@ -36,8 +36,10 @@ Lists the **union** of models discovered across all enabled endpoints.
 }
 ```
 
-- `owned_by` is the endpoint that reported the model.
-- `endpoints` mirrors the (single) owner in the current implementation.
+- `owned_by` lists every endpoint serving the model (comma-separated).
+- `endpoints` accumulates **all** endpoints that report the model (no more
+  last-writer-wins). A model id served by several hosts appears once, with each
+  owner listed.
 - The configured `default_model` is injected if it is not already present (with
   `owned_by: "llmodem-default"`, `endpoints: []`).
 
@@ -45,8 +47,9 @@ Lists the **union** of models discovered across all enabled endpoints.
 
 ## POST /v1/chat/completions
 
-Chat completion. Routes to the highest-priority endpoint serving the requested
-model, or falls back per policy.
+Chat completion. Routes to the best **online** endpoint serving the requested
+model (lowest load: queue, then running, then priority order), with one
+failover to another eligible online host if the first 5xxs or times out.
 
 **Request** (OpenAI-format JSON, optionally `stream: true`)
 ```json
@@ -102,7 +105,11 @@ bodies are passed through without JSON rewriting).
 
 ## Fallback semantics
 
-Down endpoints never receive traffic. What happens instead is configured in
+Down endpoints never receive traffic. Before `offline_policy` is ever applied,
+the proxy routes to the best online endpoint serving the model and, if that
+host 5xxs or times out, makes **one** failover attempt to the next eligible
+online host. Only when *no* online host is left (or every attempt failed) does
+the configured policy below decide. What happens instead is configured in
 the TUI Settings popup (`s`) and stored as `offline_policy` /
 `unknown_model_policy` in `config.json`.
 
