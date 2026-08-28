@@ -287,6 +287,123 @@ def test_chat_uses_selected_model_not_default(tmp_path):
     _run(go())
 
 
+def test_chat_preselects_currently_selected_model(tmp_path):
+    """Pressing `c` pre-selects the model currently highlighted in the MODELS
+    window, not the global default."""
+    async def go():
+        upstream, _reg = make_upstream(
+            ["model-alpha", "model-beta"], id_tag="mockup")
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            reg.offline_policy = "error"
+            reg.unknown_model_policy = "fallback_notice"
+            ep = reg.add("mockup", base + "/v1")
+            ep.online = None
+            ep.models = []
+            reg.default_model = "model-alpha"  # the *wrong* one on purpose
+
+            app = LlmodemApp(reg)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                mt = app.query_one("#models-table")
+                # wait for the checker probe to discover model-beta, then select
+                # it in the MODELS window
+                sel_idx = None
+                for _ in range(100):
+                    await pilot.pause(0.2)
+                    try:
+                        sel_idx = mt.get_row_index("model-beta")
+                        break
+                    except Exception:  # model not yet discovered
+                        continue
+                assert sel_idx is not None, "model-beta never appeared in MODELS window"
+                mt.move_cursor(row=sel_idx)
+                await pilot.pause(0.1)
+                await pilot.press("c")
+                await pilot.pause(0.3)
+                from llmodem.app import ChatModal
+                assert isinstance(app.screen, ChatModal)
+                # opens on the selected model, NOT the default
+                assert app.screen._model == "model-beta"
+                picker = app.screen.query_one("#chat-model")
+                assert picker.value == "model-beta"
+                title = app.screen.query_one("#chat-title").render().plain
+                assert "model-beta" in title and "model-alpha" not in title
+                print("chat pre-selected the CURRENTLY SELECTED model (not default)")
+    _run(go())
+
+
+def test_chat_defaults_when_nothing_selected(tmp_path):
+    """With no model selected in the MODELS window, `c` falls back to the
+    global default rather than failing."""
+    async def go():
+        upstream, _reg = make_upstream(["model-alpha"], id_tag="mockup")
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            reg.offline_policy = "error"
+            reg.unknown_model_policy = "fallback_notice"
+            ep = reg.add("mockup", base + "/v1")
+            ep.online = None
+            ep.models = []
+            reg.default_model = "model-alpha"
+
+            app = LlmodemApp(reg)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                await pilot.press("c")
+                await pilot.pause(0.3)
+                from llmodem.app import ChatModal
+                assert isinstance(app.screen, ChatModal)
+                assert app.screen._model == "model-alpha"
+                assert app.screen.query_one("#chat-model").value == "model-alpha"
+                print("chat fell back to default when nothing selected")
+    _run(go())
+
+
+def test_chat_tab_cycles_selector_and_input_only(tmp_path):
+    """Tab in the chat popup alternates between the model selector and the
+    message input only — never the (non-interactive) log window."""
+    async def go():
+        upstream, _reg = make_upstream(["model-alpha"], id_tag="mockup")
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            reg.offline_policy = "error"
+            reg.unknown_model_policy = "fallback_notice"
+            ep = reg.add("mockup", base + "/v1")
+            ep.online = None
+            ep.models = []
+            reg.default_model = "model-alpha"
+
+            app = LlmodemApp(reg)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                await pilot.press("c")
+                await pilot.pause(0.3)
+                from llmodem.app import ChatModal
+                assert isinstance(app.screen, ChatModal)
+                # initial focus is the message input
+                assert app.focused is app.screen.query_one("#chat-input")
+                # first Tab -> model selector
+                await pilot.press("tab")
+                await pilot.pause(0.1)
+                assert app.focused is app.screen.query_one("#chat-model"), app.focused
+                # second Tab -> back to the message input
+                await pilot.press("tab")
+                await pilot.pause(0.1)
+                assert app.focused is app.screen.query_one("#chat-input"), app.focused
+                # the log is never focusable
+                log = app.screen.query_one("#chat-log")
+                assert not log.can_focus
+                print("chat Tab cycles selector<->input only, never the log")
+    _run(go())
+
+
 def test_inspect_opens_detail_modal(tmp_path):
     """Pressing i on a selected ACCESS row opens the inspect modal with the
     prompt/answer; Esc closes it. `i` does nothing when the ACCESS window is
