@@ -298,11 +298,14 @@ class ChatModal(ModalScreen):
 
     BINDINGS = [Binding("escape", "close", "Close")]
 
-    def __init__(self, registry: Registry, **kw) -> None:
+    def __init__(self, registry: Registry, model: Optional[str] = None, **kw) -> None:
         super().__init__(**kw)
         self.reg = registry
         self.history: list[tuple[str, str]] = []  # (role, content)
-        self._model: Optional[str] = registry.default_model
+        # Open on the model the user has selected in the MODELS window (passed
+        # in), not the global default — but fall back to the default when no
+        # selection was made (e.g. the table was never focused).
+        self._model: Optional[str] = model or registry.default_model
 
     def _model_options(self) -> "list[tuple[str, str]]":
         options: "list[tuple[str, str]]" = []
@@ -347,6 +350,9 @@ class ChatModal(ModalScreen):
 
     def on_mount(self) -> None:
         self.query_one("#chat-input", Input).focus()
+        # The log is display-only: keep it out of the Tab focus chain so Tab
+        # alternates only between the model selector and the message input.
+        self.query_one("#chat-log", Log).can_focus = False
 
     def on_select_changed(self, ev: Select.Changed) -> None:
         if ev.select.id == "chat-model":
@@ -717,14 +723,14 @@ class LlmodemApp(App):
         background: $surface;
     }
     .select-modal { height: 20; }
-    .chat-modal { width: 78; height: 28; }
+    .chat-modal { width: 90%; height: 90%; }
     .chat-model-row { height: 3; align-vertical: middle; }
     .chat-model-label { content-align: left middle; margin-right: 1; }
     .chat-modal #chat-model { max-width: 60; }
     .settings-modal { width: 82; height: 32; }
     .help-modal { width: 82; height: 28; }
     .help-body { color: $text; }
-    .inspect-modal { width: 88; height: 30; }
+    .inspect-modal { width: 90%; height: 90%; }
     #inspect-body { height: 1fr; }
     .inspect-label { margin-top: 1; color: #9aa; }
     .inspect-content { width: 100%; color: $text; }
@@ -1190,7 +1196,12 @@ class LlmodemApp(App):
         panel.set_class(not self._log_expanded, "collapsed")
 
     def action_chat(self) -> None:
-        self.push_screen(ChatModal(self.reg))
+        # Pre-select the model the user currently has highlighted in the MODELS
+        # window (the chat modal's "currently selected model"), so `c` opens a
+        # chat on that model instead of the global default. Falls back to the
+        # default inside ChatModal when nothing is selected.
+        sel = self._cursor_key(self.query_one("#models-table", DataTable))
+        self.push_screen(ChatModal(self.reg, model=sel))
 
     def action_help(self) -> None:
         self.push_screen(HelpModal())
