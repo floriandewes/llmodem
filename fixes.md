@@ -46,6 +46,14 @@ the next work.
 
 ## Runtime — DONE
 
+- **Event-loop isolation for the proxy (streaming reliability).** The HTTP
+  server no longer runs on the Textual TUI asyncio loop. `Proxy.start()` now
+  serves on a **dedicated background thread + its own event loop**, so TUI
+  rendering and the checker's HTTP probes can no longer stall in-flight SSE
+  relays. Such stalls previously teardown the client connection mid-stream
+  (clients see "incomplete chunked read" / "Response truncated — stream ended
+  before completion") even when the upstream and the relay itself were healthy.
+  Streaming is fully preserved; this only isolates the network I/O loop.
 - One `aiohttp.ClientSession` (proxy) and one `httpx.AsyncClient` (checker) are
   reused for the process lifetime and closed on shutdown.
 - `Registry.save()` writes `*.tmp` then `os.replace` (atomic), then `chmod
