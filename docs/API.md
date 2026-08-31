@@ -42,6 +42,9 @@ Lists the **union** of models discovered across all enabled endpoints.
   owner listed.
 - The configured `default_model` is injected if it is not already present (with
   `owned_by: "llmodem-default"`, `endpoints: []`).
+- When a `default_model` is configured, a synthetic alias model `"default"` is
+  also listed. A client may request `"model": "default"` to reach the default
+  model (see Fallback semantics).
 
 ---
 
@@ -67,7 +70,8 @@ failover to another eligible online host if the first 5xxs or times out.
   records `fallback -> <model>` or `model '<x>' unavailable`.
 
 **Errors**
-- `503` when no endpoint can be selected (`routing_error` / `no_endpoint`).
+- `404` when the requested model is not available and the configured
+  `unavailable_model_policy` is `error` (`code: model_not_found`).
 - `502` on a proxy/transport error (`proxy_error`).
 
 ---
@@ -105,33 +109,29 @@ bodies are passed through without JSON rewriting).
 
 ## Fallback semantics
 
-Down endpoints never receive traffic. Before `offline_policy` is ever applied,
-the proxy routes to the best online endpoint serving the model and, if that
-host 5xxs or times out, makes **one** failover attempt to the next eligible
-online host. Only when *no* online host is left (or every attempt failed) does
-the configured policy below decide. What happens instead is configured in
-the TUI Settings popup (`s`) and stored as `offline_policy` /
-`unknown_model_policy` in `config.json`.
+Down endpoints never receive traffic. Before any "unavailable" handling, the
+proxy routes to the best online endpoint serving the requested model and, if
+that host 5xxs or times out, makes **one** failover attempt to the next
+eligible online host. A model is considered **not available** when it is not
+advertised on any enabled endpoint, when every host serving it is down, or
+when all its online hosts failed at runtime. When that happens, behaviour is
+configured in the TUI Settings popup (`s`) and stored as
+`unavailable_model_policy` in `config.json`:
 
-**Requested model exists, but every host that has it is down** (`offline_policy`):
+| value | behaviour |
+|---|---|
+| `fallback` | Serve the **default model** on an online endpoint; if it is not reachable, the next reachable model in the user's model order (MODELS window ordering) |
+| `error` | HTTP **404**, `code: model_not_found` |
 
-- `error` (default) — HTTP **503**, `code: endpoint_down`
-- `message` — chat/completions: HTTP 200 synthetic assistant text. Other
-  actions: same 503 (an embedding cannot carry a notice)
-- `fallback` — rewrite onto the default model on an *online* endpoint
+The same policy governs the `"default"` alias: requesting `"model":
+"default"` resolves to the configured default model, and if that is not
+reachable it falls back (or 404s) exactly as above.
 
-**Requested model is not advertised on any enabled endpoint**
-(`unknown_model_policy`):
+A request with no `model` field always picks the default model, then the next
+reachable model in order; it only errors when nothing is reachable.
 
-- `fallback` — silent rewrite onto the default model
-- `fallback_notice` (default for new configs) — rewrite onto the default
-  model and insert a leading `system` message starting `[llmodem] …`
-- `error` — HTTP **404**, `code: model_not_found`
-
-A request with no `model` field always picks the default online model.
-
-Distinguish routed-vs-fallback via the access log `note` (and, for
-`fallback_notice`, via the injected system message).
+Distinguish routed-vs-fallback via the access log `note` (e.g. `fallback ->
+<model>`).
 
 ---
 

@@ -15,17 +15,21 @@ it.
   endpoints that have the model it prefers the lowest loaded (queue, then
   running), falling back to the priority order as the tiebreak; a chosen
   endpoint that 5xxs or times out triggers one failover to the next eligible
-  online host before `offline_policy` applies.
-- **Fallback**: if a requested model isn't available, behaviour is chosen in
-  Settings (`s`): silent fallback, fallback with an agent-visible notice, or
-  HTTP 404. Down endpoints never receive traffic — also configurable
-  (503 / chat notice / reroute to default). See `docs/PROPOSED_FIXES.md`.
-- **Model fallback chain**: optionally (Settings → *Model fallback chain*)
-  llmodem falls back to the **default model** first, and if *that* is
+  online host before `unavailable_model_policy` applies.
+- **`default` model**: the configured default model is reachable under the
+  literal model name `default`. Faithful clients that only know how to say
+  "default" get the default model without knowing its real id.
+- **Fallback**: in Settings (`s`) you choose what happens when a requested
+  model is **not available** — either an **HTTP 404** `model_not_found`, or a
+  fallback onto the **default model**, then (if that is unreachable) the next
+  reachable model in your model order. Down endpoints never receive traffic.
+  See `docs/PROPOSED_FIXES.md`.
+- **Fallback chain**: the fallback resolution is fixed and not separately
+  toggleable — it always targets the **default model** first, and if *that* is
   unreachable, walks the other currently-reachable models in **your model
   order** instead of erroring. Model order is set in the MODELS window with
-  `+` / `-` (same gesture as endpoints), persisted in
-  `config.json` as `model_order`.
+  `+` / `-` (same gesture as endpoints), persisted in `config.json` as
+  `model_order`.
 - **Background engine**: constantly checks endpoint availability, discovers
   available models, guesses capabilities (vision / embedding / image / audio
   from model names), and scrapes Prometheus `/metrics` where available

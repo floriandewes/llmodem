@@ -13,6 +13,17 @@ the next work.
 
 ## Routing / proxy — DONE
 
+- **Unified unavailable-model policy ("default" alias + single fallback).**
+  The separate `offline_policy` / `unknown_model_policy` / `model_fallback_enabled`
+  knobs and the synthetic-200 / notice behaviours were removed. There is now
+  **one** setting, `unavailable_model_policy` (`error` | `fallback`): when a
+  requested model is not available (unadvertised, all hosts down, or every
+  online attempt failed) llmodem either returns **HTTP 404** `model_not_found`
+  or falls back onto the **default model**, then the next reachable model in
+  the user's model order. The default model is also reachable under the model
+  name `default` (and listed in `/v1/models`). `default_endpoint_id` was
+  removed from routing — resolution is model-based only.
+
 - **Streaming resilience (stream-drop failover + well-formed EOF).** A stream
   that the upstream cuts before delivering any SSE data now raises
   `_UpstreamFailed` and fails over to the next eligible online host (deferred
@@ -25,9 +36,9 @@ the next work.
   "Response truncated — stream ended before completion").
 - **Mid-flight failover.** If the chosen online endpoint 5xxs or times out,
   the proxy retries the next eligible online host that serves the same model
-  (lowest load first) — one retry, same request body — before applying
-  `offline_policy`. A non-5xx upstream response (e.g. 4xx) is relayed, not
-  retried.
+  (lowest load first) — one retry, same request body — before applying the
+  unavailable-model policy. A non-5xx upstream response (e.g. 4xx) is relayed,
+  not retried.
 - **`r` probes now.** `action_refresh` runs an immediate `_check` on every
   enabled endpoint (reusing the checker's shared client), not just task
   reconciliation.
@@ -71,7 +82,8 @@ the next work.
 - Converted the three standalone scripts to a **pytest** suite in `tests/`
   with ephemeral ports and per-test temp configs, so they run in parallel
   (verified under `pytest -n 3`).
-- Coverage added for: mid-flight failover (retry + exhaustion→offline policy),
+- Coverage added for: mid-flight failover (retry + exhaustion→unavailable
+  policy),
   load-based pick (queue, running, priority tiebreak), `r` actually probing,
   streaming relay, `/v1/models` endpoint accumulation, and the ChatModal using
   the correct bind address.

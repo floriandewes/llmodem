@@ -21,7 +21,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
 from textual.widgets import (Header, Footer, DataTable, Static, Input, Select,
                              Label, OptionList, Log, TabbedContent, TabPane,
-                             RadioSet, RadioButton, Checkbox)
+                             RadioSet, RadioButton)
 from textual.widgets._footer import FooterKey
 from textual.screen import ModalScreen
 from rich.text import Text
@@ -522,25 +522,21 @@ class InspectModal(ModalScreen[None]):
         self.dismiss()
 
 
-_OFFLINE_BTN = {
-    "error": "off-error",
-    "message": "off-message",
-    "fallback": "off-fallback",
+_UNAVAILABLE_BTN = {
+    "error": "unav-error",
+    "fallback": "unav-fallback",
 }
-_OFFLINE_FROM_BTN = {v: k for k, v in _OFFLINE_BTN.items()}
-_UNKNOWN_BTN = {
-    "fallback": "unk-fallback",
-    "fallback_notice": "unk-notice",
-    "error": "unk-error",
-}
-_UNKNOWN_FROM_BTN = {v: k for k, v in _UNKNOWN_BTN.items()}
+_UNAVAILABLE_FROM_BTN = {v: k for k, v in _UNAVAILABLE_BTN.items()}
 
 
 class SettingsModal(ModalScreen[Optional[dict]]):
-    """App settings. Tabbed; only General is populated for now.
+    """App settings.
 
-    Enter saves, Esc cancels. Radio sets are the exclusive choices for the
-    two routing policies (down endpoints / unknown model).
+    Enter saves, Esc cancels. The single radio set is the only remaining
+    routing choice: what to do when the requested model is not available. The
+    fallback resolution is fixed — the default model, then the next reachable
+    model in the user's model order. (The default model itself is selected in
+    the MODELS window with `m`.)
     """
 
     BINDINGS = [
@@ -553,45 +549,25 @@ class SettingsModal(ModalScreen[Optional[dict]]):
         self.reg = registry
 
     def compose(self) -> ComposeResult:
-        off = self.reg.offline_policy
-        unk = self.reg.unknown_model_policy
+        unav = self.reg.unavailable_model_policy
         with Container(classes="modal settings-modal"):
             yield Label("Settings", classes="modal-title")
             with TabbedContent(initial="general", id="settings-tabs"):
                 with TabPane("General", id="general"):
-                    yield Label("When every endpoint for the requested model is down")
+                    yield Label("When the requested model is not available")
                     yield RadioSet(
                         RadioButton(
-                            "HTTP 503 error",
-                            value=(off == "error"), id="off-error"),
+                            "HTTP 404: model not found",
+                            value=(unav == "error"), id="unav-error"),
                         RadioButton(
-                            "Chat text: endpoints are down",
-                            value=(off == "message"), id="off-message"),
-                        RadioButton(
-                            "Reroute to default model",
-                            value=(off == "fallback"), id="off-fallback"),
-                        id="offline-policy",
+                            "Fall back to the default model (then the next "
+                            "reachable model in order)",
+                            value=(unav == "fallback"), id="unav-fallback"),
+                        id="unavailable-policy",
                     )
-                    yield Label("When the requested model is unknown")
-                    yield RadioSet(
-                        RadioButton(
-                            "Fall back to default model",
-                            value=(unk == "fallback"), id="unk-fallback"),
-                        RadioButton(
-                            "Fall back, and insert a notice for the agent",
-                            value=(unk == "fallback_notice"), id="unk-notice"),
-                        RadioButton(
-                            "HTTP 404 error",
-                            value=(unk == "error"), id="unk-error"),
-                        id="unknown-policy",
-                    )
-                    yield Label("Model fallback chain")
-                    yield Checkbox(
-                        "When the default model is unreachable, route to the "
-                        "next available model (highest priority first)",
-                        value=bool(self.reg.model_fallback_enabled),
-                        id="model-fallback",
-                    )
+                    yield Label(
+                        "Default model: " + (self.reg.default_model or "(none set)"),
+                        classes="settings-hint")
             yield Static(
                 "[b]space[/b] select option    "
                 "[b]Enter[/b] save    [dim]Esc[/dim] cancel",
@@ -599,7 +575,7 @@ class SettingsModal(ModalScreen[Optional[dict]]):
             )
 
     def on_mount(self) -> None:
-        self.query_one("#offline-policy", RadioSet).focus()
+        self.query_one("#unavailable-policy", RadioSet).focus()
 
     def _pressed(self, set_id: str, mapping: dict[str, str], current: str) -> str:
         btn = self.query_one(f"#{set_id}", RadioSet).pressed_button
@@ -609,12 +585,9 @@ class SettingsModal(ModalScreen[Optional[dict]]):
 
     def action_save(self) -> None:
         self.dismiss({
-            "offline_policy": self._pressed(
-                "offline-policy", _OFFLINE_FROM_BTN, self.reg.offline_policy),
-            "unknown_model_policy": self._pressed(
-                "unknown-policy", _UNKNOWN_FROM_BTN, self.reg.unknown_model_policy),
-            "model_fallback_enabled": bool(
-                self.query_one("#model-fallback", Checkbox).value),
+            "unavailable_model_policy": self._pressed(
+                "unavailable-policy", _UNAVAILABLE_FROM_BTN,
+                self.reg.unavailable_model_policy),
         })
 
     def action_cancel(self) -> None:
@@ -1086,14 +1059,10 @@ class LlmodemApp(App):
         def done(res: Optional[dict]) -> None:
             if not res:
                 return
-            self.reg.offline_policy = res["offline_policy"]
-            self.reg.unknown_model_policy = res["unknown_model_policy"]
-            self.reg.model_fallback_enabled = res["model_fallback_enabled"]
+            self.reg.unavailable_model_policy = res["unavailable_model_policy"]
             self.reg.save()
             self.notify(
-                f"offline={self.reg.offline_policy}  "
-                f"unknown={self.reg.unknown_model_policy}  "
-                f"model_fallback={'on' if self.reg.model_fallback_enabled else 'off'}")
+                f"unavailable model: {self.reg.unavailable_model_policy}")
         self.push_screen(SettingsModal(self.reg), done)
 
     def action_inspect(self) -> None:

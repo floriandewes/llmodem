@@ -2,15 +2,19 @@
 
 Exposes a local OpenAI API (default http://127.0.0.1:8000/v1) that forwards
 requests to the highest-priority *online* endpoint that can serve the
-requested model. Down endpoints never receive traffic. Unknown-model and
-all-down behaviour is configured in Settings (offline_policy /
-unknown_model_policy).
+requested model. Down endpoints never receive traffic.
 
-Routing is **load-aware** within the eligible set: among online endpoints
-that have the requested model we prefer lowest queue, then lowest running,
-then the existing priority order. If the chosen online endpoint 5xxs or times
-out, we make **one** retry to the next eligible online host with the same
-body, then apply `offline_policy` if that also fails.
+The configured default model is reachable under the literal model name
+`default`. When the requested model is not available, behaviour is configured
+in Settings (`unavailable_model_policy`): either an HTTP 404 `model_not_found`
+error, or a fallback onto the default model — and if that is unreachable, the
+next reachable model in the user's model order.
+
+Routing is **load-aware** within the eligible set: among online endpoints that
+have the requested model we prefer lowest queue, then lowest running, then the
+existing priority order. If the chosen online endpoint 5xxs or times out, we
+make **one** retry to the next eligible online host with the same body, then
+apply `unavailable_model_policy` if that also fails.
 """
 
 from __future__ import annotations
@@ -25,13 +29,13 @@ from typing import Optional
 
 from aiohttp import web, ClientSession, ClientTimeout
 
-from .endpoints import Registry, Endpoint
+from .endpoints import Registry, Endpoint, DEFAULT_MODEL_ALIAS
 from .stats import Stats, AccessRecord
 
 log = logging.getLogger("llmodem.proxy")
 
-# Outcomes from _resolve. "ok" / "fallback*" forward; the rest short-circuit.
-_FORWARD = {"ok", "fallback", "fallback_notice"}
+# Outcomes from _resolve. "ok" / "fallback" forward; the rest short-circuit.
+_FORWARD = {"ok", "fallback"}
 
 # Upper bound on forwarding attempts for one request. "One retry, same request
 # body, is enough" — so at most the first candidate plus one failover.
@@ -42,8 +46,8 @@ class _UpstreamFailed(Exception):
     """The upstream attempt failed (5xx, timeout, or transport error).
 
     Raised by the forwarding path so the handler can fail over to the next
-    eligible online endpoint before applying `offline_policy`. A 4xx upstream
-    response is *not* a failure — it is relayed to the client verbatim.
+    eligible online endpoint before applying `unavailable_model_policy`. A 4xx
+    upstream response is *not* a failure — it is relayed to the client verbatim.
     """
 
 
@@ -52,7 +56,7 @@ class RouteDecision:
     endpoint: Optional[Endpoint]
     serve_model: str
     note: str
-    outcome: str  # ok | fallback | fallback_notice | offline_error | offline_message | unknown_error | no_endpoint
+    outcome: str  # ok | fallback | unavailable
     # Eligible online endpoints (load-sorted) for failover. Non-empty only on
     # the direct-match path; the fallback path carries a single endpoint.
     candidates: list[Endpoint] = field(default_factory=list)
@@ -175,10 +179,15 @@ class Proxy:
                     entry["endpoints"].append(ep.name)
         for entry in agg.values():
             entry["owned_by"] = ", ".join(entry["endpoints"]) or "llmodem"
-        if self.registry.default_model and self.registry.default_model not in agg:
-            agg[self.registry.default_model] = {
-                "id": self.registry.default_model, "object": "model",
-                "owned_by": "llmodem-default", "endpoints": [],
+        dm = self.registry.default_model
+        if dm:
+            if dm not in agg:
+                agg[dm] = {"id": dm, "object": "model",
+                           "owned_by": "llmodem-default", "endpoints": []}
+            # Advertise the alias so clients can discover + request "default".
+            agg[DEFAULT_MODEL_ALIAS] = {
+                "id": DEFAULT_MODEL_ALIAS, "object": "model",
+                "owned_by": f"llmodem -> {dm}", "endpoints": [],
             }
         return web.json_response({"object": "list", "data": list(agg.values())})
 
@@ -208,36 +217,11 @@ class Proxy:
         return sorted(eps, key=self._load_key)
 
     def _pick_fallback_target(self, requested_model: Optional[str]) -> tuple[Optional[Endpoint], str, str]:
-        """Choose an online endpoint + model for fallback. Never a down box."""
-        reg = self.registry
-        if reg.model_fallback_enabled:
-            return self._pick_chain_fallback(requested_model)
-        if reg.default_model:
-            hosts = reg.find_online_endpoints_with_model(reg.default_model)
-            if hosts:
-                note = ""
-                if requested_model and requested_model != reg.default_model:
-                    note = f"fallback -> {reg.default_model}"
-                return hosts[0], reg.default_model, note
-        ep = reg.default_online_endpoint()
-        if ep is None:
-            return None, requested_model or "", "no online endpoints"
-        ep_model = next((m for m in ep.models), None)
-        if ep_model:
-            note = ""
-            if requested_model and requested_model != ep_model:
-                note = f"fallback -> {ep_model}"
-            return ep, ep_model, note
-        if requested_model:
-            return None, requested_model, "no online endpoint has a discovered model"
-        return None, "", "no model available"
+        """Choose an online endpoint + model for fallback. Never a down box.
 
-    def _pick_chain_fallback(self, requested_model: Optional[str]) -> tuple[Optional[Endpoint], str, str]:
-        """Resolve a fallback target through the ordered model-fallback chain.
-
-        Tries the default model first, then the remaining reachable models in
-        the user's model order (MODELS window order), serving the first one
-        that has an online endpoint. Never returns a down box.
+        Walks the ordered fallback chain (`fallback_model_order`): the default
+        model first, then the remaining reachable models in the user's model
+        order, serving the first that an online endpoint can carry.
         """
         reg = self.registry
         for m in reg.fallback_model_order():
@@ -254,49 +238,52 @@ class Proxy:
     def _resolve(self, requested_model: Optional[str]) -> RouteDecision:
         """Pick an online endpoint, or a configured short-circuit outcome."""
         reg = self.registry
+        if requested_model == DEFAULT_MODEL_ALIAS:
+            # Explicit "default" alias -> the configured default model. If that
+            # is not reachable, fall through to the unavailable policy.
+            eff = reg.default_model
+            if eff:
+                candidates = self._eligible_online(eff)
+                if candidates:
+                    return RouteDecision(candidates[0], eff, "", "ok",
+                                         candidates=candidates)
+            return self._apply_unavailable(requested_model, eff)
         if requested_model:
             candidates = self._eligible_online(requested_model)
             if candidates:
                 return RouteDecision(candidates[0], requested_model, "", "ok",
                                      candidates=candidates)
-            known_offline = reg.find_endpoints_with_model(requested_model)
-            if known_offline:
-                return self._apply_offline_policy(requested_model)
-            return self._apply_unknown_policy(requested_model)
+            return self._apply_unavailable(requested_model, requested_model)
+        # Bare request (no model): serve the default model, else the best
+        # reachable model in order. Only errors when nothing is reachable.
         ep, serve, note = self._pick_fallback_target(None)
         if ep is None:
-            return RouteDecision(None, serve, note or "no endpoints configured", "no_endpoint")
+            return RouteDecision(None, "", note or "no reachable model", "unavailable")
         return RouteDecision(ep, serve, note, "ok")
 
-    def _apply_offline_policy(self, requested_model: str,
-                              runtime_note: Optional[str] = None) -> RouteDecision:
-        policy = self.registry.offline_policy
-        if runtime_note:
-            down_note = runtime_note
-        else:
-            names = ", ".join(e.name for e in self.registry.find_endpoints_with_model(requested_model))
-            down_note = f"all endpoints serving '{requested_model}' are down ({names})"
-        if policy == "fallback":
-            ep, serve, note = self._pick_fallback_target(requested_model)
-            if ep is None:
-                return RouteDecision(None, requested_model, down_note + "; no online fallback",
-                                     "offline_error")
-            return RouteDecision(ep, serve, note or f"offline fallback -> {serve}", "fallback")
-        if policy == "message":
-            return RouteDecision(None, requested_model, down_note, "offline_message")
-        return RouteDecision(None, requested_model, down_note, "offline_error")
+    def _apply_unavailable(self, requested_model: Optional[str],
+                           eff: Optional[str],
+                           runtime_note: Optional[str] = None) -> RouteDecision:
+        """Handle a requested model that is not available, per
+        `unavailable_model_policy`.
 
-    def _apply_unknown_policy(self, requested_model: str) -> RouteDecision:
-        policy = self.registry.unknown_model_policy
-        missing = f"model '{requested_model}' unavailable"
+        `requested_model` is what the client asked for (None for a bare
+        request); `eff` is the resolved effective model (used for the
+        "default" alias). `runtime_note`, when set, prefixes the message for a
+        model whose previously-online host failed mid-flight.
+        """
+        policy = self.registry.unavailable_model_policy
+        label = requested_model or DEFAULT_MODEL_ALIAS
+        why = runtime_note or f"model '{label}' not available"
         if policy == "error":
-            return RouteDecision(None, requested_model, missing, "unknown_error")
+            return RouteDecision(None, eff or requested_model or "", why,
+                                 "unavailable")
         ep, serve, note = self._pick_fallback_target(requested_model)
         if ep is None:
-            return RouteDecision(None, requested_model, missing + "; no online fallback",
-                                 "unknown_error")
-        outcome = "fallback_notice" if policy == "fallback_notice" else "fallback"
-        return RouteDecision(ep, serve, note or missing, outcome)
+            return RouteDecision(None, eff or requested_model or "",
+                                 why + "; no reachable fallback model",
+                                 "unavailable")
+        return RouteDecision(ep, serve, note or f"fallback -> {serve}", "fallback")
 
     async def _handle(self, request: web.Request, action: str) -> web.StreamResponse:
         requested_model: Optional[str] = None
@@ -325,21 +312,6 @@ class Proxy:
                    payload: Optional[dict], is_form: bool, stream: bool,
                    body_bytes: bytes) -> web.StreamResponse:
         """Execute a resolved decision: short-circuit or forward (with failover)."""
-        if decision.outcome == "offline_message":
-            text = (
-                f"llmodem: all endpoints that serve '{requested_model}' are currently "
-                f"down. No request was forwarded. Retry later, pick another model, "
-                f"or press s and set “when endpoints are down” to reroute to the "
-                f"default model."
-            )
-            if action in ("chat/completions", "completions"):
-                self._record(requested_model, decision.serve_model, action, "(llmodem)",
-                             200, 0.0, decision.note,
-                             prompt=self._prompt_preview(payload))
-                return _notice_response(action, requested_model or "", text, stream)
-            decision = RouteDecision(None, decision.serve_model, decision.note,
-                                     "offline_error")
-
         if decision.outcome not in _FORWARD or decision.endpoint is None:
             status, code, err_type = _error_shape(decision.outcome)
             self._record(requested_model, decision.serve_model, action,
@@ -349,7 +321,7 @@ class Proxy:
             return web.json_response({
                 "error": {"message": f"llmodem: {decision.note}", "type": err_type,
                           "code": code,
-                          "param": "model" if decision.outcome == "unknown_error" else None},
+                          "param": "model" if decision.outcome == "unavailable" else None},
             }, status=status)
 
         serve_model = decision.serve_model or requested_model or ""
@@ -359,8 +331,6 @@ class Proxy:
         if isinstance(payload, dict) and not is_form:
             out_payload = dict(payload)
             out_payload["model"] = serve_model
-            if decision.outcome == "fallback_notice" and requested_model:
-                out_payload = _with_fallback_notice(out_payload, requested_model, serve_model)
             body_bytes = json.dumps(out_payload).encode()
 
         candidates = decision.candidates or [decision.endpoint]
@@ -381,13 +351,15 @@ class Proxy:
                 continue
 
         # All eligible attempts failed at runtime. If this was the direct-match
-        # path (we had candidates for the requested model), apply offline_policy.
+        # path (we had candidates for the requested model), apply
+        # `unavailable_model_policy` (fallback chain or a 404 not-found).
         if decision.candidates:
             ep_names = ", ".join(e.name for e in decision.candidates)
             runtime_note = (f"all {len(decision.candidates)} online endpoint(s) for "
                             f"'{requested_model}' failed at runtime ({ep_names})")
-            off = self._apply_offline_policy(requested_model or "", runtime_note)
-            return await self._run(off, request, action, requested_model,
+            unav = self._apply_unavailable(requested_model, requested_model,
+                                           runtime_note)
+            return await self._run(unav, request, action, requested_model,
                                    payload, is_form, stream, body_bytes)
         # Fallback target itself failed (no candidates) — no recursion.
         fail_note = note or "upstream forward failed"
@@ -659,67 +631,9 @@ def _upstream_target(ep: Endpoint, action: str, request: web.Request) -> str:
 
 
 def _error_shape(outcome: str) -> tuple[int, str, str]:
-    if outcome == "unknown_error":
+    # A model that is not available is a client-side "not found" regardless of
+    # whether it was unadvertised, every host serving it was down, or all the
+    # online attempts failed at runtime.
+    if outcome == "unavailable":
         return 404, "model_not_found", "invalid_request_error"
-    if outcome == "offline_error":
-        return 503, "endpoint_down", "routing_error"
     return 503, "no_endpoint", "routing_error"
-
-
-def _with_fallback_notice(payload: dict, requested: str, served: str) -> dict:
-    text = (
-        f"[llmodem] Requested model '{requested}' is not available on any online "
-        f"endpoint. This request is being served by '{served}' instead. "
-        f"Adapt to that model's capabilities; do not assume '{requested}'."
-    )
-    out = dict(payload)
-    msgs = out.get("messages")
-    if isinstance(msgs, list):
-        out["messages"] = [{"role": "system", "content": text}, *msgs]
-    elif isinstance(out.get("prompt"), str):
-        out["prompt"] = text + "\n\n" + out["prompt"]
-    return out
-
-
-def _notice_response(action: str, model: str, content: str, stream: bool) -> web.StreamResponse:
-    """Synthetic 200 so chat UIs show a down-notice as assistant text."""
-    created = int(time.time())
-    if action == "completions":
-        body = {
-            "id": "llmodem-notice", "object": "text_completion", "created": created,
-            "model": model,
-            "choices": [{"index": 0, "text": content, "finish_reason": "stop"}],
-        }
-        if stream:
-            return _sse_json_chunks([
-                {"id": "llmodem-notice", "object": "text_completion", "created": created,
-                 "model": model,
-                 "choices": [{"index": 0, "text": content, "finish_reason": "stop"}]},
-            ])
-        return web.json_response(body)
-    chunk_delta = {
-        "id": "llmodem-notice", "object": "chat.completion.chunk", "created": created,
-        "model": model,
-        "choices": [{"index": 0, "delta": {"role": "assistant", "content": content},
-                     "finish_reason": None}],
-    }
-    chunk_stop = {
-        "id": "llmodem-notice", "object": "chat.completion.chunk", "created": created,
-        "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-    }
-    if stream:
-        return _sse_json_chunks([chunk_delta, chunk_stop])
-    return web.json_response({
-        "id": "llmodem-notice", "object": "chat.completion", "created": created,
-        "model": model,
-        "choices": [{"index": 0,
-                     "message": {"role": "assistant", "content": content},
-                     "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-    })
-
-
-def _sse_json_chunks(objs: list[dict]) -> web.Response:
-    lines = "".join(f"data: {json.dumps(o)}\n\n" for o in objs) + "data: [DONE]\n\n"
-    return web.Response(status=200, text=lines, content_type="text/event-stream")

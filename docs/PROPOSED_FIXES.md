@@ -22,47 +22,29 @@ the TUI can show what that host used to serve. Routing simply ignores it.
 
 ### Settings popup (`s`) — General tab
 
-Tabs are in place; only **General** is populated for now.
+A **single** routing policy, persisted in `config.json` as
+`unavailable_model_policy`:
 
-Two independent policies, persisted in `config.json`:
-
-**When every endpoint that serves the requested model is down**
-(`offline_policy`):
-
-| value | behaviour |
-|---|---|
-| `error` (default) | OpenAI-shaped JSON error, HTTP **503**, code `endpoint_down` |
-| `message` | Chat/completions: HTTP 200 synthetic assistant message (“endpoints are down”). Other actions: same 503 error (an embedding vector cannot carry a notice) |
-| `fallback` | Reroute to the default model on an **online** endpoint |
-
-**When the requested model is unknown** (no enabled endpoint has advertised
-it) (`unknown_model_policy`):
+**When the requested model is not available** (not advertised on any enabled
+endpoint, every host serving it down, or all online attempts failed):
 
 | value | behaviour |
 |---|---|
-| `fallback` | Silent rewrite onto the default model (old behaviour) |
-| `fallback_notice` (default for new configs) | Rewrite onto the default model **and** insert a leading `system` message (`[llmodem] …`) so an agent can adapt. Completions: prepended to `prompt` |
+| `fallback` (default) | Serve the **default model** on an online endpoint; if it is not reachable, the next reachable model in the user's model order |
 | `error` | OpenAI-shaped JSON error, HTTP **404**, code `model_not_found` |
 
-A request with **no** `model` field always picks the default online model; it
-does not 404.
+The **default model** is reachable under the literal model name `default` (and
+is listed in `/v1/models`). Fallback resolution is fixed — default model first,
+then reachable models in the MODELS-window order; there is no separate
+"fallback chain" toggle.
 
-**Model fallback chain** (`model_fallback_enabled`, default **off**): an
-opt-in extension of fallback resolution. When enabled, fallback tries the
-**default model** first, and if the default model is itself unreachable,
-walks an ordered chain of the other currently-reachable models in the
-**user's model order** (set in the MODELS window with `+`/`-`, persisted as
-`model_order`) and serves the first one that has an online
-endpoint — rewriting the model name exactly like any other fallback, recorded
-in the access-log note. It applies to every fallback path (offline fallback,
-unknown-model fallback/notice, and bare no-model requests), since all of those
-already resolve through the default model. If *no* model is reachable it still
-errors. Toggle under Settings (`s`); persists in `config.json` as
-`model_fallback_enabled`. The chain deliberately follows **model order, not
-endpoint priority.**
+A request with **no** `model` field always picks the default model, then the
+next reachable model in order; it does not 404 unless nothing is reachable.
 
-`fallback_policy` was removed entirely (no longer written or read). The two
-settings above fully replace it.
+`offline_policy`, `unknown_model_policy`, `model_fallback_enabled` and the
+synthetic-200 / agent-notice behaviours were **removed** entirely (no longer
+written or read); `default_endpoint_id` was removed from routing (model-based
+only). The single setting above fully replaces them.
 
 ### Catch-all `/v1/*` forwards the rest of the path
 
@@ -94,8 +76,8 @@ under **served**.
 ### P1 — routing / proxy
 
 - **Mid-flight failover.** If the chosen online endpoint 5xxs or times out,
-  try the next online host that has the same model before applying
-  `offline_policy`. Keep it simple: one retry, same request body.
+  try the next online host that has the same model before applying the
+  unavailable-model policy. Keep it simple: one retry, same request body.
 - **`r` does not actually probe.** `action_refresh` only reconciles checker
   tasks. Make `r` call `_check` immediately on every enabled endpoint.
 - **Load is display-only.** Queue / GPU / running are scraped then ignored.
@@ -175,8 +157,7 @@ switcher:
 
 | key | default | why |
 |---|---|---|
-| `offline_policy` | `error` | A down box should be loud, not a silent wrong model |
-| `unknown_model_policy` | `fallback_notice` | Models appear and vanish; agents should see the substitution |
+| `unavailable_model_policy` | `fallback` | Preserves the working setup: requests keep being answered, rerouted to the default (then next reachable) model |
 
-Existing `config.json` files pick these up on next save. Old
-`fallback_policy` is ignored by the router.
+Existing `config.json` files with the old keys are tolerated (their removed
+fields are ignored on load; the new key is picked up on next save).

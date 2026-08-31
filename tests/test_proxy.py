@@ -23,8 +23,7 @@ from llmodem.proxy import Proxy
 
 @asynccontextmanager
 async def _scenario(tmp_path, endpoints: dict, *,
-                    offline_policy="error", unknown_model_policy="fallback_notice",
-                    default_model=None):
+                    unavailable_model_policy="fallback", default_model=None):
     """Serve upstreams, build a registry, mark all online, start a proxy.
 
     `endpoints` maps name -> dict of make_upstream kwargs (models etc.).
@@ -33,8 +32,7 @@ async def _scenario(tmp_path, endpoints: dict, *,
     reg = Registry(path=Path(tmp_path) / "config.json")
     reg.proxy_host = "127.0.0.1"
     reg.proxy_port = free_port()
-    reg.offline_policy = offline_policy
-    reg.unknown_model_policy = unknown_model_policy
+    reg.unavailable_model_policy = unavailable_model_policy
     reg.default_model = default_model
     up_ctxs = []
     registers = {}
@@ -93,24 +91,25 @@ def test_routes_to_highest_priority_online(tmp_path):
 def test_unknown_model_error_404(tmp_path):
     async def go():
         async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}},
-                             unknown_model_policy="error") as (c, base, reg, regs):
+                             unavailable_model_policy="error") as (c, base, reg, regs):
             r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
             assert r.status_code == 404
             assert r.json()["error"]["code"] == "model_not_found"
     _run(go())
 
 
-def test_unknown_model_fallback_notice(tmp_path):
+def test_unknown_model_fallback(tmp_path):
     async def go():
         async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}},
-                             unknown_model_policy="fallback_notice",
                              default_model="model-a") as (c, base, reg, regs):
             r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
             j = r.json()
-            assert r.status_code == 200
-            # upstream echoes a NOTICE marker when the fallback system message present
+            assert r.status_code == 200, r.text
             assert "reply-gold-model-a" in j["choices"][0]["message"]["content"]
             assert j["model"] == "model-a"
+            # no synthetic notice system message is injected anymore
+            assert len(regs["gold"]["last_body"]["messages"]) == 1, \
+                regs["gold"]["last_body"]["messages"]
     _run(go())
 
 
@@ -174,28 +173,28 @@ def test_failover_retries_next_eligible_host(tmp_path):
     _run(go())
 
 
-def test_failover_exhausted_applies_offline_error(tmp_path):
+def test_failover_exhausted_applies_unavailable_error(tmp_path):
     async def go():
         async with _scenario(tmp_path, {
             "gold": {"models": ["model-a"], "error_status": 500},
             "spark": {"models": ["model-a"], "error_status": 500},
-        }, offline_policy="error") as (c, base, reg, regs):
+        }, unavailable_model_policy="error") as (c, base, reg, regs):
             r = await c.post(base + "/chat/completions", json=_chat("model-a"))
-            assert r.status_code == 503
-            assert r.json()["error"]["code"] == "endpoint_down"
+            assert r.status_code == 404
+            assert r.json()["error"]["code"] == "model_not_found"
             assert regs["gold"]["n"] == 1 and regs["spark"]["n"] == 1
     _run(go())
 
 
-def test_failover_exhausted_applies_offline_fallback(tmp_path):
+def test_failover_exhausted_applies_unavailable_fallback(tmp_path):
     async def go():
         # Both endpoints serving model-a fail at runtime; default model-b is
-        # served by a separate healthy online endpoint -> offline fallback.
+        # served by a separate healthy online endpoint -> unavailable fallback.
         async with _scenario(tmp_path, {
             "gold": {"models": ["model-a"], "error_status": 500},
             "spark": {"models": ["model-a"], "error_status": 500},
             "healthy": {"models": ["model-b"]},
-        }, offline_policy="fallback", default_model="model-b") as (c, base, reg, regs):
+        }, default_model="model-b") as (c, base, reg, regs):
             r = await c.post(base + "/chat/completions", json=_chat("model-a"))
             j = r.json()
             assert r.status_code == 200, r.text
@@ -212,7 +211,6 @@ def test_fallback_follows_user_model_order_not_endpoint(tmp_path):
     priority — a model served only by a lower-priority host still comes first
     if that's where the user placed it."""
     reg = Registry(path=Path(tmp_path) / "c.json")
-    reg.model_fallback_enabled = True
     gold = reg.add("gold", "http://127.0.0.1:1/v1")    # priority 0 (higher)
     spark = reg.add("spark", "http://127.0.0.1:2/v1")  # priority 1 (lower)
     gold.online = True
@@ -230,7 +228,6 @@ def test_fallback_model_order_dedup_and_online_only(tmp_path):
     """Chain dedupes across endpoints and drops models only reachable on a down
     host; the default model still leads."""
     reg = Registry(path=Path(tmp_path) / "c.json")
-    reg.model_fallback_enabled = True
     gold = reg.add("gold", "http://127.0.0.1:1/v1")
     spark = reg.add("spark", "http://127.0.0.1:2/v1")
     gold.online = True
@@ -244,8 +241,8 @@ def test_fallback_model_order_dedup_and_online_only(tmp_path):
 
 
 def test_default_unreachable_walks_model_chain(tmp_path):
-    """With the chain enabled, a request for an unreachable/default model must
-    route to the highest-priority *reachable* model instead of erroring."""
+    """A request for an unreachable/default model must route to the
+    highest-priority *reachable* model instead of erroring."""
     async def go():
         # default model-x is served only by 'spark', which is DOWN. 'gold'
         # (priority 0) is online and serves model-a + model-b. The chain must
@@ -253,12 +250,10 @@ def test_default_unreachable_walks_model_chain(tmp_path):
         async with _scenario(tmp_path, {
             "gold": {"models": ["model-a", "model-b"]},
             "spark": {"models": ["model-x"]},
-        }, offline_policy="fallback", unknown_model_policy="fallback_notice",
-           default_model="model-x") as (c, base, reg, regs):
+        }, default_model="model-x") as (c, base, reg, regs):
             for ep in reg.ordered():
                 if ep.name == "spark":
                     ep.online = False
-            reg.model_fallback_enabled = True
             r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
             j = r.json()
             assert r.status_code == 200, r.text
@@ -268,21 +263,19 @@ def test_default_unreachable_walks_model_chain(tmp_path):
     _run(go())
 
 
-def test_chain_fallback_still_errors_when_nothing_reachable(tmp_path):
-    """Chain enabled but no reachable model at all still yields a routing
+def test_unavailable_errors_when_nothing_reachable(tmp_path):
+    """Fallback enabled but no reachable model at all still yields a routing
     error (does not silently fabricate a model)."""
     async def go():
         async with _scenario(tmp_path, {
             "gold": {"models": ["model-a"]},
             "spark": {"models": ["model-x"]},
-        }, offline_policy="error", unknown_model_policy="error",
-           default_model="model-x") as (c, base, reg, regs):
+        }, default_model="model-x") as (c, base, reg, regs):
             for ep in reg.ordered():
                 ep.online = False
-            reg.model_fallback_enabled = True
             r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
-            assert r.status_code in (503, 404), r.text
-            assert "error" in r.json()
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
     _run(go())
 
 
@@ -439,15 +432,69 @@ def test_health(tmp_path):
     _run(go())
 
 
-def test_no_online_endpoint_504(tmp_path):
+def test_no_online_endpoint_unavailable_error(tmp_path):
     async def go():
-        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}},
+                             unavailable_model_policy="error") as (c, base, reg, regs):
             for ep in reg.ordered():
                 ep.online = False
-            reg.offline_policy = "error"
             r = await c.post(base + "/chat/completions", json=_chat("model-a"))
-            assert r.status_code == 503
-            assert r.json()["error"]["code"] == "endpoint_down"
+            assert r.status_code == 404
+            assert r.json()["error"]["code"] == "model_not_found"
+    _run(go())
+
+
+# ---- "default" model alias -------------------------------------------------
+
+def test_default_alias_routes_to_default_model(tmp_path):
+    async def go():
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}},
+                             default_model="model-a") as (c, base, reg, regs):
+            r = await c.post(base + "/chat/completions", json=_chat("default"))
+            j = r.json()
+            assert r.status_code == 200, r.text
+            assert j["model"] == "model-a", j
+            assert "reply-gold-model-a" in j["choices"][0]["message"]["content"]
+    _run(go())
+
+
+def test_default_alias_appears_in_models_listing(tmp_path):
+    async def go():
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}},
+                             default_model="model-a") as (c, base, reg, regs):
+            r = await c.get(base + "/models")
+            assert r.status_code == 200
+            ids = [d["id"] for d in r.json()["data"]]
+            assert "default" in ids, ids
+    _run(go())
+
+
+def test_default_alias_no_default_configured_errors(tmp_path):
+    async def go():
+        # no default_model set -> "default" is not available -> 404 under error
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}},
+                             unavailable_model_policy="error") as (c, base, reg, regs):
+            r = await c.post(base + "/chat/completions", json=_chat("default"))
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
+    _run(go())
+
+
+def test_default_alias_falls_back_when_default_down(tmp_path):
+    async def go():
+        # default model-x served only by DOWN 'spark'; 'gold' online serves
+        # model-a. Requesting the literal "default" walks the chain to model-a.
+        async with _scenario(tmp_path, {
+            "gold": {"models": ["model-a"]},
+            "spark": {"models": ["model-x"]},
+        }, default_model="model-x") as (c, base, reg, regs):
+            for ep in reg.ordered():
+                if ep.name == "spark":
+                    ep.online = False
+            r = await c.post(base + "/chat/completions", json=_chat("default"))
+            j = r.json()
+            assert r.status_code == 200, r.text
+            assert j["model"] == "model-a", j
     _run(go())
 
 

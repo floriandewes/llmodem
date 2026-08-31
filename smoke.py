@@ -32,8 +32,7 @@ async def main():
     reg = Registry(path=Path("/tmp/llmodem-smoke-config.json"))
     reg.proxy_host = "127.0.0.1"
     reg.proxy_port = p
-    reg.offline_policy = "error"
-    reg.unknown_model_policy = "fallback_notice"
+    reg.unavailable_model_policy = "error"
     a = reg.add("hostA", base_a + "/v1")
     b = reg.add("hostB", base_b + "/v1")
     a.online = True; a.models = ["shared-model"]
