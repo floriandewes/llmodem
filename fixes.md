@@ -20,9 +20,13 @@ the next work.
   requested model is not available (unadvertised, all hosts down, or every
   online attempt failed) llmodem either returns **HTTP 404** `model_not_found`
   or falls back onto the **default model**, then the next reachable model in
-  the user's model order. The default model is also reachable under the model
-  name `default` (and listed in `/v1/models`). `default_endpoint_id` was
-  removed from routing — resolution is model-based only.
+  the user's model order. If a chosen fallback model's upstream fails at
+  runtime, the chain **continues** to the next reachable model (rather than
+  returning 502) — a flaky default degrades instead of erroring; only when the
+  whole chain fails does llmodem surface `502 proxy_error`. The default model
+  is also reachable under the model name `default` (and listed in
+  `/v1/models`). `default_endpoint_id` was removed from routing — resolution
+  is model-based only.
 
 - **Streaming resilience (stream-drop failover + well-formed EOF).** A stream
   that the upstream cuts before delivering any SSE data now raises

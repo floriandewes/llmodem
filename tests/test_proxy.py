@@ -204,6 +204,41 @@ def test_failover_exhausted_applies_unavailable_fallback(tmp_path):
     _run(go())
 
 
+def test_flaky_default_advances_to_next_reachable_model(tmp_path):
+    """A runtime failure on the chosen fallback (default) model must advance
+    down the chain to the next reachable model instead of returning 502."""
+    async def go():
+        # Requested model is unknown -> fallback targets default model-b, whose
+        # endpoint 5xxs at runtime. model-a is reachable -> served instead.
+        async with _scenario(tmp_path, {
+            "err": {"models": ["model-b"], "error_status": 500},
+            "good": {"models": ["model-a"]},
+        }, default_model="model-b") as (c, base, reg, regs):
+            r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
+            j = r.json()
+            assert r.status_code == 200, r.text
+            assert j["model"] == "model-a", j
+            assert "reply-good-model-a" in j["choices"][0]["message"]["content"]
+            assert regs["err"]["n"] >= 1, "flaky default must be attempted first"
+            assert regs["good"]["n"] == 1, "chain advances to the next model"
+    _run(go())
+
+
+def test_flaky_default_502_when_chain_exhausted(tmp_path):
+    """When the default AND every fallback model's endpoint fail at runtime,
+    llmodem still surfaces a 502 (a genuine upstream outage), not a hang."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "errb": {"models": ["model-b"], "error_status": 500},
+            "erra": {"models": ["model-a"], "error_status": 500},
+        }, default_model="model-b") as (c, base, reg, regs):
+            r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
+            j = r.json()
+            assert r.status_code == 502, r.text
+            assert r.json()["error"]["code"] == "proxy_error"
+    _run(go())
+
+
 # ---- model-fallback chain (default model unreachable -> next available) ----
 
 def test_fallback_follows_user_model_order_not_endpoint(tmp_path):
