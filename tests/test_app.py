@@ -47,8 +47,6 @@ def test_tui_smoke_and_r_probes_and_chat(tmp_path):
             reg = Registry(path=Path(tmp_path) / "config.json")
             reg.proxy_host = "127.0.0.1"
             reg.proxy_port = port
-            reg.offline_policy = "error"
-            reg.unknown_model_policy = "fallback_notice"
             ep = reg.add("mockup", base + "/v1")
             ep.online = None
             ep.models = []
@@ -109,7 +107,7 @@ def test_tui_smoke_and_r_probes_and_chat(tmp_path):
                 await pilot.pause(0.2)
 
                 # ---- a non-2xx error body must NOT look like assistant success ----
-                reg.offline_policy = "error"
+                reg.unavailable_model_policy = "error"
                 for e in reg.ordered():
                     if e.enabled:
                         e.online = False
@@ -126,7 +124,7 @@ def test_tui_smoke_and_r_probes_and_chat(tmp_path):
                 await pilot.press("escape")
                 await pilot.pause(0.2)
 
-                # ---- settings modal: save routing policies ----
+                # ---- settings modal: single unavailable-model policy ----
                 await pilot.press("s")
                 await pilot.pause(0.3)
                 from llmodem.app import SettingsModal
@@ -134,12 +132,10 @@ def test_tui_smoke_and_r_probes_and_chat(tmp_path):
                 # legend must teach the Space-to-select control, not assume it
                 foot = app.screen.query_one(".modal-foot").render().plain
                 assert "space" in foot and "select" in foot, foot
-                app.screen.query_one("#off-fallback").value = True
-                app.screen.query_one("#unk-error").value = True
+                app.screen.query_one("#unav-error").value = True
                 await pilot.press("enter")
                 await pilot.pause(0.3)
-                assert reg.offline_policy == "fallback"
-                assert reg.unknown_model_policy == "error"
+                assert reg.unavailable_model_policy == "error"
 
                 # ---- quit: keyboard-only, no buttons, Enter = No ----
                 await pilot.press("q")
@@ -184,8 +180,6 @@ def test_plus_minus_moves_model_in_models_window(tmp_path):
         reg = Registry(path=Path(tmp_path) / "config.json")
         reg.proxy_host = "127.0.0.1"
         reg.proxy_port = free_port()
-        reg.offline_policy = "error"
-        reg.unknown_model_policy = "fallback_notice"
         ep = reg.add("mockup", "http://127.0.0.1:1/v1")
         ep.online = False
         ep.models = ["model-a", "model-b"]
@@ -220,8 +214,6 @@ def test_footer_general_legend_lists_navigation_first(tmp_path):
         reg = Registry(path=Path(tmp_path) / "config.json")
         reg.proxy_host = "127.0.0.1"
         reg.proxy_port = free_port()
-        reg.offline_policy = "error"
-        reg.unknown_model_policy = "fallback_notice"
         reg.add("dummy", "http://127.0.0.1:1/v1")
         app = LlmodemApp(reg)
         async with app.run_test(size=(140, 40)) as pilot:
@@ -253,8 +245,6 @@ def test_chat_uses_selected_model_not_default(tmp_path):
             reg = Registry(path=Path(tmp_path) / "config.json")
             reg.proxy_host = "127.0.0.1"
             reg.proxy_port = free_port()
-            reg.offline_policy = "error"
-            reg.unknown_model_policy = "fallback_notice"
             ep = reg.add("mockup", base + "/v1")
             ep.online = None
             ep.models = []
@@ -297,8 +287,6 @@ def test_chat_preselects_currently_selected_model(tmp_path):
             reg = Registry(path=Path(tmp_path) / "config.json")
             reg.proxy_host = "127.0.0.1"
             reg.proxy_port = free_port()
-            reg.offline_policy = "error"
-            reg.unknown_model_policy = "fallback_notice"
             ep = reg.add("mockup", base + "/v1")
             ep.online = None
             ep.models = []
@@ -344,8 +332,6 @@ def test_chat_defaults_when_nothing_selected(tmp_path):
             reg = Registry(path=Path(tmp_path) / "config.json")
             reg.proxy_host = "127.0.0.1"
             reg.proxy_port = free_port()
-            reg.offline_policy = "error"
-            reg.unknown_model_policy = "fallback_notice"
             ep = reg.add("mockup", base + "/v1")
             ep.online = None
             ep.models = []
@@ -373,8 +359,6 @@ def test_chat_tab_cycles_selector_and_input_only(tmp_path):
             reg = Registry(path=Path(tmp_path) / "config.json")
             reg.proxy_host = "127.0.0.1"
             reg.proxy_port = free_port()
-            reg.offline_policy = "error"
-            reg.unknown_model_policy = "fallback_notice"
             ep = reg.add("mockup", base + "/v1")
             ep.online = None
             ep.models = []
@@ -416,8 +400,6 @@ def test_inspect_opens_detail_modal(tmp_path):
         reg = Registry(path=Path(tmp_path) / "config.json")
         reg.proxy_host = "127.0.0.1"
         reg.proxy_port = free_port()
-        reg.offline_policy = "error"
-        reg.unknown_model_policy = "fallback_notice"
         reg.add("dummy", "http://127.0.0.1:1/v1")
         app = LlmodemApp(reg)
         async with app.run_test(size=(140, 40)) as pilot:
@@ -476,8 +458,6 @@ def test_help_screen_lists_all_keys_incl_palette(tmp_path):
         reg = Registry(path=Path(tmp_path) / "config.json")
         reg.proxy_host = "127.0.0.1"
         reg.proxy_port = free_port()
-        reg.offline_policy = "error"
-        reg.unknown_model_policy = "fallback_notice"
         reg.add("dummy", "http://127.0.0.1:1/v1")
         app = LlmodemApp(reg)
         async with app.run_test(size=(140, 40)) as pilot:
@@ -526,8 +506,6 @@ def test_tab_advances_one_window_per_press(tmp_path):
         reg = Registry(path=Path(tmp_path) / "config.json")
         reg.proxy_host = "127.0.0.1"
         reg.proxy_port = free_port()
-        reg.offline_policy = "error"
-        reg.unknown_model_policy = "fallback_notice"
         reg.add("dummy", "http://127.0.0.1:1/v1")
         app = LlmodemApp(reg)
         async with app.run_test(size=(140, 40)) as pilot:

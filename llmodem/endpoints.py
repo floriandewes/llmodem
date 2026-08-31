@@ -17,21 +17,15 @@ DEFAULT_PROXY_HOST = "127.0.0.1"
 DEFAULT_PROXY_PORT = 8000
 DEFAULT_CHECK_INTERVAL = 30  # seconds
 
-# When every endpoint that has the requested model is down.
-# "error" | "message" | "fallback"  — see docs/PROPOSED_FIXES.md
-OFFLINE_POLICIES = ("error", "message", "fallback")
-DEFAULT_OFFLINE_POLICY = "error"
+# What to do when the requested model is not available on any online endpoint
+# (unadvertised, every host serving it down, or all online attempts failed).
+# "error" | "fallback"  — see docs/PROPOSED_FIXES.md
+UNAVAILABLE_MODEL_POLICIES = ("error", "fallback")
+DEFAULT_UNAVAILABLE_MODEL_POLICY = "fallback"
 
-# When no enabled endpoint has advertised the requested model.
-# "fallback" | "fallback_notice" | "error"
-UNKNOWN_MODEL_POLICIES = ("fallback", "fallback_notice", "error")
-DEFAULT_UNKNOWN_MODEL_POLICY = "fallback_notice"
-
-# When enabled, fallback resolution that targets a single default model is
-# extended: if the default model itself is unreachable, llmodem walks an
-# ordered chain of other reachable models (highest-priority first) instead of
-# erroring. Opt-in; see docs/PROPOSED_FIXES.md.
-DEFAULT_MODEL_FALLBACK = False
+# The literal model name a client can send to reach the configured default
+# model ("this default model is accessible via the 'default' model").
+DEFAULT_MODEL_ALIAS = "default"
 
 
 def _coerce_choice(value: Any, allowed: tuple[str, ...], default: str) -> str:
@@ -171,11 +165,8 @@ class Registry:
         self._path = path
         self._lock = threading.RLock()
         self.endpoints: list[Endpoint] = []
-        self.default_endpoint_id: Optional[str] = None
         self.default_model: Optional[str] = None
-        self.offline_policy = DEFAULT_OFFLINE_POLICY
-        self.unknown_model_policy = DEFAULT_UNKNOWN_MODEL_POLICY
-        self.model_fallback_enabled = DEFAULT_MODEL_FALLBACK
+        self.unavailable_model_policy = DEFAULT_UNAVAILABLE_MODEL_POLICY
         self.model_order: list[str] = []
         self.proxy_host = DEFAULT_PROXY_HOST
         self.proxy_port = DEFAULT_PROXY_PORT
@@ -193,15 +184,10 @@ class Registry:
                 return
             self.endpoints = [Endpoint.from_dict(e) for e in data.get("endpoints", [])]
             self.endpoints.sort(key=lambda e: e.order)
-            self.default_endpoint_id = data.get("default_endpoint_id")
             self.default_model = data.get("default_model")
-            self.offline_policy = _coerce_choice(
-                data.get("offline_policy"), OFFLINE_POLICIES, DEFAULT_OFFLINE_POLICY)
-            self.unknown_model_policy = _coerce_choice(
-                data.get("unknown_model_policy"), UNKNOWN_MODEL_POLICIES,
-                DEFAULT_UNKNOWN_MODEL_POLICY)
-            self.model_fallback_enabled = bool(
-                data.get("model_fallback_enabled", DEFAULT_MODEL_FALLBACK))
+            self.unavailable_model_policy = _coerce_choice(
+                data.get("unavailable_model_policy"), UNAVAILABLE_MODEL_POLICIES,
+                DEFAULT_UNAVAILABLE_MODEL_POLICY)
             self.model_order = [m for m in data.get("model_order", [])
                                 if isinstance(m, str)]
             self.proxy_host = data.get("proxy", {}).get("host", DEFAULT_PROXY_HOST)
@@ -211,11 +197,8 @@ class Registry:
         with self._lock:
             data = {
                 "endpoints": [e.to_dict() for e in self.endpoints],
-                "default_endpoint_id": self.default_endpoint_id,
                 "default_model": self.default_model,
-                "offline_policy": self.offline_policy,
-                "unknown_model_policy": self.unknown_model_policy,
-                "model_fallback_enabled": self.model_fallback_enabled,
+                "unavailable_model_policy": self.unavailable_model_policy,
                 "model_order": list(self.model_order),
                 "proxy": {"host": self.proxy_host, "port": self.proxy_port},
             }
@@ -245,8 +228,6 @@ class Registry:
                       order=len(self.endpoints))
         with self._lock:
             self.endpoints.append(ep)
-            if self.default_endpoint_id is None:
-                self.default_endpoint_id = ep.id
             self._reindex_orders()
             self.save()
         return ep
@@ -255,8 +236,6 @@ class Registry:
         with self._lock:
             before = len(self.endpoints)
             self.endpoints = [e for e in self.endpoints if e.id != ep_id]
-            if self.default_endpoint_id == ep_id:
-                self.default_endpoint_id = self.endpoints[0].id if self.endpoints else None
             self._reindex_orders()
             self.save()
             return len(self.endpoints) != before
@@ -326,20 +305,6 @@ class Registry:
     def online_enabled_ordered(self) -> list[Endpoint]:
         """Enabled endpoints whose last probe succeeded. Down / checking are omitted."""
         return [e for e in self.enabled_ordered() if e.online is True]
-
-    def default_endpoint(self) -> Optional[Endpoint]:
-        if self.default_endpoint_id:
-            return self.get(self.default_endpoint_id)
-        ep = self.enabled_ordered()
-        return ep[0] if ep else None
-
-    def default_online_endpoint(self) -> Optional[Endpoint]:
-        """Default endpoint if it is online; otherwise the highest-priority online one."""
-        ep = self.default_endpoint()
-        if ep is not None and ep.enabled and ep.online is True:
-            return ep
-        online = self.online_enabled_ordered()
-        return online[0] if online else None
 
     def has_model(self, ep: Endpoint, model: str) -> bool:
         return model in ep.models

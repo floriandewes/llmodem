@@ -112,14 +112,13 @@ Given a requested model:
    out, retry **one** other eligible online endpoint with the same body. A
    non-5xx upstream response (e.g. 404/422) is relayed to the client, not
    retried.
-4. If the requested model is known but every host serving it is down **or**
-   every eligible host failed at runtime → `offline_policy` decides (503 /
-   chat notice / reroute to the default model).
-5. **Not advertised anywhere** → `unknown_model_policy` decides (fallback /
-   fallback-notice / 404).
-6. **No endpoints configured** → `503 no_endpoint`.
-
-`fallback_policy` was removed — the two settings above fully replace it.
+4. If the requested model is **not available** — unadvertised, every host
+   serving it down, or every eligible host failed at runtime — → the single
+   `unavailable_model_policy` decides (it is always **one thing**, see below).
+5. The `"default"` model alias resolves to the configured default model and is
+   handled identically to any other requested model (serve it if reachable,
+   otherwise the unavailable policy).
+6. **No endpoints configured / nothing reachable** → `404 model_not_found`.
 
 Model names are rewritten in **both** the outgoing request and the response so
 the client sees a stable, consistent model id.
@@ -131,10 +130,9 @@ the client sees a stable, consistent model id.
 | field | type | purpose |
 |---|---|---|
 | `endpoints[]` | array | ordered list of endpoint configs (id, name, base_url, api_key, enabled, order, check_interval_s, scrape_metrics) |
-| `default_endpoint_id` | str | which endpoint receives fallback traffic |
-| `default_model` | str | model used for fallback |
-| `offline_policy` | "error"\|"message"\|"fallback" | behaviour when every host for the model is down |
-| `unknown_model_policy` | "fallback"\|"fallback_notice"\|"error" | behaviour when the model is unadvertised |
+| `default_model` | str | the model reachable under the `"default"` alias and preferred by fallback |
+| `unavailable_model_policy` | `"error"`\|`"fallback"` | behaviour when the requested model is not available (404, or fallback to default → next reachable) |
+| `model_order` | array | user's model preference order; drives the fallback chain |
 | `proxy.host` / `proxy.port` | str/int | local listener address |
 
 `save()` writes atomically (tmp + `os.replace`) and `chmod 600`s the file
@@ -170,8 +168,8 @@ indices to `0..n-1` before writing, so order is always contiguous.
   it is opportunistic and best-effort. `tokens_s` is a real rate (delta of the
   cumulative counter over the check interval), not the raw counter.
 - The proxy makes at most **one** failover attempt to another online endpoint;
-  if that also fails, `offline_policy` applies. A mid-stream failure after the
-  response has started is committed (best effort), not retried.
+  if that also fails, `unavailable_model_policy` applies. A mid-stream failure
+  after the response has started is committed (best effort), not retried.
 - Header forwarding is intentionally narrow, so some clients may lose
   custom headers.
 

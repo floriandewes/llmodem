@@ -74,6 +74,7 @@ def make_upstream(
                            "code": "internal_error"}},
                 status=error_status)
         body = await req.json()
+        register["last_body"] = body
         reply = f"reply-{id_tag}-{body.get('model')}"
         if stream:
             resp = web.StreamResponse(headers={"content-type": "text/event-stream"})

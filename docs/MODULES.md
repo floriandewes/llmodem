@@ -67,15 +67,17 @@ Persistence:
 - `_reindex_orders()` — rewrites `order` to contiguous `0..n-1`.
 
 CRUD / queries:
-- `add(name, base_url, api_key="")` → `Endpoint` (auto-sets default endpoint if
-  none).
-- `remove(ep_id)` → `bool`; repoints default if it was removed.
+- `add(name, base_url, api_key="")` → `Endpoint`.
+- `remove(ep_id)` → `bool`.
 - `rename(ep_id, new_name)`; `set_enabled(ep_id, enabled)`; `move(ep_id, delta)`
   (reorder ±1).
-- `get(ep_id)`; `ordered()`; `enabled_ordered()`; `default_endpoint()` (uses
-  `default_endpoint_id`, else first enabled).
+- `get(ep_id)`; `ordered()`; `enabled_ordered()`; `online_enabled_ordered()`.
 - `has_model(ep, model)`; `find_endpoints_with_model(model)` (respects enabled
-  order); `all_models()` → `{model: [endpoint_name,...]}`.
+  order); `find_online_endpoints_with_model(model)`; `all_models()` →
+  `{model: [endpoint_name,...]}`.
+- `model_order` / `move_model(model, delta)` — the user's model ordering, which
+  also drives the fallback chain (`model_fallback_chain()` /
+  `fallback_model_order()`).
 
 Each mutating method calls `save()`, so config is persisted on every change.
 
@@ -102,7 +104,7 @@ Handlers:
 - `_models` — aggregates discovered models across enabled endpoints; for a
   model id served by multiple hosts it **accumulates** every endpoint name
   into `endpoints: [...]` (and `owned_by` lists them). Injects `default_model`
-  if absent.
+  and the `"default"` alias when a default model is configured.
 - `_route(action)` — little factory returning the per-action handler.
 - `_load_key(ep)` / `_eligible_online(model)` — score online endpoints by
   `(queue, running, priority order)`; `_eligible_online` returns the
@@ -116,7 +118,8 @@ Handlers:
 - `_run(decision, ...)` — executes a decision: short-circuits error outcomes,
   otherwise forwards. For the direct-match path it iterates the load-sorted
   candidates (at most `_MAX_ATTEMPTS = 2`), failing over on `_UpstreamFailed`
-  (5xx / timeout / transport), then applies `offline_policy` when all fail.
+  (5xx / timeout / transport), then applies `unavailable_model_policy` when
+  all fail.
 - `_forward(...)` — streams to one upstream via the shared session, handles
   non-200 (relays, except 5xx which raises `_UpstreamFailed`), streams SSE or
   returns the full body, records stats.
@@ -135,7 +138,7 @@ Helpers: `_upstream_target(action, request)` (maps action → URL path suffix;
 
 ### Limitations
 - At most one failover attempt (two attempts total). If both fail, the
-  `offline_policy` applies.
+  `unavailable_model_policy` applies.
 - TLS termination is not implemented; the listener is plain HTTP.
 - Connectivity/misconfig errors that can't be failed over surface as
   `502 proxy_error`.

@@ -12,7 +12,6 @@ SEED = [
     ("spark-sgta", "10.10.1.101:8000", ""),
     ("gold-qwen", "10.10.1.11:8001", ""),
 ]
-
 cfg_path = Path.home() / "quantenland.ai" / "llmodem" / "config.json"
 cfg_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -35,10 +34,8 @@ for i, (name, raw, key) in enumerate(SEED):
 
 config = {
     "endpoints": endpoints,
-    "default_endpoint_id": endpoints[0]["id"],
     "default_model": "deepseek-v4-flash-0731",
-    "offline_policy": "error",
-    "unknown_model_policy": "fallback_notice",
+    "unavailable_model_policy": "fallback",
     "proxy": {"host": "127.0.0.1", "port": 8000},
 }
 cfg_path.write_text(json.dumps(config, indent=2, ensure_ascii=False))
