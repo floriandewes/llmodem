@@ -15,8 +15,10 @@ body, then apply `offline_policy` if that also fails.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -68,6 +70,10 @@ class Proxy:
         # One aiohttp.ClientSession for the process lifetime, created lazily in
         # start() (needs a running loop) and closed on stop().
         self._session: Optional[ClientSession] = None
+        # The HTTP server runs on its OWN thread + event loop, isolated from the
+        # caller's loop (the Textual TUI loop in app.py). See start().
+        self._thread: Optional[threading.Thread] = None
+        self._srv_loop: Optional[asyncio.AbstractEventLoop] = None
         self._setup_routes()
 
     def _setup_routes(self) -> None:
@@ -85,21 +91,73 @@ class Proxy:
         app.router.add_route("*", "/v1/{tail:.*}", self._route("passthrough"))
 
     async def start(self) -> None:
-        self._session = ClientSession(timeout=ClientTimeout(total=900, connect=10,
-                                                            sock_read=120))
-        self._runner = web.AppRunner(self._app)
-        await self._runner.setup()
-        site = web.TCPSite(self._runner, self.host, self.port)
-        await site.start()
-        log.info("proxy listening on http://%s:%s/v1", self.host, self.port)
+        """Start the HTTP server on a dedicated background thread + event loop.
+
+        The caller's loop (the Textual TUI loop in app.py) is shared by TUI
+        rendering, the checker's HTTP probes, and any other app work. Any stall
+        there would delay in-flight SSE relays to a client and surface as a
+        dropped / "truncated" stream on the client side (seen end-to-end as
+        "Response truncated — stream ended before completion"). Serving on its
+        own loop in a dedicated thread isolates SSE relay I/O from all of it.
+        """
+        caller_loop = asyncio.get_running_loop()
+        started: asyncio.Future = caller_loop.create_future()
+        self._start_fut = started
+
+        def _serve_main() -> None:
+            srv_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(srv_loop)
+            self._srv_loop = srv_loop
+            try:
+                async def _bring_up() -> None:
+                    self._session = ClientSession(timeout=ClientTimeout(
+                        total=900, connect=10, sock_read=120))
+                    self._runner = web.AppRunner(self._app)
+                    await self._runner.setup()
+                    site = web.TCPSite(self._runner, self.host, self.port)
+                    await site.start()
+                    log.info("proxy listening on http://%s:%s/v1", self.host, self.port)
+                try:
+                    srv_loop.run_until_complete(_bring_up())
+                except Exception as e:  # noqa: BLE001 - startup failure
+                    caller_loop.call_soon_threadsafe(started.set_exception, e)
+                    return
+                caller_loop.call_soon_threadsafe(started.set_result, None)
+                srv_loop.run_forever()
+            finally:
+                # stop() triggers loop.stop() from another thread; once
+                # run_forever() returns we tear the server down on this loop.
+                try:
+                    if self._runner is not None:
+                        srv_loop.run_until_complete(self._runner.cleanup())
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    if self._session is not None:
+                        srv_loop.run_until_complete(self._session.close())
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    srv_loop.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        self._thread = threading.Thread(
+            target=_serve_main, name="llmodem-proxy", daemon=True)
+        self._thread.start()
+        await started
 
     async def stop(self) -> None:
-        if self._runner:
-            await self._runner.cleanup()
-            self._runner = None
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
+        srv_loop = self._srv_loop
+        if srv_loop is not None and srv_loop.is_running():
+            srv_loop.call_soon_threadsafe(srv_loop.stop)
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=10)
+        self._thread = None
+        self._srv_loop = None
+        self._runner = None
+        self._session = None
 
     # ---- handlers ----
     async def _health(self, request: web.Request) -> web.Response:
