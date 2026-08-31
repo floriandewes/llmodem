@@ -6,11 +6,13 @@ config, so the whole module can run in parallel with test_checker / test_app.
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import pytest
+from aiohttp import web
 
 from _helpers import make_upstream, serve, free_port
 
@@ -446,4 +448,116 @@ def test_no_online_endpoint_504(tmp_path):
             r = await c.post(base + "/chat/completions", json=_chat("model-a"))
             assert r.status_code == 503
             assert r.json()["error"]["code"] == "endpoint_down"
+    _run(go())
+
+
+# ---- upstream stream-drop resilience ---------------------------------------
+# Regression: a stream that the upstream cuts short (no [DONE]/finish_reason)
+# must (a) never be served as a dangling chunked body and (b) be recorded as
+# TRUNCATED; and a stream that aborts before delivering any data must fail over
+# to the next eligible healthy host instead of serving a truncated reply.
+
+def _mk_bad_stream_upstream(register: dict, mode: str):
+    """Mock upstream that misbehaves inside an SSE stream.
+
+    mode=\"empty\": writes nothing and ends (no data, no [DONE]).
+    mode=\"trunc\": writes one content chunk, then ends WITHOUT [DONE].
+    Returns (aiohttp app).
+    """
+    app = web.Application()
+
+    async def chat(req: web.Request) -> web.StreamResponse:
+        register["n"] += 1
+        body = await req.json()
+        resp = web.StreamResponse(headers={"content-type": "text/event-stream"})
+        await resp.prepare(req)
+        if mode == "trunc":
+            chunk = {"id": "x", "object": "chat.completion.chunk",
+                     "model": body.get("model"),
+                     "choices": [{"index": 0, "delta": {"content": "PARTIAL"},
+                                  "finish_reason": None}]}
+            await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        await resp.write_eof()
+        return resp
+
+    async def models(req: web.Request) -> web.Response:
+        return web.json_response({"object": "list", "data": [{"id": "m-d", "object": "model"}]})
+
+    app.router.add_post("/v1/chat/completions", chat)
+    app.router.add_get("/v1/models", models)
+    return app
+
+
+def _start(target: Registry) -> "tuple[Proxy, Stats]":
+    stats = Stats()
+    return Proxy(target, stats, "127.0.0.1", target.proxy_port), stats
+
+
+def test_truncated_stream_terminates_and_records_truncated(tmp_path):
+    """A stream cut short (partial text, no [DONE]) is delivered as a
+    well-formed SSE body with a synthetic terminal + [DONE], and logged with a
+    TRUNCATED note so the operator can see the upstream misbehaved."""
+    async def go():
+        bad_reg = {"n": 0}
+        bad_app = _mk_bad_stream_upstream(bad_reg, "trunc")
+        async with serve(bad_app) as (bb, _r):
+            reg = Registry(path=Path(tmp_path) / "c.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            ep = reg.add("bad", bb + "/v1")
+            ep.online = True
+            ep.models = ["m-d"]
+            proxy, stats = _start(reg)
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as c:
+                    r = await c.post(
+                        f"http://127.0.0.1:{reg.proxy_port}/v1/chat/completions",
+                        json={"model": "m-d", "stream": True,
+                              "messages": [{"role": "user", "content": "go"}]})
+                assert r.status_code == 200, r.text
+                assert "PARTIAL" in r.text
+                assert "data: [DONE]" in r.text, "truncated stream must be terminated"
+                rec = stats.recent(10)[-1]
+                assert "TRUNCATED" in rec.note, rec.note
+            finally:
+                await proxy.stop()
+    _run(go())
+
+
+def test_empty_stream_fails_over_to_healthy_host(tmp_path):
+    """An upstream that aborts before delivering any SSE data must NOT be
+    served as an empty 200 — it must fail over to the next healthy host."""
+    async def go():
+        bad_reg = {"n": 0}
+        good_reg = {"n": 0}
+        bad_app = _mk_bad_stream_upstream(bad_reg, "empty")
+        good_app, _g = make_upstream(["m-d"], id_tag="good", stream=True,
+                                     chat_calls=good_reg)
+        async with serve(bad_app) as (bb, _r1):
+            async with serve(good_app) as (gb, _r2):
+                reg = Registry(path=Path(tmp_path) / "c.json")
+                reg.proxy_host = "127.0.0.1"
+                reg.proxy_port = free_port()
+                bad = reg.add("bad", bb + "/v1")
+                bad.online = True
+                bad.models = ["m-d"]
+                good = reg.add("good", gb + "/v1")
+                good.online = True
+                good.models = ["m-d"]
+                proxy, _stats = _start(reg)
+                await proxy.start()
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as c:
+                        r = await c.post(
+                            f"http://127.0.0.1:{reg.proxy_port}/v1/chat/completions",
+                            json={"model": "m-d", "stream": True,
+                                  "messages": [{"role": "user", "content": "go"}]})
+                    assert r.status_code == 200, r.text
+                    assert "reply-good-m-d-c0" in r.text
+                    assert "data: [DONE]" in r.text
+                    assert bad_reg["n"] == 1, "bad host attempted first"
+                    assert good_reg["n"] == 1, "failover reached healthy host"
+                finally:
+                    await proxy.stop()
     _run(go())

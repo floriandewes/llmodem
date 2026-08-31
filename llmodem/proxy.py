@@ -384,25 +384,58 @@ class Proxy:
                 if up_sse:
                     resp = web.StreamResponse(status=200,
                                               headers={"content-type": "text/event-stream"})
-                    await resp.prepare(request)
+                    # Defer committing the response until the first upstream
+                    # chunk arrives. If the upstream aborts or produces nothing
+                    # before then, nothing has been sent to the client, so the
+                    # caller can fail over to the next eligible host instead of
+                    # serving a truncated reply.
+                    prepared = False
                     parts: list[str] = []
                     usage_detected: dict = {}
+                    saw_terminal = False
                     sse_buf = b""
                     try:
                         async for chunk in up.content.iter_any():
+                            if not prepared:
+                                await resp.prepare(request)
+                                prepared = True
                             await resp.write(chunk)
-                            sse_buf = self._accum_sse(
+                            sse_buf, term = self._accum_sse(
                                 parts, usage_detected, sse_buf, chunk, action)
-                    except Exception as e:  # noqa: BLE001 — already committed
-                        self._record(requested_model, serve_model, action, ep.name, 0,
-                                     time.time() - start, f"stream error: {e}",
+                            saw_terminal = saw_terminal or term
+                    except Exception as e:  # noqa: BLE001
+                        if not prepared:
+                            # Upstream died before delivering any data. Nothing
+                            # committed -> fail over to a healthy host.
+                            self._record(requested_model, serve_model, action,
+                                         ep.name, 0, time.time() - start,
+                                         f"stream error: {e}", prompt=prompt)
+                            raise _UpstreamFailed() from e
+                        # Already committed to the client: deliver a
+                        # well-formed terminated stream instead of a dangling
+                        # chunked body (avoids client-side "incomplete chunked
+                        # read" / "no finish_reason" drops).
+                        await self._finish_stream(resp, serve_model, saw_terminal)
+                        self._record(requested_model, serve_model, action, ep.name,
+                                     up.status, time.time() - start,
+                                     f"stream error: {e}"
+                                     + ("" if saw_terminal else "; TRUNCATED"),
                                      prompt=prompt, reply="".join(parts),
                                      usage=usage_detected)
-                        await resp.write_eof()
                         return resp
-                    await resp.write_eof()
+                    if not prepared:
+                        # Upstream ended without emitting a single SSE byte
+                        # (empty stream, no error surfaced). Fail over.
+                        self._record(requested_model, serve_model, action, ep.name,
+                                     0, time.time() - start,
+                                     "upstream returned empty stream (no SSE data)",
+                                     prompt=prompt)
+                        raise _UpstreamFailed()
+                    await self._finish_stream(resp, serve_model, saw_terminal)
+                    trunc_note = note if saw_terminal else (
+                        note + "; TRUNCATED: stream ended without finish_reason")
                     self._record(requested_model, serve_model, action, ep.name,
-                                 status, time.time() - start, note,
+                                 up.status, time.time() - start, trunc_note,
                                  prompt=prompt, reply="".join(parts),
                                  usage=usage_detected)
                     return resp
@@ -422,9 +455,44 @@ class Proxy:
                          prompt=prompt)
             raise _UpstreamFailed() from e
 
+    async def _finish_stream(self, resp: web.StreamResponse, serve_model: str,
+                             saw_terminal: bool) -> None:
+        """Guarantee a well-formed, terminated SSE body to the client.
+
+        If the upstream never emitted a terminal signal ([DONE] or a
+        finish_reason chunk), append a synthetic terminal chunk + [DONE] so the
+        client does not see a dangling / incomplete chunked response (which the
+        OpenAI client would flag as a mid-stream drop). Any write failure here
+        is best-effort — the response is already committed.
+        """
+        if not saw_terminal:
+            try:
+                term = {
+                    "id": "llmodem-stream-truncated",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": serve_model or "",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                }
+                await resp.write(f"data: {json.dumps(term)}\n\n".encode())
+                await resp.write(b"data: [DONE]\n\n")
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+        try:
+            await resp.write_eof()
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+
     def _accum_sse(self, parts: list[str], usage: dict, sse_buf: bytes,
-                   chunk: bytes, action: str) -> bytes:
-        """Accumulate the full reply + usage from an SSE byte stream."""
+                   chunk: bytes, action: str) -> tuple[bytes, bool]:
+        """Accumulate the full reply + usage from an SSE byte stream.
+
+        Returns ``(remaining_buffer, saw_terminal)`` where ``saw_terminal`` is
+        True if this chunk contained a terminal signal ([DONE] or a
+        finish_reason), so the relay can detect upstream streams that were cut
+        short.
+        """
+        saw_terminal = False
         sse_buf += chunk
         while b"\n\n" in sse_buf:
             ev, sse_buf = sse_buf.split(b"\n\n", 1)
@@ -433,6 +501,7 @@ class Proxy:
                 continue
             payload = line[len(b"data:"):].strip()
             if payload == b"[DONE]":
+                saw_terminal = True
                 continue
             try:
                 obj = json.loads(payload)
@@ -447,6 +516,8 @@ class Proxy:
             for ch in choices:
                 if not isinstance(ch, dict):
                     continue
+                if ch.get("finish_reason") is not None:
+                    saw_terminal = True
                 if action == "chat/completions":
                     delta = (ch.get("delta") or {}).get("content")
                     if isinstance(delta, str) and delta:
@@ -455,7 +526,7 @@ class Proxy:
                     text = ch.get("text")
                     if isinstance(text, str) and text:
                         parts.append(text)
-        return sse_buf
+        return sse_buf, saw_terminal
 
     def _record(self, requested: Optional[str], served: str, action: str,
                 ep_name: str, status: int, duration: float, note: str,
