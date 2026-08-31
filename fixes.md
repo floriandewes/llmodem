@@ -13,6 +13,16 @@ the next work.
 
 ## Routing / proxy — DONE
 
+- **Streaming resilience (stream-drop failover + well-formed EOF).** A stream
+  that the upstream cuts before delivering any SSE data now raises
+  `_UpstreamFailed` and fails over to the next eligible online host (deferred
+  response commit — nothing is sent to the client until the first upstream
+  chunk). A stream that is cut *after* partial delivery (no `[DONE]` /
+  `finish_reason`) is terminated with a synthetic terminal chunk + `[DONE]` so
+  clients never see a dangling / "incomplete chunked read" body, and is
+  recorded with a `TRUNCATED` note in the access log. This stops flaky
+  upstreams from silently truncating replies end-to-end (observed as Hermes'
+  "Response truncated — stream ended before completion").
 - **Mid-flight failover.** If the chosen online endpoint 5xxs or times out,
   the proxy retries the next eligible online host that serves the same model
   (lowest load first) — one retry, same request body — before applying
