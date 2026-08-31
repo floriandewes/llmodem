@@ -216,15 +216,22 @@ class Proxy:
         eps = self.registry.find_online_endpoints_with_model(model)
         return sorted(eps, key=self._load_key)
 
-    def _pick_fallback_target(self, requested_model: Optional[str]) -> tuple[Optional[Endpoint], str, str]:
+    def _pick_fallback_target(self, requested_model: Optional[str],
+                              exclude: Optional[set[str]] = None) -> tuple[Optional[Endpoint], str, str]:
         """Choose an online endpoint + model for fallback. Never a down box.
 
         Walks the ordered fallback chain (`fallback_model_order`): the default
         model first, then the remaining reachable models in the user's model
-        order, serving the first that an online endpoint can carry.
+        order, serving the first that an online endpoint can carry. Models in
+        `exclude` (e.g. already tried and failed this request) are skipped so a
+        runtime failure advances down the chain instead of re-picking the same
+        model.
         """
+        excl = set(exclude or ())
         reg = self.registry
         for m in reg.fallback_model_order():
+            if m in excl:
+                continue
             hosts = reg.find_online_endpoints_with_model(m)
             if hosts:
                 note = ""
@@ -263,14 +270,17 @@ class Proxy:
 
     def _apply_unavailable(self, requested_model: Optional[str],
                            eff: Optional[str],
-                           runtime_note: Optional[str] = None) -> RouteDecision:
+                           runtime_note: Optional[str] = None,
+                           exclude: Optional[set[str]] = None) -> RouteDecision:
         """Handle a requested model that is not available, per
         `unavailable_model_policy`.
 
         `requested_model` is what the client asked for (None for a bare
         request); `eff` is the resolved effective model (used for the
         "default" alias). `runtime_note`, when set, prefixes the message for a
-        model whose previously-online host failed mid-flight.
+        model whose previously-online host failed mid-flight. `exclude` is the
+        set of models already tried and failed this request, skipped so the
+        fallback chain advances on runtime failure.
         """
         policy = self.registry.unavailable_model_policy
         label = requested_model or DEFAULT_MODEL_ALIAS
@@ -278,7 +288,7 @@ class Proxy:
         if policy == "error":
             return RouteDecision(None, eff or requested_model or "", why,
                                  "unavailable")
-        ep, serve, note = self._pick_fallback_target(requested_model)
+        ep, serve, note = self._pick_fallback_target(requested_model, exclude)
         if ep is None:
             return RouteDecision(None, eff or requested_model or "",
                                  why + "; no reachable fallback model",
@@ -310,8 +320,14 @@ class Proxy:
     async def _run(self, decision: RouteDecision, request: web.Request,
                    action: str, requested_model: Optional[str],
                    payload: Optional[dict], is_form: bool, stream: bool,
-                   body_bytes: bytes) -> web.StreamResponse:
-        """Execute a resolved decision: short-circuit or forward (with failover)."""
+                   body_bytes: bytes,
+                   _exclude: Optional[set[str]] = None) -> web.StreamResponse:
+        """Execute a resolved decision: short-circuit or forward (with failover).
+
+        `_exclude` tracks models already attempted-and-failed for this request
+        so the fallback chain advances on runtime failure rather than re-trying
+        the same model or giving up with a 502 while another model is reachable.
+        """
         if decision.outcome not in _FORWARD or decision.endpoint is None:
             status, code, err_type = _error_shape(decision.outcome)
             self._record(requested_model, decision.serve_model, action,
@@ -357,18 +373,39 @@ class Proxy:
             ep_names = ", ".join(e.name for e in decision.candidates)
             runtime_note = (f"all {len(decision.candidates)} online endpoint(s) for "
                             f"'{requested_model}' failed at runtime ({ep_names})")
+            excl = set(_exclude or ())
+            if decision.serve_model:
+                # Don't re-pick the very model whose endpoints just failed.
+                excl.add(decision.serve_model)
             unav = self._apply_unavailable(requested_model, requested_model,
-                                           runtime_note)
+                                           runtime_note, excl)
             return await self._run(unav, request, action, requested_model,
-                                   payload, is_form, stream, body_bytes)
-        # Fallback target itself failed (no candidates) — no recursion.
-        fail_note = note or "upstream forward failed"
-        self._record(requested_model, serve_model, action, "(llmodem)", 502,
-                     0.0, fail_note, prompt=prompt)
-        return web.json_response({
-            "error": {"message": f"llmodem: {fail_note}", "type": "proxy_error",
-                      "code": "proxy_error"},
-        }, status=502)
+                                   payload, is_form, stream, body_bytes,
+                                   _exclude=excl)
+        # A fallback-model forward failed at runtime (the direct path had no
+        # candidates; this was a fallback). Advance down the model chain —
+        # exclude what already failed so we serve the next reachable model
+        # instead of a 502, per the user's "next reachable in order, and so on".
+        excl = set(_exclude or ())
+        failed_model = decision.serve_model
+        if failed_model:
+            excl.add(failed_model)
+        nextep, serve, nnote = self._pick_fallback_target(requested_model, excl)
+        if nextep is None:
+            # Chain exhausted at runtime — a genuine upstream outage.
+            fail_note = (note or "upstream forward failed") + \
+                        f"; no further reachable model (tried {len(excl)})"
+            self._record(requested_model, failed_model or serve_model, action,
+                         "(llmodem)", 502, 0.0, fail_note, prompt=prompt)
+            return web.json_response({
+                "error": {"message": f"llmodem: {fail_note}",
+                          "type": "proxy_error", "code": "proxy_error"},
+            }, status=502)
+        nxt = RouteDecision(nextep, serve, nnote or f"fallback -> {serve}",
+                            "fallback")
+        return await self._run(nxt, request, action, requested_model,
+                               payload, is_form, stream, body_bytes,
+                               _exclude=excl)
 
     async def _forward(self, request: web.Request, ep: Endpoint, action: str,
                        serve_model: str, requested_model: Optional[str],
