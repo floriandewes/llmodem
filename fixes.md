@@ -97,11 +97,14 @@ the next work.
 
 ## Docs / dead code — DONE
 
-- README install path + Python-version drift corrected (`>=3.11`).
-- `LOG_PATH` (endpoints.py), `_CONTENT_TYPES` (proxy.py), `NGINX_DEFAULT`
-  (checker.py) deleted.
-- `ARCHITECTURE.md` / `MODULES.md` / `API.md` updated to reflect the new
-  load-aware, failover router and the removal of `fallback_policy`.
+- README install path is this repo (`llmodem-dev`); runtime config remains
+  `~/quantenland.ai/llmodem/config.json`. Python example is 3.12,
+  `requires-python >=3.11`.
+- `LOG_PATH`, `_CONTENT_TYPES`, `NGINX_DEFAULT` deleted.
+- `ARCHITECTURE.md` documents the dedicated proxy thread/loop, request-only
+  model rewrite, fallback chain, and remaining limitations (fallback host
+  pick, `sock_read=120`, swapped-as-running).
+- `API.md` / `MODULES.md` / `DEVELOPMENT.md` match that process model.
 
 ---
 

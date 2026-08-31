@@ -10,12 +10,13 @@ it.
 ## What it does
 
 - **Transparent proxy**: point any tool at `http://127.0.0.1:8000/v1`.
-  llmodem routes the request to the best *online* endpoint that serves the
-  requested model and rewrites model names in both directions. Among online
-  endpoints that have the model it prefers the lowest loaded (queue, then
-  running), falling back to the priority order as the tiebreak; a chosen
-  endpoint that 5xxs or times out triggers one failover to the next eligible
-  online host before `unavailable_model_policy` applies.
+  llmodem routes to the best *online* endpoint that serves the requested
+  model. The request body's `model` is rewritten to what will actually be
+  served; the upstream response is relayed as-is (so you see the served
+  id, not a fake original). Among online endpoints that have the model it
+  prefers the lowest loaded (queue, then running), then endpoint priority;
+  a chosen host that 5xxs or times out triggers one failover to the next
+  eligible online host before `unavailable_model_policy` applies.
 - **`default` model**: the configured default model is reachable under the
   literal model name `default`. Faithful clients that only know how to say
   "default" get the default model without knowing its real id.
@@ -23,7 +24,8 @@ it.
   model is **not available** — either an **HTTP 404** `model_not_found`, or a
   fallback onto the **default model**, then (if that is unreachable) the next
   reachable model in your model order. Down endpoints never receive traffic.
-  See `docs/PROPOSED_FIXES.md`.
+  This is intentional for experimental fleets — Settings can switch it to
+  404 if you want a hard miss. See `docs/ARCHITECTURE.md`.
 - **Fallback chain**: the fallback resolution is fixed and not separately
   toggleable — it always targets the **default model** first, and if *that* is
   unreachable, walks the other currently-reachable models in **your model
@@ -52,12 +54,15 @@ it.
 ## Install & run
 
 ```bash
-cd ~/quantenland.ai/llmodem
-uv venv --python 3.12 .venv        # Python >= 3.11 (requires-python >=3.11)
+cd ~/quantenland.ai/llmodem-dev     # this repo
+uv venv --python 3.12 .venv        # Python >= 3.11
 uv pip install --python .venv/bin/python textual aiohttp httpx pytest
 .venv/bin/python seed_config.py        # optional: seed with known endpoints
 .venv/bin/python -m llmodem            # start TUI + proxy
 ```
+
+Runtime config (endpoints, keys, bind) is **not** in the repo. It lives at
+`~/quantenland.ai/llmodem/config.json` unless you set `LLMODEM_DIR`.
 
 In another terminal, test the proxy:
 
@@ -131,14 +136,16 @@ configure here.
 ## Files
 
 ```
-llmodem/
+llmodem-dev/
   llmodem/
     app.py        TUI (Textual) + modal menus
-    proxy.py      transparent OpenAI proxy, routing + fallback
+    proxy.py      OpenAI proxy (own thread + loop), routing + fallback
     checker.py    background availability / model / metrics engine
     endpoints.py  config + endpoint registry + URL normalisation
     stats.py      access log + request counters
     metrics.py    prometheus /metrics scraper
+  tests/          pytest suite (ephemeral ports)
   seed_config.py  seed config with known endpoints
-  config.json     (generated)
+  smoke.py        optional headless routing smoke
+  docs/           ARCHITECTURE, API, MODULES, DEVELOPMENT
 ```
