@@ -63,19 +63,11 @@ failover to another eligible online host if the first 5xxs or times out.
 }
 ```
 
-**Response** — the upstream body is relayed **as-is**. The proxy rewrites
-`model` only on the **outgoing request**, so the JSON/`model` field the
-client sees is whatever the backend wrote (typically the served id, not the
-id you asked for). That is deliberate: experimental fallback should be
-visible.
-
-- Non-stream: JSON completion body from upstream.
-- Stream: `text/event-stream` only when upstream sent SSE. If the stream
-  dies before the first byte, the proxy fails over; after bytes have been
-  sent, it finishes with a synthetic terminal chunk + `[DONE]` and notes
-  `TRUNCATED` in the access log.
-- Fallback: access log `note` is `fallback -> <model>`; columns
-  `requested` vs `served` differ. Inspect a row with `i` in the TUI.
+**Response** — mirrors the upstream backend:
+- Non-stream: JSON completion body. `model` is rewritten to the served model.
+- Stream: `text/event-stream` SSE chunks relayed from upstream.
+- Fallback happened: the body carries the fallback model; the access log `note`
+  records `fallback -> <model>` or `model '<x>' unavailable`.
 
 **Errors**
 - `404` when the requested model is not available and the configured
@@ -138,13 +130,8 @@ reachable it falls back (or 404s) exactly as above.
 A request with no `model` field always picks the default model, then the next
 reachable model in order; it only errors when nothing is reachable.
 
-The fallback chain is **capability-blind** (a missing chat model may be
-served by whatever is next in your order, including an embedding or
-vision id). That is intentional for experimental fleets; put the models
-you actually want as substitutes next in `model_order`.
-
-Distinguish routed-vs-fallback via the access log `requested` / `served` /
-`note` (e.g. `fallback -> <model>`), not via a rewritten response `model`.
+Distinguish routed-vs-fallback via the access log `note` (e.g. `fallback ->
+<model>`).
 
 ---
 

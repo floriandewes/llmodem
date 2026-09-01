@@ -19,9 +19,6 @@ normalisation, and capability-name heuristics.
 | `DEFAULT_PROXY_HOST` | `"127.0.0.1"` | |
 | `DEFAULT_PROXY_PORT` | `8000` | |
 | `DEFAULT_CHECK_INTERVAL` | `30` | seconds |
-| `UNAVAILABLE_MODEL_POLICIES` | `("error", "fallback")` | |
-| `DEFAULT_UNAVAILABLE_MODEL_POLICY` | `"fallback"` | intentional for experimental fleets |
-| `DEFAULT_MODEL_ALIAS` | `"default"` | literal id clients may send |
 | `_VISION_HINTS`, `_EMBEDDING_HINTS`, `_IMAGE_HINTS`, `_AUDIO_HINTS` | compiled regexes | heuristics for capability guessing |
 
 ### Functions
@@ -51,8 +48,7 @@ dict (carries `check_interval_s`, `scrape_metrics`).
 
 Runtime-only (never persisted): `online`, `latency_ms`, `last_error`,
 `last_checked`, `models` (list), `capabilities` (dict: capability → model ids),
-`metrics` (dict), `metrics_error`, plus `_tokens_prev_total` /
-`_tokens_prev_ts` for the tokens/s delta.
+`metrics` (dict), `metrics_error`.
 
 Properties: `client_base` (returns `base_url`). `to_dict()`/`from_dict()`
 handle serialisation/deserialisation.
@@ -99,11 +95,9 @@ Implements the OpenAI-compatible proxy over aiohttp.
     `/v1/moderations`, `/v1/images/generations`, `/v1/audio/transcriptions`,
     `/v1/audio/speech`
   - `* /v1/{tail:.*}` → passthrough (generic).
-- `start()` / `stop()` — **dedicated daemon thread + event loop**
-  (`llmodem-proxy`). `start()` creates a long-lived `aiohttp.ClientSession`
-  on that loop (`total=900s`, `connect=10s`, `sock_read=120s`); `stop()`
-  stops the loop, joins the thread, and the thread closes runner + session.
-  This isolates SSE relay from the Textual/checker loop.
+- `start()` / `stop()` manage the aiohttp runner/site lifecycle. `start()`
+  creates a **single** long-lived `aiohttp.ClientSession` (15-min total
+  timeout, 10s connect, 120s socket-read); `stop()` closes it.
 
 Handlers:
 - `_health` — returns `{status: ok, uptime_s}`.
@@ -113,44 +107,41 @@ Handlers:
   and the `"default"` alias when a default model is configured.
 - `_route(action)` — little factory returning the per-action handler.
 - `_load_key(ep)` / `_eligible_online(model)` — score online endpoints by
-  `(queue, running, priority order)` for the **direct-match** path.
-- `_pick_fallback_target(...)` — walks `fallback_model_order()` (default
-  model, then `model_order`). Currently takes `find_online_endpoints_with_model(...)[0]`
-  (endpoint priority), **not** `_eligible_online`.
-- `_resolve(requested_model)` → `RouteDecision` — ARCHITECTURE §5. Direct
-  match carries load-sorted `candidates` for failover.
-- `_handle` / `_run` — rewrite outgoing `model`, forward. Up to
-  `_MAX_ATTEMPTS = 2` hosts per model; on `_UpstreamFailed` continue. When
-  a model's hosts are exhausted, walk the fallback chain (`_exclude` skips
-  already-failed models) rather than returning 502 while another model is
-  reachable. Response body is **not** rewritten.
-- `_forward` — one upstream via the shared session. 5xx / timeout /
-  transport / empty SSE before first byte → `_UpstreamFailed`. 4xx is
-  relayed. After the first SSE byte, the stream is committed.
-- `_finish_stream` — if the upstream never sent `[DONE]` / `finish_reason`,
-  append a synthetic `finish_reason: length` chunk + `[DONE]`.
-- `_record` — `AccessRecord` including full `prompt` / `reply` / usage.
+  `(queue, running, priority order)`; `_eligible_online` returns the
+  load-sorted candidate list for a model.
+- `_resolve(requested_model)` → `RouteDecision` — the routing logic described
+  in ARCHITECTURE §5. On a direct model match it carries the load-sorted
+  `candidates` for failover.
+- `_handle(request, action)` — reads/parses the body, extracts `model` +
+  `stream`, calls `_resolve`, rewrites the outgoing body's `model`, then runs
+  the decision.
+- `_run(decision, ...)` — executes a decision: short-circuits error outcomes,
+  otherwise forwards. For the direct-match path it iterates the load-sorted
+  candidates (at most `_MAX_ATTEMPTS = 2`), failing over on `_UpstreamFailed`
+  (5xx / timeout / transport), then applies `unavailable_model_policy` when
+  all fail.
+- `_forward(...)` — streams to one upstream via the shared session, handles
+  non-200 (relays, except 5xx which raises `_UpstreamFailed`), streams SSE or
+  returns the full body, records stats.
+- `_record(...)` — writes an `AccessRecord` to `Stats`.
 
 Helpers: `_upstream_target(action, request)` (maps action → URL path suffix;
 `passthrough` → captured `{tail}`).
 
 ### Streaming behaviour
-- Relays with `StreamResponse` only when upstream `Content-Type` is
-  `text/event-stream` (not merely because the client set `stream: true`).
-- `prepare()` is deferred until the first upstream chunk. If the upstream
-  dies or sends nothing before then, nothing has been committed and the
-  caller can fail over.
-- After bytes have been sent, a cut stream is terminated with a synthetic
-  terminal chunk + `[DONE]` (`TRUNCATED` in the access note) instead of a
-  dangling chunked body.
-- Non-5xx non-200 responses are relayed verbatim. 5xx raises
-  `_UpstreamFailed`.
+- If the request had `stream=true`, or the action is chat and the upstream
+  replied `text/event-stream`, llmodem relays chunks with `StreamResponse`.
+  A failure after the stream has started is committed (best effort) — it is
+  **not** failed over, since the client already received bytes.
+- Non-200 upstream responses are relayed verbatim (body + status) except
+  5xx, which the proxy treats as a failover trigger.
 
 ### Limitations
-- At most two host attempts per model, then the fallback chain (or 404).
-- Fallback host pick is not load-aware (see ARCHITECTURE §8).
-- `sock_read=120` can abort slow generations.
+- At most one failover attempt (two attempts total). If both fail, the
+  `unavailable_model_policy` applies.
 - TLS termination is not implemented; the listener is plain HTTP.
+- Connectivity/misconfig errors that can't be failed over surface as
+  `502 proxy_error`.
 
 ---
 
@@ -167,11 +158,8 @@ registry. Reuses a **single** `httpx.AsyncClient` for the process lifetime
 - `on_endpoints_changed()` — reconciles running tasks with the current registry
   (call after add/remove/toggle).
 - `stop()` — cancels all tasks and closes the shared client.
-- `_loop(ep)` — per-endpoint loop: calls `_check`, fires `_emit`. After a
-  **healthy** probe it sleeps `check_interval_s`; after a **degraded** probe
-  (down / unresolved) it sleeps `down_retry_s` (`DEFAULT_DOWN_RETRY_S` = 5s,
-  configurable per endpoint via `ep.extra["down_retry_s"]`) instead, so the
-  endpoint re-probes promptly and self-recovers to UP without a manual `r`.
+- `_loop(ep)` — per-endpoint loop: calls `_check`, fires `_emit`, sleeps
+  `check_interval_s`.
 - `_check(ep)` — performs one probe:
   - `GET {base}/models` with Bearer auth if an API key is set (10s timeout).
   - **On 200**: sets `online=True`, latency, clears `last_error`, records model
@@ -197,11 +185,9 @@ on its 2s refresh tick.
 Thread-safe request statistics.
 
 ### `@dataclass AccessRecord`
-Immutable-ish record of one proxied request: `ts`, `endpoint_name`,
+Immutable-ish record of one proxied request: `ts` (epoch float), `endpoint_name`,
 `requested_model`, `served_model`, `action`, `status`, `duration_ms`,
-`tokens_in`/`tokens_out`, `note`, plus inspect fields `prompt`, `reply`,
-`usage_raw`. `as_row()` is the eight-column ACCESS table
-(time, ep, requested, served, action, st, dur, note).
+`tokens_in`/`tokens_out` (default 0), `note`. `as_row()` renders a display row.
 
 ### `@dataclass EndpointStats`
 Per-endpoint aggregates: `requests`, `errors`, `total_duration_ms`,
@@ -229,13 +215,12 @@ Lightweight Prometheus `/metrics` scraper.
 - `_parse_metrics_text(text) -> dict[str, float]` — returns `{name: value}` for
   the **last** occurrence of each metric name; ignores comments/`#` lines and
   unparseable lines; never raises.
-- `_extract(parsed)` — selects `tokens_total`, `queue`, `running`,
-  `gpu_util`, `cache_util`, `swapped` by regex over metric names; first
-  alphabetical match for stability. `tokens_total` is the cumulative
-  counter (the checker turns a delta into `tokens_s`).
-  `vllm_num_preemptions_total` is not matched. The `running` pattern still
-  includes `vllm:num_requests_swapped` (can distort load pick). Returns
-  `{"metrics": ..., "raw_count": N}`.
+- `_extract(parsed)` — selects the counters of interest (`tokens_total`,
+  `queue`, `running`, `gpu_util`, `cache_util`, `swapped`) by regex over metric
+  names; picks the first alphabetical match for stability. `tokens_total` is
+  the raw cumulative token counter (a delta gives a rate);
+  `vllm_num_preemptions_total` is **not** matched. Returns `{"metrics": ...,
+  "raw_count": N}`.
 - `scrape_endpoint(base_url, api_key="", timeout=8.0, client=None)` — tries
   `{base}/metrics` and `{base_minus_/v1}/metrics`; returns the extracted info on
   the first 200 or raises `RuntimeError("no /metrics at ...")`. `client` may be
@@ -254,7 +239,7 @@ Lightweight Prometheus `/metrics` scraper.
 ## `llmodem/app.py`
 
 Textual TUI — the foreground control surface. See ARCHITECTURE for component
-roles; this is the largest file (~1200 loc).
+roles; this is the largest file (~460 loc).
 
 ### Modal screens
 - `AddEditModal(registry, mode, endpoint=None)` → `Optional[dict] | None`.
@@ -268,16 +253,20 @@ roles; this is the largest file (~1200 loc).
   from the union of discovered models (or type a custom id). The option list is
   focused on open so ↑/↓ arrow keys drive selection by default; the text field
   is an optional override/filter.
-- `ChatModal(registry, model=None)` → no result. Chat through the local
-  proxy. Opens with the MODELS-window selection when `c` is pressed, else
-  the default model; the in-window picker is never silently forced back to
-  default. POSTs to `_chat_bind(proxy_host)` (`127.0.0.1` when the listener
-  is `0.0.0.0`). `Esc` closes. `httpx` timeout 120s.
-- `SettingsModal(registry)` → `Optional[dict]`. Tabbed; only **General** is
-  populated. One radio set: `unavailable_model_policy` `error` | `fallback`.
-  Enter saves, Esc cancels.
-- `HelpModal` → no result. Keyboard reference via `h`.
-- Inspect modal via `i` on an ACCESS row (full prompt/answer/latency/tokens).
+- `ChatModal(registry)` → no result. A small chat window for quick chit-chat:
+  an `Input` + a read-only `Log` history plus a **model picker** (`Select`,
+  `#chat-model`). Submitting a message POSTs the whole conversation to the local
+  proxy's `/v1/chat/completions` with the model **selected in this window** —
+  it starts at the configured default but is never silently forced to it; see
+  `_model_options()`/`on_select_changed()`. Traffic flows through real
+  routing/fallback and shows up in the access table. `Esc` closes. Uses an
+  `httpx.AsyncClient` worker (120s timeout). The request targets `_chat_bind(
+  proxy_host)`: the configured `proxy_host` when it is a real bind address,
+  loopback (`127.0.0.1`) for the `0.0.0.0` catch-all.
+- `HelpModal` → no result. **Keyboard reference** reached via `h`: lists every
+  function key (`_HELP_ROWS`) with a one-line description, including the
+  `Ctrl+P` command palette. Keyboard-only; closes with `h`, `Esc`, or `Enter`.
+  No buttons and no mouse requirement.
 
 ### `class LlmodemApp(App)`
 - **Window switching is Tab-only**: the screen's native `Tab` / `Shift+Tab`
@@ -323,12 +312,6 @@ roles; this is the largest file (~1200 loc).
   re-open.
 - Lifecycle: `on_mount` starts proxy + checker and sets the subtitle to the
   proxy URL; `on_unmount` stops refresh, checker, proxy.
-- Add/edit probing: `action_add` and `action_edit` call
-  `_probe_endpoints([ep.id])` after registering/saving the change, which runs
-  `checker._check` on that endpoint immediately (the same probe the `r` key
-  uses, in a "refresh"-group worker so it never blocks the render loop). A new
-  or re-pointed endpoint is therefore never left in "checking…" waiting for its
-  background task to be scheduled.
 - Status rendering: disabled / checking… / UP (with metrics) / online / DOWN.
 - Load column renders tokens/s, queue, running, GPU util from scraped metrics.
 - Models table is capped at 300 rows for display.

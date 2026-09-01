@@ -35,7 +35,7 @@ try:  # pragma: no cover - import-path fallback
 except ImportError:  # pragma: no cover - version-dependent
     from textual.widgets._option_list import Option
 
-from .endpoints import Registry, Endpoint, normalize_url, resolve_display_host
+from .endpoints import Registry, Endpoint, normalize_url
 from .stats import Stats, AccessRecord
 from .checker import Checker
 from .proxy import Proxy
@@ -493,7 +493,6 @@ class InspectModal(ModalScreen[None]):
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.ts))
         rows = [
             ("When", when),
-            ("Source IP", r.source_ip or "-"),
             ("Endpoint", r.endpoint_name or "-"),
             ("Action", r.action or "-"),
             ("Requested model", r.requested_model or "-"),
@@ -750,7 +749,7 @@ class LlmodemApp(App):
         self._log_shown = 0
         self._endpoints_cols = ["name", "status", "lat", "models", "caps", "load"]
         self._models_cols = ["model", "endpoints", "caps", "sel"]
-        self._access_cols = ["source", "requested", "served"]
+        self._access_cols = ["time", "ep", "requested", "served", "action", "st", "dur", "note"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
         # can look up the exact record for the selected row.
@@ -804,23 +803,12 @@ class LlmodemApp(App):
         self._log_widget = self.query_one("#log-widget", Log)
         self._log_widget.clear()
         self._log_shown = 0
-        self.checker.on_update = self._schedule_refresh
         self._refresh_task = self.set_interval(2.0, self._refresh_all)
-        # Paint configured endpoints immediately — do not wait for proxy bind or
-        # the first checker probe (a failed bind used to abort on_mount before
-        # this ran, leaving the tables empty on startup).
-        self._refresh_all()
         await self.proxy.start()
-        proxy_err = await self._verify_proxy()
         await self.checker.start()
         self._refresh_all()
-        self._update_sub_title(proxy_err)
-        if proxy_err:
-            self.notify(
-                f"Proxy NOT listening on {self.reg.proxy_host}:{self.reg.proxy_port} "
-                f"({proxy_err}). Stop any other llmodem (or free that port) and restart.",
-                severity="error", timeout=15)
-        self._probe_all_endpoints()
+        self.sub_title = (f"proxy http://{self.reg.proxy_host}:{self.reg.proxy_port}/v1"
+                          f"   default_model={self.reg.default_model or '-'}")
 
     async def on_unmount(self) -> None:
         if self._refresh_task:
@@ -865,43 +853,6 @@ class LlmodemApp(App):
             if i < len(base):
                 widths[i] = max(widths[i], cell_len(base[i].upper()))
         return widths
-
-    def _update_sub_title(self, proxy_err: Optional[str] = None) -> None:
-        host = resolve_display_host(self.reg.proxy_host)
-        base = f"proxy http://{host}:{self.reg.proxy_port}/v1"
-        if proxy_err:
-            base += " (NOT serving — port busy or health check failed)"
-            self.title = "llmodem — NOT SERVING"
-        else:
-            self.title = self.TITLE
-        self.sub_title = f"{base}   default_model={self.reg.default_model or '-'}"
-
-    async def _verify_proxy(self) -> Optional[str]:
-        """Confirm the proxy is actually accepting connections after start()."""
-        err = getattr(self.proxy, "bind_error", None)
-        if err:
-            return str(err)
-        if not self.proxy.is_serving:
-            return "proxy thread exited without binding"
-        url = (f"http://{_chat_bind(self.reg.proxy_host)}:"
-               f"{self.reg.proxy_port}/health")
-        try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                r = await client.get(url)
-            if r.status_code != 200:
-                return f"health check returned HTTP {r.status_code}"
-        except Exception as e:  # noqa: BLE001
-            return f"health check failed: {e}"
-        return None
-
-    def _schedule_refresh(self) -> None:
-        """Refresh tables on the app loop (safe from checker callbacks)."""
-        self.call_later(0, self._refresh_all)
-
-    def _probe_all_endpoints(self) -> None:
-        """Probe every enabled endpoint once (startup + manual refresh)."""
-        ids = [e.id for e in self.reg.ordered() if e.enabled]
-        self._probe_endpoints(ids)
 
     # ---- refresh ----
     def _refresh_all(self) -> None:
@@ -1051,27 +1002,6 @@ class LlmodemApp(App):
             return None
         return self.reg.get(key)
 
-    def _probe_endpoints(self, ep_ids: "list[str]", *, notify: bool = False) -> None:
-        """Immediately probe the given endpoints (by id), like `r` does.
-
-        Called after add/edit and on startup so endpoints are checked right
-        away instead of only whenever a background loop happens to run.
-        """
-        if not ep_ids:
-            return
-
-        async def _probe() -> None:
-            for ep in [e for e in self.reg.ordered() if e.id in ep_ids]:
-                try:
-                    await self.checker._check(ep)
-                except Exception:  # noqa: BLE001
-                    log.exception("post-edit check failed for %s", ep.name)
-            self._refresh_all()
-            if notify:
-                self.notify("check cycle run")
-
-        self.run_worker(_probe(), group="refresh", exclusive=True)
-
     def action_add(self) -> None:
         def done(res: Optional[dict]) -> None:
             if not res:
@@ -1080,7 +1010,6 @@ class LlmodemApp(App):
             ep.extra["scrape_metrics"] = res["scrape_metrics"]
             self.reg.save()
             self.checker.on_endpoints_changed()
-            self._probe_endpoints([ep.id])
             self._refresh_all()
             self.notify(f"added {ep.name}")
         self.push_screen(AddEditModal(self.reg, "add"), done)
@@ -1099,7 +1028,6 @@ class LlmodemApp(App):
             ep.extra["scrape_metrics"] = res["scrape_metrics"]
             self.reg.save()
             self.checker.on_endpoints_changed()
-            self._probe_endpoints([ep.id])
             self._refresh_all()
         self.push_screen(AddEditModal(self.reg, "edit", ep), done)
 
@@ -1122,10 +1050,8 @@ class LlmodemApp(App):
             if m:
                 self.reg.default_model = m
                 self.reg.save()
-                err = getattr(self.proxy, "bind_error", None)
-                if not err and not self.proxy.is_serving:
-                    err = "proxy not running"
-                self._update_sub_title(err)
+                self.sub_title = (f"proxy http://{self.reg.proxy_host}:{self.reg.proxy_port}/v1"
+                                  f"   default_model={m}")
                 self._refresh_all()
         self.push_screen(ModelSelectModal(self.reg), done)
 
@@ -1213,9 +1139,21 @@ class LlmodemApp(App):
         self._refresh_models()
 
     def action_refresh(self) -> None:
+        # r must *probe* now, not just reconcile checker task bookkeeping. Run
+        # one immediate check on every enabled endpoint (the checker's shared
+        # client is reused); the per-endpoint background loops are left alone.
         self.checker.on_endpoints_changed()
-        ids = [e.id for e in self.reg.ordered() if e.enabled]
-        self._probe_endpoints(ids, notify=True)
+
+        async def _probe_now() -> None:
+            for ep in [e for e in self.reg.ordered() if e.enabled]:
+                try:
+                    await self.checker._check(ep)
+                except Exception:  # noqa: BLE001
+                    log.exception("manual check failed for %s", ep.name)
+            self._refresh_all()
+            self.notify("check cycle run")
+
+        self.run_worker(_probe_now(), group="refresh", exclusive=True)
         self._refresh_all()
 
     def action_toggle_log(self) -> None:

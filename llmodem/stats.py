@@ -18,7 +18,6 @@ class AccessRecord:
     action: str            # chat, embeddings, models, ...
     status: int
     duration_ms: float
-    source_ip: str = ""
     tokens_in: int = 0
     tokens_out: int = 0
     note: str = ""
@@ -28,8 +27,10 @@ class AccessRecord:
     usage_raw: dict = field(default_factory=dict)
 
     def as_row(self) -> tuple:
-        return (self.source_ip or "-", self.requested_model or "-",
-                self.served_model or "-")
+        t = time.strftime("%H:%M:%S", time.localtime(self.ts))
+        return (t, self.endpoint_name, self.requested_model or "-",
+                self.served_model or "-", self.action, f"{self.status}",
+                f"{self.duration_ms:.0f}ms", self.note)
 
 
 @dataclass

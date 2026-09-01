@@ -126,10 +126,11 @@ under **served**.
 
 ### P2 — docs drift (after the remaining code changes)
 
-- README install path / Python version — **done** (`llmodem-dev`, >=3.11).
-- `LOG_PATH`, `_CONTENT_TYPES`, `NGINX_DEFAULT` — **deleted**.
-- Process model, request-only model rewrite, and fallback semantics are
-  documented in `ARCHITECTURE.md` / `API.md` / `MODULES.md`.
+- README install path still says `~/quantenland.ai/llmodem` (this tree is
+  `llmodem-dev`) and Python 3.14 while `requires-python` is `>=3.11`.
+- `LOG_PATH` is defined and unused. Either log to it or delete it.
+- `_CONTENT_TYPES` in `proxy.py` and `NGINX_DEFAULT` in `checker.py` are
+  dead.
 
 ---
 

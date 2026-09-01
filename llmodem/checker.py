@@ -22,14 +22,6 @@ from . import metrics as metrics_mod
 
 log = logging.getLogger("llmodem.checker")
 
-# How long to wait before retrying an endpoint whose last probe did not report
-# it healthy (unreachable, HTTP error, or never resolved). A healthy endpoint
-# waits the full `check_interval_s`; a degraded one retries after this short
-# backoff so it comes back as soon as the host is reachable again, instead of
-# hanging in DOWN/"checking" for the whole check interval (which forced a
-# manual `r`). Per-endpoint override via `ep.extra["down_retry_s"]`.
-DEFAULT_DOWN_RETRY_S = 5.0
-
 
 class Checker:
     def __init__(self, registry: Registry, on_update: Optional[Callable[[], None]] = None) -> None:
@@ -83,11 +75,6 @@ class Checker:
 
     async def _loop(self, ep: Endpoint) -> None:
         interval = float(ep.extra.get("check_interval_s", DEFAULT_CHECK_INTERVAL))
-        down_retry = float(ep.extra.get("down_retry_s", DEFAULT_DOWN_RETRY_S))
-        # Degraded endpoints retry on a short backoff instead of the full
-        # check interval, so a host that momentarily fails recovers on its own
-        # (no manual `r`) as soon as it is reachable again.
-        degraded_backoff = max(0.5, min(down_retry, interval))
         # check immediately on start
         while not self._stop:
             try:
@@ -97,8 +84,7 @@ class Checker:
                 break
             except Exception:  # noqa: BLE001
                 log.exception("checker loop error for %s", ep.name)
-            healthy = ep.online is True
-            await asyncio.sleep(interval if healthy else degraded_backoff)
+            await asyncio.sleep(interval)
 
     def _emit(self) -> None:
         cb = self.on_update
