@@ -747,8 +747,8 @@ class LlmodemApp(App):
         self._refresh_task = None
         self._log_expanded = True
         self._log_shown = 0
-        self._endpoints_cols = ["name", "status", "lat", "models", "caps", "load"]
-        self._models_cols = ["model", "endpoints", "caps", "sel"]
+        self._endpoints_cols = ["name", "status", "lat", "models", "load"]
+        self._models_cols = ["model", "endpoints", "sel"]
         self._access_cols = ["source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
@@ -915,7 +915,6 @@ class LlmodemApp(App):
                 Text(f"{ep.latency_ms:.0f}ms" if ep.latency_ms is not None else "—",
                      style="dim"),
                 Text(str(len(ep.models))),
-                Text(",".join(sorted(ep.capabilities.keys())) or "—", style="dim"),
                 self._load_text(ep),
             ])
         widths = self._target_widths("#endpoints-table", rows)
@@ -965,10 +964,9 @@ class LlmodemApp(App):
         rows, ids = [], []
         for m in self.reg.ordered_models()[:300]:
             eps = all_models.get(m, [])
-            caps = ",".join(sorted(self._caps_for(m))) or "—"
             sel = "★" if m == self.reg.default_model else ""
             rows.append([Text(m), Text(",".join(eps), style="dim"),
-                         Text(caps, style="dim"), Text(sel, style="bold yellow")])
+                         Text(sel, style="bold yellow")])
             ids.append(m)
         widths = self._target_widths("#models-table", rows)
         rows = _right_justify(rows, widths)
@@ -982,14 +980,6 @@ class LlmodemApp(App):
                 tbl.move_cursor(row=tbl.get_row_index(sel_key))
             except Exception:  # noqa: BLE001 - selected row may no longer exist
                 pass
-
-    def _caps_for(self, model: str) -> list[str]:
-        caps: set[str] = set()
-        for ep in self.reg.enabled_ordered():
-            for c, models in ep.capabilities.items():
-                if model in models:
-                    caps.add(c)
-        return sorted(caps)
 
     def _refresh_access(self) -> None:
         tbl = self.query_one("#access-table", DataTable)
