@@ -52,10 +52,9 @@ it.
 ## Install & run
 
 ```bash
-cd <your llmodem clone>
+cd lmodem
 uv venv --python 3.12 .venv        # Python >= 3.11 (requires-python >=3.11)
 uv pip install --python .venv/bin/python textual aiohttp httpx pytest
-.venv/bin/python seed_config.py        # optional: seed with known endpoints
 .venv/bin/python -m llmodem            # start TUI + proxy
 ```
 
