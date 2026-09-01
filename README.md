@@ -36,6 +36,10 @@ it.
   available models, guesses capabilities (vision / embedding / image / audio
   from model names), and scrapes Prometheus `/metrics` where available
   (vLLM tokens/s, queue length, running requests, GPU utilisation).
+- **Immediate probe on add/edit**: adding (`n`) or editing (`e`) an endpoint
+  triggers a check of that endpoint right away — the same probe the `r` key
+  runs — so a new or re-pointed host is never left in "checking…" state,
+  whether or not its background loop has been scheduled yet.
 - **TUI (Textual)**: coloured status table, add/remove/rename endpoints,
   move endpoints up/down the priority order, pick the default model, live
   stats + access log.

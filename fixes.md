@@ -80,6 +80,18 @@ the next work.
   They do not conflict with ↑/↓ selection.
 - Settings tabs still only populate **General** (Proxy / Checker tabs are an
   optional later item, deliberately not added).
+- **Add/edit probe immediately.** Adding (`n`) or editing (`e`) an endpoint now
+  triggers an immediate `_check` of the affected endpoint(s)
+  (`_probe_endpoints`), the same probe the `r` key runs, instead of depending
+  only on the endpoint's background task being scheduled from the
+  modal-dismiss callback. A new/re-pointed host is never left in "checking…"
+  until a manual `r`.
+- **Persistence regression guard.** `tests/test_app.py` now verifies
+  (a) a runtime-added endpoint is probed automatically without `r`, and
+  (b) an endpoint added through the modal persists across a simulated restart
+  (a fresh `Registry` at the same config path still contains it). Persistence
+  itself already uses an atomic `*.tmp` + `os.replace` write; no code change
+  was needed, the tests lock the behaviour in.
 
 ## Tests — DONE
 
