@@ -320,6 +320,12 @@ roles; this is the largest file (~1200 loc).
   re-open.
 - Lifecycle: `on_mount` starts proxy + checker and sets the subtitle to the
   proxy URL; `on_unmount` stops refresh, checker, proxy.
+- Add/edit probing: `action_add` and `action_edit` call
+  `_probe_endpoints([ep.id])` after registering/saving the change, which runs
+  `checker._check` on that endpoint immediately (the same probe the `r` key
+  uses, in a "refresh"-group worker so it never blocks the render loop). A new
+  or re-pointed endpoint is therefore never left in "checking…" waiting for its
+  background task to be scheduled.
 - Status rendering: disabled / checking… / UP (with metrics) / online / DOWN.
 - Load column renders tokens/s, queue, running, GPU util from scraped metrics.
 - Models table is capped at 300 rows for display.

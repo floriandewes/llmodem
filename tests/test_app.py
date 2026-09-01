@@ -537,3 +537,92 @@ def test_tab_advances_one_window_per_press(tmp_path):
             wrappers = {"endpoints", "models", "access"}
             assert app.focused.id not in wrappers, app.focused
     _run(go())
+
+
+def test_runtime_add_is_probed_without_r(tmp_path):
+    """Adding an endpoint must probe it immediately (no need to press `r`).
+
+    Regression: a freshly added endpoint used to require a manual `r` before
+    it left the "checking…" state (its background task was only ever scheduled
+    from the modal-dismiss callback). The add path now deterministically probes
+    the new endpoint, so it must resolve to online/DOWN on its own.
+    """
+    from llmodem.app import LlmodemApp
+    from _helpers import make_upstream, serve, free_port
+
+    async def go():
+        upstream, _reg = make_upstream(["reg-model"], id_tag="reg")
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+
+            app = LlmodemApp(reg)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                assert reg.ordered() == []  # start empty
+
+                # add the FIRST endpoint at runtime, through the real modal
+                await pilot.press("n")
+                await pilot.pause(0.2)
+                modal = app.screen
+                modal.query_one("#f-url").value = base + "/v1"
+                modal.query_one("#f-name").value = "runtime-ep"
+                await pilot.press("enter")
+                await pilot.pause(0.2)
+
+                ep = reg.ordered()[-1]
+                assert ep.name == "runtime-ep"
+
+                # it must leave "checking…" (online resolves) WITHOUT pressing r
+                resolved = None
+                for _ in range(50):
+                    await pilot.pause(0.2)
+                    if ep.online is not None:
+                        resolved = ep.online
+                        break
+                assert resolved is True, f"runtime add not probed: {ep.last_error}"
+                assert "reg-model" in ep.models, ep.models
+                print(f"runtime add probed automatically: online={resolved}")
+    _run(go())
+
+
+def test_endpoint_persists_across_restart(tmp_path):
+    """An endpoint added through the TUI must survive a quit + restart.
+
+    Regression: endpoints reported as vanishing after "quit and restart the
+    TUI". The add path saves to config atomically; a fresh Registry constructed
+    from the same config path (a new app session) must still contain it.
+    """
+    from llmodem.app import LlmodemApp
+    from _helpers import make_upstream, serve, free_port
+
+    async def go():
+        upstream, _reg = make_upstream(["persist-model"], id_tag="persist")
+        cfg = Path(tmp_path) / "config.json"
+        async with serve(upstream) as (base, _runner):
+            # --- session 1: add an endpoint, then quit ---
+            reg1 = Registry(path=cfg)
+            reg1.proxy_host = "127.0.0.1"
+            reg1.proxy_port = free_port()
+            app1 = LlmodemApp(reg1)
+            async with app1.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                await pilot.press("n")
+                await pilot.pause(0.2)
+                modal = app1.screen
+                modal.query_one("#f-url").value = base + "/v1"
+                modal.query_one("#f-name").value = "persist-ep"
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+
+            # config must have been written
+            assert cfg.exists()
+            assert "persist-ep" in cfg.read_text()
+
+            # --- session 2: a fresh Registry at the same path (restart) ---
+            reg2 = Registry(path=cfg)
+            names = [e.name for e in reg2.ordered()]
+            assert "persist-ep" in names, f"endpoint lost across restart: {names}"
+            print(f"endpoint persisted across restart: {names}")
+    _run(go())

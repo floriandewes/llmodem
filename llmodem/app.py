@@ -1002,6 +1002,28 @@ class LlmodemApp(App):
             return None
         return self.reg.get(key)
 
+    def _probe_endpoints(self, ep_ids: "list[str]") -> None:
+        """Immediately probe the given endpoints (by id), like `r` does.
+
+        Called after add/edit so a new or re-pointed endpoint is checked right
+        away instead of only whenever its background loop happens to be
+        scheduled. Runs in a Textual worker (group "refresh", exclusive like
+        the manual `r`) so it can never block the render loop, and reuses the
+        checker's shared client.
+        """
+        if not ep_ids:
+            return
+
+        async def _probe() -> None:
+            for ep in [e for e in self.reg.ordered() if e.id in ep_ids]:
+                try:
+                    await self.checker._check(ep)
+                except Exception:  # noqa: BLE001
+                    log.exception("post-edit check failed for %s", ep.name)
+            self._refresh_all()
+
+        self.run_worker(_probe(), group="refresh", exclusive=True)
+
     def action_add(self) -> None:
         def done(res: Optional[dict]) -> None:
             if not res:
@@ -1010,6 +1032,7 @@ class LlmodemApp(App):
             ep.extra["scrape_metrics"] = res["scrape_metrics"]
             self.reg.save()
             self.checker.on_endpoints_changed()
+            self._probe_endpoints([ep.id])
             self._refresh_all()
             self.notify(f"added {ep.name}")
         self.push_screen(AddEditModal(self.reg, "add"), done)
@@ -1028,6 +1051,7 @@ class LlmodemApp(App):
             ep.extra["scrape_metrics"] = res["scrape_metrics"]
             self.reg.save()
             self.checker.on_endpoints_changed()
+            self._probe_endpoints([ep.id])
             self._refresh_all()
         self.push_screen(AddEditModal(self.reg, "edit", ep), done)
 

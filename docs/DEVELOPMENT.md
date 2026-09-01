@@ -40,6 +40,12 @@ in parallel:
 .venv/bin/python -m pytest tests/ -n 3               # parallel (pytest-xdist)
 ```
 
+The `test_app.py` suite asserts the add path **probes a runtime-added endpoint
+immediately** (it must leave "checking…" without pressing `r`) and that an
+endpoint added through the modal **persists across a simulated restart** (a
+fresh `Registry` at the same config path still contains it). Keep these green
+when touching the add/edit or config-save flows.
+
 Tests use Random-allocated ports and per-test temp configs, so they do not
 clash and need no shared scratch files.
 

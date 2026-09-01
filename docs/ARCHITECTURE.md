@@ -101,7 +101,10 @@ Checker task (per enabled endpoint, every check_interval_s)
 ```
 
 `r` in the TUI runs `_check` immediately on every enabled endpoint; it does
-not only reconcile tasks.
+not only reconcile tasks. The same immediate probe is triggered for the
+affected endpoint(s) when one is **added** or **edited** (`_probe_endpoints`),
+so a new/re-pointed host is never left showing "checking…" while it waits for
+its background task to be scheduled.
 
 ### 4.3 Configuration persistence
 
@@ -195,7 +198,9 @@ isolated temp configs (safe to run in parallel):
 - `tests/test_proxy.py` — routing, load-aware pick, failover, fallback
   chain, `/v1/models` accumulation, streaming.
 - `tests/test_checker.py` — probing, capabilities, metrics, tokens/s rate.
-- `tests/test_app.py` — Textual Pilot TUI, `r` probing, ChatModal bind.
+- `tests/test_app.py` — Textual Pilot TUI, `r` probing, runtime add is
+  probed automatically (no `r` needed), and endpoint persistence across a
+  simulated restart, plus ChatModal bind.
 
 ```bash
 .venv/bin/python -m pytest tests/
