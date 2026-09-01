@@ -10,7 +10,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-APP_DIR = Path(os.environ.get("LLMODEM_DIR", Path.home() / "quantenland.ai" / "llmodem"))
+# Where runtime state (config.json) lives. No absolute path is baked in, so a
+# fresh clone of the repo works from anywhere on disk: by default the config
+# dir is the project root (the directory containing the `llmodem/` package).
+# Set $LLMODEM_DIR to relocate it (e.g. to a shared or system location).
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+APP_DIR = Path(os.environ.get("LLMODEM_DIR", _PROJECT_ROOT))
 CONFIG_PATH = APP_DIR / "config.json"
 
 DEFAULT_PROXY_HOST = "127.0.0.1"

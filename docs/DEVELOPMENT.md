@@ -13,7 +13,7 @@ Setup, testing, and extension notes for contributors.
 ## Setup
 
 ```bash
-cd ~/quantenland.ai/llmodem
+cd <your llmodem clone>
 uv venv --python 3.14 .venv
 uv pip install --python .venv/bin/python textual aiohttp httpx
 .venv/bin/python seed_config.py   # optional, only first time

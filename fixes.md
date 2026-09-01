@@ -113,7 +113,7 @@ the next work.
 - TLS on the local listener, listener auth, keyring for API keys.
 - Capability-confirmed routing (do not trust vision/audio from a name regex).
 - The proxy’s own Prometheus `/metrics`.
-- XDG config dir. Keep `~/quantenland.ai/llmodem/config.json` +
-  `LLMODEM_DIR` for now.
+- XDG config dir. Config currently lives in the project root (no fixed path),
+  redirectable via `LLMODEM_DIR`; `~/.config/llmodem` remains a future option.
 - Settings tabs for **Proxy** (bind host/port) and **Checker** (interval,
   global scrape on/off). Only **General** is populated.
