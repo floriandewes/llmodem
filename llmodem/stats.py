@@ -21,16 +21,15 @@ class AccessRecord:
     tokens_in: int = 0
     tokens_out: int = 0
     note: str = ""
+    source_ip: str = ""    # client address that made the request
     # Inspect detail: full prompt/reply for the ACCESS window.
     prompt: str = ""
     reply: str = ""
     usage_raw: dict = field(default_factory=dict)
 
     def as_row(self) -> tuple:
-        t = time.strftime("%H:%M:%S", time.localtime(self.ts))
-        return (t, self.endpoint_name, self.requested_model or "-",
-                self.served_model or "-", self.action, f"{self.status}",
-                f"{self.duration_ms:.0f}ms", self.note)
+        return (self.source_ip or "-", self.requested_model or "-",
+                self.served_model or "-")
 
 
 @dataclass

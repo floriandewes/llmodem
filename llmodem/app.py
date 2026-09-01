@@ -35,7 +35,7 @@ try:  # pragma: no cover - import-path fallback
 except ImportError:  # pragma: no cover - version-dependent
     from textual.widgets._option_list import Option
 
-from .endpoints import Registry, Endpoint, normalize_url
+from .endpoints import Registry, Endpoint, normalize_url, get_host_ip
 from .stats import Stats, AccessRecord
 from .checker import Checker
 from .proxy import Proxy
@@ -151,7 +151,7 @@ class AddEditModal(ModalScreen[Optional[dict]]):
         key = self.ep.api_key if self.ep else ""
         yield Container(
             Label(title, classes="modal-title"),
-            Label("URL (e.g. 10.10.1.11:8000 — /v1 added automatically)"),
+            Label("URL (e.g. 192.168.1.10:8000 — /v1 added automatically)"),
             Input(url, placeholder="host:port or url", id="f-url"),
             Static("", id="f-preview", classes="preview"),
             Label("Name (optional; defaults to host)"),
@@ -749,7 +749,7 @@ class LlmodemApp(App):
         self._log_shown = 0
         self._endpoints_cols = ["name", "status", "lat", "models", "caps", "load"]
         self._models_cols = ["model", "endpoints", "caps", "sel"]
-        self._access_cols = ["time", "ep", "requested", "served", "action", "st", "dur", "note"]
+        self._access_cols = ["source (ip)", "requested (model)", "served (model)"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
         # can look up the exact record for the selected row.
@@ -807,8 +807,7 @@ class LlmodemApp(App):
         await self.proxy.start()
         await self.checker.start()
         self._refresh_all()
-        self.sub_title = (f"proxy http://{self.reg.proxy_host}:{self.reg.proxy_port}/v1"
-                          f"   default_model={self.reg.default_model or '-'}")
+        self._update_subtitle()
 
     async def on_unmount(self) -> None:
         if self._refresh_task:
@@ -855,6 +854,24 @@ class LlmodemApp(App):
         return widths
 
     # ---- refresh ----
+    def _proxy_display_host(self) -> str:
+        """The host address to advertise, not the bind address.
+
+        Showing ``0.0.0.0`` (the external-access bind) is useless to anyone
+        else, so when the proxy binds the catch-all we publish the host's real
+        reachable IP instead.
+        """
+        bind = self.reg.proxy_host or ""
+        if bind in ("0.0.0.0", ""):
+            return get_host_ip()
+        return bind
+
+    def _update_subtitle(self) -> None:
+        """Refresh the top-bar proxy address and default model."""
+        self.sub_title = (
+            f"proxy http://{self._proxy_display_host()}:{self.reg.proxy_port}/v1"
+            f"   default_model={self.reg.default_model or '-'}")
+
     def _refresh_all(self) -> None:
         self._refresh_endpoints()
         self._refresh_models()
@@ -980,8 +997,12 @@ class LlmodemApp(App):
         tbl.clear()
         self._access_by_key = {}
         recent = self.stats.recent(200)
-        for idx, rec in enumerate(reversed(recent)):
-            key = str(len(recent) - 1 - idx)
+        for idx, rec in enumerate(recent):  # oldest on top, newest at the bottom
+            # Drop rows that carried no model at all ("empty requests", e.g.
+            # no model requested and nothing served).
+            if not rec.requested_model and not rec.served_model:
+                continue
+            key = str(idx)
             self._access_by_key[key] = rec
             # A request that has been answered (completed back to the client)
             # is de-emphasised; anything unresolved or errored stays at full
@@ -1050,8 +1071,7 @@ class LlmodemApp(App):
             if m:
                 self.reg.default_model = m
                 self.reg.save()
-                self.sub_title = (f"proxy http://{self.reg.proxy_host}:{self.reg.proxy_port}/v1"
-                                  f"   default_model={m}")
+                self._update_subtitle()
                 self._refresh_all()
         self.push_screen(ModelSelectModal(self.reg), done)
 
