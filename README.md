@@ -10,13 +10,12 @@ it.
 ## What it does
 
 - **Transparent proxy**: point any tool at `http://127.0.0.1:8000/v1`.
-  llmodem routes to the best *online* endpoint that serves the requested
-  model. The request body's `model` is rewritten to what will actually be
-  served; the upstream response is relayed as-is (so you see the served
-  id, not a fake original). Among online endpoints that have the model it
-  prefers the lowest loaded (queue, then running), then endpoint priority;
-  a chosen host that 5xxs or times out triggers one failover to the next
-  eligible online host before `unavailable_model_policy` applies.
+  llmodem routes the request to the best *online* endpoint that serves the
+  requested model and rewrites model names in both directions. Among online
+  endpoints that have the model it prefers the lowest loaded (queue, then
+  running), falling back to the priority order as the tiebreak; a chosen
+  endpoint that 5xxs or times out triggers one failover to the next eligible
+  online host before `unavailable_model_policy` applies.
 - **`default` model**: the configured default model is reachable under the
   literal model name `default`. Faithful clients that only know how to say
   "default" get the default model without knowing its real id.
@@ -24,8 +23,7 @@ it.
   model is **not available** — either an **HTTP 404** `model_not_found`, or a
   fallback onto the **default model**, then (if that is unreachable) the next
   reachable model in your model order. Down endpoints never receive traffic.
-  This is intentional for experimental fleets — Settings can switch it to
-  404 if you want a hard miss. See `docs/ARCHITECTURE.md`.
+  See `docs/PROPOSED_FIXES.md`.
 - **Fallback chain**: the fallback resolution is fixed and not separately
   toggleable — it always targets the **default model** first, and if *that* is
   unreachable, walks the other currently-reachable models in **your model
@@ -36,14 +34,6 @@ it.
   available models, guesses capabilities (vision / embedding / image / audio
   from model names), and scrapes Prometheus `/metrics` where available
   (vLLM tokens/s, queue length, running requests, GPU utilisation).
-- **Immediate probe on add/edit**: adding (`n`) or editing (`e`) an endpoint
-  triggers a check of that endpoint right away — the same probe the `r` key
-  runs — so a new or re-pointed host is never left in "checking…" state,
-  whether or not its background loop has been scheduled yet.
-- **Self-recovery (no `r` needed)**: a degraded endpoint (down, or a probe
-  that failed) is re-checked on a short backoff (default 5s, per-endpoint
-  `down_retry_s`) instead of waiting out the full 30s check interval, so it
-  returns to UP on its own as soon as the host is reachable again.
 - **TUI (Textual)**: coloured status table, add/remove/rename endpoints,
   move endpoints up/down the priority order, pick the default model, live
   stats + access log.
@@ -62,15 +52,12 @@ it.
 ## Install & run
 
 ```bash
-cd ~/quantenland.ai/llmodem-dev     # this repo
-uv venv --python 3.12 .venv        # Python >= 3.11
+cd ~/quantenland.ai/llmodem
+uv venv --python 3.12 .venv        # Python >= 3.11 (requires-python >=3.11)
 uv pip install --python .venv/bin/python textual aiohttp httpx pytest
 .venv/bin/python seed_config.py        # optional: seed with known endpoints
 .venv/bin/python -m llmodem            # start TUI + proxy
 ```
-
-Runtime config (endpoints, keys, bind) is **not** in the repo. It lives at
-`~/quantenland.ai/llmodem/config.json` unless you set `LLMODEM_DIR`.
 
 In another terminal, test the proxy:
 
@@ -80,25 +67,6 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -H 'content-type: application/json' \
   -d '{"model":"deepseek-v4-flash-0731","messages":[{"role":"user","content":"hi"}]}'
 ```
-
-## Stopping & restarting
-
-llmodem is a **single foreground process** — the Textual TUI and the proxy run
-in one process, and quitting the TUI (`q` → `y`, or `Ctrl+C`) stops the proxy
-listener on `127.0.0.1:8000` too. There is **no separate daemon** to stop or
-reconnect to.
-
-- **Stop cleanly:** in the TUI press `q`, then `y` (confirm).
-- **Stop a backgrounded / detached instance:** it is still just a process, so
-  free the proxy port and kill it:
-  ```
-  lsof -ti:8000 | xargs kill      # frees the proxy port
-  pkill -f "python -m llmodem"
-  ```
-- **Restart / re-point clients:** run `./run.sh` again. Your endpoints and
-  settings are persisted in `config.json`, and clients just point at
-  `http://127.0.0.1:8000/v1` again. There is no running service to reconnect
-  to — you always start a fresh instance.
 
 ## Keys (TUI)
 
@@ -163,16 +131,14 @@ configure here.
 ## Files
 
 ```
-llmodem-dev/
+llmodem/
   llmodem/
     app.py        TUI (Textual) + modal menus
-    proxy.py      OpenAI proxy (own thread + loop), routing + fallback
+    proxy.py      transparent OpenAI proxy, routing + fallback
     checker.py    background availability / model / metrics engine
     endpoints.py  config + endpoint registry + URL normalisation
     stats.py      access log + request counters
     metrics.py    prometheus /metrics scraper
-  tests/          pytest suite (ephemeral ports)
   seed_config.py  seed config with known endpoints
-  smoke.py        optional headless routing smoke
-  docs/           ARCHITECTURE, API, MODULES, DEVELOPMENT
+  config.json     (generated)
 ```

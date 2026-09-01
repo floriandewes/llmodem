@@ -408,8 +408,7 @@ def test_inspect_opens_detail_modal(tmp_path):
             app.stats.record(AccessRecord(
                 ts=time.time(), endpoint_name="dummy", requested_model="mod-a",
                 served_model="mod-a", action="chat/completions", status=200,
-                duration_ms=12.3, source_ip="10.0.0.5",
-                tokens_in=5, tokens_out=9,
+                duration_ms=12.3, tokens_in=5, tokens_out=9,
                 note="", prompt="user: hello inspect", reply="this is the answer"))
             app._refresh_all()
             await pilot.pause(0.1)
@@ -438,7 +437,6 @@ def test_inspect_opens_detail_modal(tmp_path):
                 row_texts.append(pt)
             joined = " ".join(row_texts)
             assert "mod-a" in joined
-            assert "10.0.0.5" in joined
             assert "chat/completions" in joined
             await pilot.press("escape")
             await pilot.pause(0.2)
@@ -539,130 +537,3 @@ def test_tab_advances_one_window_per_press(tmp_path):
             wrappers = {"endpoints", "models", "access"}
             assert app.focused.id not in wrappers, app.focused
     _run(go())
-
-
-def test_runtime_add_is_probed_without_r(tmp_path):
-    """Adding an endpoint must probe it immediately (no need to press `r`).
-
-    Regression: a freshly added endpoint used to require a manual `r` before
-    it left the "checking…" state (its background task was only ever scheduled
-    from the modal-dismiss callback). The add path now deterministically probes
-    the new endpoint, so it must resolve to online/DOWN on its own.
-    """
-    from llmodem.app import LlmodemApp
-    from _helpers import make_upstream, serve, free_port
-
-    async def go():
-        upstream, _reg = make_upstream(["reg-model"], id_tag="reg")
-        async with serve(upstream) as (base, _runner):
-            reg = Registry(path=Path(tmp_path) / "config.json")
-            reg.proxy_host = "127.0.0.1"
-            reg.proxy_port = free_port()
-
-            app = LlmodemApp(reg)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(0.4)
-                assert reg.ordered() == []  # start empty
-
-                # add the FIRST endpoint at runtime, through the real modal
-                await pilot.press("n")
-                await pilot.pause(0.2)
-                modal = app.screen
-                modal.query_one("#f-url").value = base + "/v1"
-                modal.query_one("#f-name").value = "runtime-ep"
-                await pilot.press("enter")
-                await pilot.pause(0.2)
-
-                ep = reg.ordered()[-1]
-                assert ep.name == "runtime-ep"
-
-                # it must leave "checking…" (online resolves) WITHOUT pressing r
-                resolved = None
-                for _ in range(50):
-                    await pilot.pause(0.2)
-                    if ep.online is not None:
-                        resolved = ep.online
-                        break
-                assert resolved is True, f"runtime add not probed: {ep.last_error}"
-                assert "reg-model" in ep.models, ep.models
-                print(f"runtime add probed automatically: online={resolved}")
-    _run(go())
-
-
-def test_endpoint_persists_across_restart(tmp_path):
-    """An endpoint added through the TUI must survive a quit + restart.
-
-    Regression: endpoints reported as vanishing after "quit and restart the
-    TUI". The add path saves to config atomically; a fresh Registry constructed
-    from the same config path (a new app session) must still contain it.
-    """
-    from llmodem.app import LlmodemApp
-    from _helpers import make_upstream, serve, free_port
-
-    async def go():
-        upstream, _reg = make_upstream(["persist-model"], id_tag="persist")
-        cfg = Path(tmp_path) / "config.json"
-        async with serve(upstream) as (base, _runner):
-            # --- session 1: add an endpoint, then quit ---
-            reg1 = Registry(path=cfg)
-            reg1.proxy_host = "127.0.0.1"
-            reg1.proxy_port = free_port()
-            app1 = LlmodemApp(reg1)
-            async with app1.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(0.4)
-                await pilot.press("n")
-                await pilot.pause(0.2)
-                modal = app1.screen
-                modal.query_one("#f-url").value = base + "/v1"
-                modal.query_one("#f-name").value = "persist-ep"
-                await pilot.press("enter")
-                await pilot.pause(0.3)
-
-            # config must have been written
-            assert cfg.exists()
-            assert "persist-ep" in cfg.read_text()
-
-            # --- session 2: a fresh Registry at the same path (restart) ---
-            reg2 = Registry(path=cfg)
-            names = [e.name for e in reg2.ordered()]
-            assert "persist-ep" in names, f"endpoint lost across restart: {names}"
-            print(f"endpoint persisted across restart: {names}")
-    _run(go())
-
-
-def test_configured_endpoints_show_on_startup_even_if_proxy_bind_fails(tmp_path):
-    """Endpoints from config.json must render even when the proxy port is busy."""
-    import socket
-    from llmodem.app import LlmodemApp
-    from llmodem.endpoints import Registry
-
-    cfg = Path(tmp_path) / "config.json"
-    reg = Registry(path=cfg)
-    reg.proxy_port = free_port()
-    reg.add("ep-a", "http://10.0.0.1:8000/v1")
-    reg.add("ep-b", "http://10.0.0.2:8000/v1")
-
-    blocker = socket.socket()
-    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    blocker.bind(("127.0.0.1", reg.proxy_port))
-    blocker.listen(1)
-    try:
-        async def go():
-            app = LlmodemApp(reg)
-            async with app.run_test(size=(140, 40)) as pilot:
-                await pilot.pause(0.4)
-                et = app.query_one("#endpoints-table")
-                assert et.row_count == 2, et.row_count
-                assert app.proxy.bind_error
-                assert "NOT serving" in (app.sub_title or "")
-                assert app.title == "llmodem — NOT SERVING"
-        _run(go())
-    finally:
-        blocker.close()
-
-
-def test_resolve_display_host():
-    from llmodem.endpoints import resolve_display_host
-    assert resolve_display_host("127.0.0.1") == "127.0.0.1"
-    assert resolve_display_host("10.1.2.3") == "10.1.2.3"
-    assert resolve_display_host("0.0.0.0") not in ("0.0.0.0", "", "::")

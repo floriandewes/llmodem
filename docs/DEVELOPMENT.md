@@ -6,25 +6,21 @@ Setup, testing, and extension notes for contributors.
 
 ## Prerequisites
 
-- Python >= 3.11 (`requires-python` in `pyproject.toml`). Any 3.11+ that
-  runs Textual / aiohttp is fine; the README example uses 3.12.
+- Python >= 3.11 (project targets 3.14 locally via `uv`).
 - `uv` for environment management (or your preferred venv tool).
 - Network reachability to your backend endpoints.
 
 ## Setup
 
 ```bash
-cd ~/quantenland.ai/llmodem-dev
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python textual aiohttp httpx pytest
+cd ~/quantenland.ai/llmodem
+uv venv --python 3.14 .venv
+uv pip install --python .venv/bin/python textual aiohttp httpx
 .venv/bin/python seed_config.py   # optional, only first time
 .venv/bin/python -m llmodem       # start TUI + proxy
 ```
 
-Config is written to `~/quantenland.ai/llmodem/config.json` (override with
-`LLMODEM_DIR`), not into this repo.
-
-Or just `./run.sh` once the venv exists.
+or just `./run.sh`.
 
 ## Running the tests
 
@@ -40,19 +36,11 @@ in parallel:
 .venv/bin/python -m pytest tests/ -n 3               # parallel (pytest-xdist)
 ```
 
-The `test_app.py` suite asserts the add path **probes a runtime-added endpoint
-immediately** (it must leave "checking…" without pressing `r`) and that an
-endpoint added through the modal **persists across a simulated restart** (a
-fresh `Registry` at the same config path still contains it). Keep these green
-when touching the add/edit or config-save flows. `test_checker.py` also asserts
-a **degraded endpoint is re-probed on the short backoff** (`down_retry_s`),
-not the full check interval, so it self-recovers without a manual `r`.
-
 Tests use Random-allocated ports and per-test temp configs, so they do not
 clash and need no shared scratch files.
 
-`pytest` is not a runtime dependency in `pyproject.toml`; install it into
-the venv as above. For parallel runs also install `pytest-xdist`.
+If `.venv` tooling changes, reinstall deps with the `uv pip install` line above
+(plus `pytest` / `pytest-xdist`).
 
 ## Extending
 
@@ -94,14 +82,10 @@ an unknown schema is silently ignored on load).
 
 - Type hints are enforced by review convention (project uses full annotations
   with `from __future__ import annotations`).
-- Thread safety: the proxy runs on its own thread/loop; guard shared
-  mutation behind the `Registry`/`Stats` `RLock`. Endpoint field writes from
-  the checker vs reads from the proxy thread rely on that plus CPython
-  atomic assignment of new lists.
-- Errors on the forwarding path that can still fail over are raised as
-  `_UpstreamFailed`; after the client has bytes, stream errors are logged
-  and the stream is terminated cleanly.
-- When adding a route, add a corresponding test in `tests/test_proxy.py`.
+- Thread safety: guard shared mutation behind the `Registry`/`Stats` `RLock`;
+  never mutate an `Endpoint` from two coroutines simultaneously without care.
+- Errors in background/streaming paths are logged, not raised to the caller.
+- When adding a route, add a corresponding assertion to `test_proxy.py`.
 
 ## Health-checking your change
 

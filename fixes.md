@@ -71,10 +71,6 @@ the next work.
   Streaming is fully preserved; this only isolates the network I/O loop.
 - One `aiohttp.ClientSession` (proxy) and one `httpx.AsyncClient` (checker) are
   reused for the process lifetime and closed on shutdown.
-- **Self-healing checker.** A degraded endpoint (down or failed probe) is
-  re-probed on a short backoff (`down_retry_s`, default 5s) instead of waiting
-  out the full `check_interval_s`, so a host that briefly fails recovers to UP
-  on its own as soon as it is reachable again — no manual `r` required.
 - `Registry.save()` writes `*.tmp` then `os.replace` (atomic), then `chmod
   600` since `config.json` holds API keys in plaintext.
 
@@ -84,18 +80,6 @@ the next work.
   They do not conflict with ↑/↓ selection.
 - Settings tabs still only populate **General** (Proxy / Checker tabs are an
   optional later item, deliberately not added).
-- **Add/edit probe immediately.** Adding (`n`) or editing (`e`) an endpoint now
-  triggers an immediate `_check` of the affected endpoint(s)
-  (`_probe_endpoints`), the same probe the `r` key runs, instead of depending
-  only on the endpoint's background task being scheduled from the
-  modal-dismiss callback. A new/re-pointed host is never left in "checking…"
-  until a manual `r`.
-- **Persistence regression guard.** `tests/test_app.py` now verifies
-  (a) a runtime-added endpoint is probed automatically without `r`, and
-  (b) an endpoint added through the modal persists across a simulated restart
-  (a fresh `Registry` at the same config path still contains it). Persistence
-  itself already uses an atomic `*.tmp` + `os.replace` write; no code change
-  was needed, the tests lock the behaviour in.
 
 ## Tests — DONE
 
@@ -113,14 +97,11 @@ the next work.
 
 ## Docs / dead code — DONE
 
-- README install path is this repo (`llmodem-dev`); runtime config remains
-  `~/quantenland.ai/llmodem/config.json`. Python example is 3.12,
-  `requires-python >=3.11`.
-- `LOG_PATH`, `_CONTENT_TYPES`, `NGINX_DEFAULT` deleted.
-- `ARCHITECTURE.md` documents the dedicated proxy thread/loop, request-only
-  model rewrite, fallback chain, and remaining limitations (fallback host
-  pick, `sock_read=120`, swapped-as-running).
-- `API.md` / `MODULES.md` / `DEVELOPMENT.md` match that process model.
+- README install path + Python-version drift corrected (`>=3.11`).
+- `LOG_PATH` (endpoints.py), `_CONTENT_TYPES` (proxy.py), `NGINX_DEFAULT`
+  (checker.py) deleted.
+- `ARCHITECTURE.md` / `MODULES.md` / `API.md` updated to reflect the new
+  load-aware, failover router and the removal of `fallback_policy`.
 
 ---
 
