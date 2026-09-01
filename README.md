@@ -40,6 +40,10 @@ it.
   triggers a check of that endpoint right away — the same probe the `r` key
   runs — so a new or re-pointed host is never left in "checking…" state,
   whether or not its background loop has been scheduled yet.
+- **Self-recovery (no `r` needed)**: a degraded endpoint (down, or a probe
+  that failed) is re-checked on a short backoff (default 5s, per-endpoint
+  `down_retry_s`) instead of waiting out the full 30s check interval, so it
+  returns to UP on its own as soon as the host is reachable again.
 - **TUI (Textual)**: coloured status table, add/remove/rename endpoints,
   move endpoints up/down the priority order, pick the default model, live
   stats + access log.
@@ -76,6 +80,25 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -H 'content-type: application/json' \
   -d '{"model":"deepseek-v4-flash-0731","messages":[{"role":"user","content":"hi"}]}'
 ```
+
+## Stopping & restarting
+
+llmodem is a **single foreground process** — the Textual TUI and the proxy run
+in one process, and quitting the TUI (`q` → `y`, or `Ctrl+C`) stops the proxy
+listener on `127.0.0.1:8000` too. There is **no separate daemon** to stop or
+reconnect to.
+
+- **Stop cleanly:** in the TUI press `q`, then `y` (confirm).
+- **Stop a backgrounded / detached instance:** it is still just a process, so
+  free the proxy port and kill it:
+  ```
+  lsof -ti:8000 | xargs kill      # frees the proxy port
+  pkill -f "python -m llmodem"
+  ```
+- **Restart / re-point clients:** run `./run.sh` again. Your endpoints and
+  settings are persisted in `config.json`, and clients just point at
+  `http://127.0.0.1:8000/v1` again. There is no running service to reconnect
+  to — you always start a fresh instance.
 
 ## Keys (TUI)
 

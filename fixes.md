@@ -71,6 +71,10 @@ the next work.
   Streaming is fully preserved; this only isolates the network I/O loop.
 - One `aiohttp.ClientSession` (proxy) and one `httpx.AsyncClient` (checker) are
   reused for the process lifetime and closed on shutdown.
+- **Self-healing checker.** A degraded endpoint (down or failed probe) is
+  re-probed on a short backoff (`down_retry_s`, default 5s) instead of waiting
+  out the full `check_interval_s`, so a host that briefly fails recovers to UP
+  on its own as soon as it is reachable again — no manual `r` required.
 - `Registry.save()` writes `*.tmp` then `os.replace` (atomic), then `chmod
   600` since `config.json` holds API keys in plaintext.
 

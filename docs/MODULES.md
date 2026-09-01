@@ -167,8 +167,11 @@ registry. Reuses a **single** `httpx.AsyncClient` for the process lifetime
 - `on_endpoints_changed()` — reconciles running tasks with the current registry
   (call after add/remove/toggle).
 - `stop()` — cancels all tasks and closes the shared client.
-- `_loop(ep)` — per-endpoint loop: calls `_check`, fires `_emit`, sleeps
-  `check_interval_s`.
+- `_loop(ep)` — per-endpoint loop: calls `_check`, fires `_emit`. After a
+  **healthy** probe it sleeps `check_interval_s`; after a **degraded** probe
+  (down / unresolved) it sleeps `down_retry_s` (`DEFAULT_DOWN_RETRY_S` = 5s,
+  configurable per endpoint via `ep.extra["down_retry_s"]`) instead, so the
+  endpoint re-probes promptly and self-recovers to UP without a manual `r`.
 - `_check(ep)` — performs one probe:
   - `GET {base}/models` with Bearer auth if an API key is set (10s timeout).
   - **On 200**: sets `online=True`, latency, clears `last_error`, records model
