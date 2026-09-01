@@ -78,6 +78,10 @@ class Proxy:
         # caller's loop (the Textual TUI loop in app.py). See start().
         self._thread: Optional[threading.Thread] = None
         self._srv_loop: Optional[asyncio.AbstractEventLoop] = None
+        # Set to a human message when the listener could not be bound (e.g. the
+        # port is already in use by another llmodem instance). Non-fatal: the
+        # TUI management plane keeps running so endpoints/models still render.
+        self.bind_error: Optional[str] = None
         self._setup_routes()
 
     def _setup_routes(self) -> None:
@@ -124,7 +128,17 @@ class Proxy:
                 try:
                     srv_loop.run_until_complete(_bring_up())
                 except Exception as e:  # noqa: BLE001 - startup failure
-                    caller_loop.call_soon_threadsafe(started.set_exception, e)
+                    # Non-fatal: keep the management TUI alive so the endpoint /
+                    # model windows still render. A failed bind usually means
+                    # another llmodem instance is already serving on this port.
+                    self.bind_error = f"{e}"
+                    log.error(
+                        "proxy failed to bind http://%s:%s: %s — another llmodem "
+                        "instance may already be running on this port; the TUI "
+                        "management window continues. Stop the other instance to "
+                        "serve through this one.",
+                        self.host, self.port, e)
+                    caller_loop.call_soon_threadsafe(started.set_result, None)
                     return
                 caller_loop.call_soon_threadsafe(started.set_result, None)
                 srv_loop.run_forever()
@@ -314,13 +328,15 @@ class Proxy:
             stream = bool(payload.get("stream"))
 
         decision = self._resolve(requested_model)
+        client_ip = _client_ip(request)
         return await self._run(decision, request, action, requested_model,
-                               payload, is_form, stream, body_bytes)
+                               payload, is_form, stream, body_bytes,
+                               client_ip=client_ip)
 
     async def _run(self, decision: RouteDecision, request: web.Request,
                    action: str, requested_model: Optional[str],
                    payload: Optional[dict], is_form: bool, stream: bool,
-                   body_bytes: bytes,
+                   body_bytes: bytes, *, client_ip: str = "-",
                    _exclude: Optional[set[str]] = None) -> web.StreamResponse:
         """Execute a resolved decision: short-circuit or forward (with failover).
 
@@ -332,7 +348,7 @@ class Proxy:
             status, code, err_type = _error_shape(decision.outcome)
             self._record(requested_model, decision.serve_model, action,
                          decision.endpoint.name if decision.endpoint else "(llmodem)",
-                         status, 0.0, decision.note,
+                         status, 0.0, decision.note, client_ip=client_ip,
                          prompt=self._prompt_preview(payload))
             return web.json_response({
                 "error": {"message": f"llmodem: {decision.note}", "type": err_type,
@@ -362,7 +378,7 @@ class Proxy:
             try:
                 return await self._forward(request, cand, action, serve_model,
                                            requested_model, body_bytes, note,
-                                           prompt=prompt)
+                                           client_ip=client_ip, prompt=prompt)
             except _UpstreamFailed:
                 continue
 
@@ -381,7 +397,7 @@ class Proxy:
                                            runtime_note, excl)
             return await self._run(unav, request, action, requested_model,
                                    payload, is_form, stream, body_bytes,
-                                   _exclude=excl)
+                                   client_ip=client_ip, _exclude=excl)
         # A fallback-model forward failed at runtime (the direct path had no
         # candidates; this was a fallback). Advance down the model chain —
         # exclude what already failed so we serve the next reachable model
@@ -396,7 +412,8 @@ class Proxy:
             fail_note = (note or "upstream forward failed") + \
                         f"; no further reachable model (tried {len(excl)})"
             self._record(requested_model, failed_model or serve_model, action,
-                         "(llmodem)", 502, 0.0, fail_note, prompt=prompt)
+                         "(llmodem)", 502, 0.0, fail_note, client_ip=client_ip,
+                         prompt=prompt)
             return web.json_response({
                 "error": {"message": f"llmodem: {fail_note}",
                           "type": "proxy_error", "code": "proxy_error"},
@@ -405,11 +422,11 @@ class Proxy:
                             "fallback")
         return await self._run(nxt, request, action, requested_model,
                                payload, is_form, stream, body_bytes,
-                               _exclude=excl)
+                               client_ip=client_ip, _exclude=excl)
 
     async def _forward(self, request: web.Request, ep: Endpoint, action: str,
                        serve_model: str, requested_model: Optional[str],
-                       body_bytes: bytes, note: str,
+                       body_bytes: bytes, note: str, *, client_ip: str = "-",
                        prompt: str = "") -> web.StreamResponse:
         """Forward to a single upstream. Raises `_UpstreamFailed` on 5xx /
         timeout / transport error so the caller can fail over; returns a
@@ -434,13 +451,13 @@ class Proxy:
                     raw = (await up.read()).decode("utf-8", "replace")
                     self._record(requested_model, serve_model, action, ep.name,
                                  up.status, time.time() - start, note,
-                                 prompt=prompt)
+                                 client_ip=client_ip, prompt=prompt)
                     raise _UpstreamFailed()
                 if up.status != 200:
                     raw = (await up.read()).decode("utf-8", "replace")
                     self._record(requested_model, serve_model, action, ep.name,
                                  up.status, time.time() - start, note,
-                                 prompt=prompt)
+                                 client_ip=client_ip, prompt=prompt)
                     try:
                         return web.json_response(status=up.status, body=raw.encode("utf-8"))
                     except Exception:
@@ -476,7 +493,8 @@ class Proxy:
                             # committed -> fail over to a healthy host.
                             self._record(requested_model, serve_model, action,
                                          ep.name, 0, time.time() - start,
-                                         f"stream error: {e}", prompt=prompt)
+                                         f"stream error: {e}", client_ip=client_ip,
+                                         prompt=prompt)
                             raise _UpstreamFailed() from e
                         # Already committed to the client: deliver a
                         # well-formed terminated stream instead of a dangling
@@ -487,8 +505,8 @@ class Proxy:
                                      up.status, time.time() - start,
                                      f"stream error: {e}"
                                      + ("" if saw_terminal else "; TRUNCATED"),
-                                     prompt=prompt, reply="".join(parts),
-                                     usage=usage_detected)
+                                     client_ip=client_ip, prompt=prompt,
+                                     reply="".join(parts), usage=usage_detected)
                         return resp
                     if not prepared:
                         # Upstream ended without emitting a single SSE byte
@@ -496,22 +514,23 @@ class Proxy:
                         self._record(requested_model, serve_model, action, ep.name,
                                      0, time.time() - start,
                                      "upstream returned empty stream (no SSE data)",
-                                     prompt=prompt)
+                                     client_ip=client_ip, prompt=prompt)
                         raise _UpstreamFailed()
                     await self._finish_stream(resp, serve_model, saw_terminal)
                     trunc_note = note if saw_terminal else (
                         note + "; TRUNCATED: stream ended without finish_reason")
                     self._record(requested_model, serve_model, action, ep.name,
                                  up.status, time.time() - start, trunc_note,
-                                 prompt=prompt, reply="".join(parts),
-                                 usage=usage_detected)
+                                 client_ip=client_ip, prompt=prompt,
+                                 reply="".join(parts), usage=usage_detected)
                     return resp
                 raw = await up.read()
                 ct = up.headers.get("content-type", "application/json")
                 reply, usage = self._extract_reply(action, raw)
                 self._record(requested_model, serve_model, action, ep.name,
                              up.status, time.time() - start, note,
-                             prompt=prompt, reply=reply, usage=usage)
+                             client_ip=client_ip, prompt=prompt, reply=reply,
+                             usage=usage)
                 return web.Response(status=200, body=raw,
                                     headers={"Content-Type": ct})
         except _UpstreamFailed:
@@ -519,7 +538,7 @@ class Proxy:
         except Exception as e:  # noqa: BLE001 — timeout / transport → failover
             self._record(requested_model, serve_model, action, ep.name, 0,
                          time.time() - start, f"forward error: {e}",
-                         prompt=prompt)
+                         client_ip=client_ip, prompt=prompt)
             raise _UpstreamFailed() from e
 
     async def _finish_stream(self, resp: web.StreamResponse, serve_model: str,
@@ -596,14 +615,14 @@ class Proxy:
         return sse_buf, saw_terminal
 
     def _record(self, requested: Optional[str], served: str, action: str,
-                ep_name: str, status: int, duration: float, note: str,
-                prompt: str = "", reply: str = "",
+                ep_name: str, status: int, duration: float, note: str, *,
+                client_ip: str = "-", prompt: str = "", reply: str = "",
                 usage: Optional[dict] = None) -> None:
         usage = usage or {}
         self.stats.record(AccessRecord(
             ts=time.time(), endpoint_name=ep_name, requested_model=requested or "",
             served_model=served, action=action, status=status,
-            duration_ms=duration * 1000.0, note=note,
+            duration_ms=duration * 1000.0, source_ip=client_ip, note=note,
             tokens_in=int(usage.get("prompt_tokens", 0) or 0),
             tokens_out=int(usage.get("completion_tokens", 0) or 0),
             prompt=prompt, reply=reply, usage_raw=usage,
@@ -665,6 +684,14 @@ def _upstream_target(ep: Endpoint, action: str, request: web.Request) -> str:
         path = f"{base}/{action}"
     qs = request.query_string
     return f"{path}?{qs}" if qs else path
+
+
+def _client_ip(request: web.Request) -> str:
+    """Best-effort client address for the access log."""
+    peer = request.transport.get_extra_info("peername") if request.transport else None
+    if peer:
+        return str(peer[0])
+    return request.remote or "-"
 
 
 def _error_shape(outcome: str) -> tuple[int, str, str]:
