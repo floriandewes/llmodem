@@ -749,7 +749,7 @@ class LlmodemApp(App):
         self._log_shown = 0
         self._endpoints_cols = ["name", "status", "lat", "models", "caps", "load"]
         self._models_cols = ["model", "endpoints", "caps", "sel"]
-        self._access_cols = ["source (ip)", "requested (model)", "served (model)"]
+        self._access_cols = ["source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
         # can look up the exact record for the selected row.
