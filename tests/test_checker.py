@@ -123,3 +123,43 @@ def test_r_probes_via_checker(tmp_path):
             assert "model-from-mock" in ep.models
             await checker.stop()
     _run(go())
+
+
+def test_degraded_endpoint_is_retried_on_short_backoff(tmp_path):
+    """A degraded (down/unresolved) endpoint must be re-probed on the short
+    degraded backoff, NOT after the full check_interval_s.
+
+    Regression: an endpoint whose probe failed stayed unrecovered for the whole
+    `check_interval_s` (30s) unless the user pressed `r`. The loop now retries a
+    non-healthy endpoint after `down_retry_s` (default 5s), so it self-recovers
+    as soon as the host is reachable again.
+    """
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        ep = reg.add("dead", "http://127.0.0.1:1/v1")
+        ep.extra["check_interval_s"] = 30.0  # long interval; must NOT gate retry
+
+        checker = Checker(reg)
+        calls: list[float] = []
+
+        async def fake_check(e):  # always reports the endpoint down
+            calls.append(time.time())
+            e.online = False
+            e.last_error = "down"
+        checker._check = fake_check  # type: ignore[method-assign]
+
+        task = asyncio.create_task(checker._loop(ep))
+        await asyncio.sleep(5.5)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+        # With interval=30s the OLD loop would probe exactly once here. The
+        # degraded backoff (~5s) must give us at least a second probe.
+        assert len(calls) >= 2, f"degraded endpoint not retried promptly: {calls}"
+        gap = calls[1] - calls[0]
+        assert 3.0 <= gap <= 10.0, f"unexpected degraded backoff gap: {gap:.2f}s"
+        await checker.stop()
+    _run(go())

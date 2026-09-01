@@ -106,6 +106,11 @@ affected endpoint(s) when one is **added** or **edited** (`_probe_endpoints`),
 so a new/re-pointed host is never left showing "checking…" while it waits for
 its background task to be scheduled.
 
+A per-endpoint loop sleeps the full `check_interval_s` after a **healthy**
+probe, but retries a **degraded** endpoint (down / probe failed) on a short
+backoff (`down_retry_s`, default 5s) instead — so a host that briefly fails
+self-recovers to UP as soon as it is reachable again, without a manual `r`.
+
 ### 4.3 Configuration persistence
 
 `Registry.load()` / `Registry.save()` read and write `config.json`

@@ -44,7 +44,9 @@ The `test_app.py` suite asserts the add path **probes a runtime-added endpoint
 immediately** (it must leave "checking…" without pressing `r`) and that an
 endpoint added through the modal **persists across a simulated restart** (a
 fresh `Registry` at the same config path still contains it). Keep these green
-when touching the add/edit or config-save flows.
+when touching the add/edit or config-save flows. `test_checker.py` also asserts
+a **degraded endpoint is re-probed on the short backoff** (`down_retry_s`),
+not the full check interval, so it self-recovers without a manual `r`.
 
 Tests use Random-allocated ports and per-test temp configs, so they do not
 clash and need no shared scratch files.
