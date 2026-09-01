@@ -655,6 +655,7 @@ def test_configured_endpoints_show_on_startup_even_if_proxy_bind_fails(tmp_path)
                 assert et.row_count == 2, et.row_count
                 assert app.proxy.bind_error
                 assert "NOT serving" in (app.sub_title or "")
+                assert app.title == "llmodem — NOT SERVING"
         _run(go())
     finally:
         blocker.close()

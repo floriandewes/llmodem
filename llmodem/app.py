@@ -804,23 +804,22 @@ class LlmodemApp(App):
         self._log_widget = self.query_one("#log-widget", Log)
         self._log_widget.clear()
         self._log_shown = 0
-        self.checker.on_update = self._refresh_all
+        self.checker.on_update = self._schedule_refresh
         self._refresh_task = self.set_interval(2.0, self._refresh_all)
         # Paint configured endpoints immediately — do not wait for proxy bind or
         # the first checker probe (a failed bind used to abort on_mount before
         # this ran, leaving the tables empty on startup).
         self._refresh_all()
         await self.proxy.start()
-        proxy_err = getattr(self.proxy, "bind_error", None)
+        proxy_err = await self._verify_proxy()
         await self.checker.start()
         self._refresh_all()
         self._update_sub_title(proxy_err)
         if proxy_err:
             self.notify(
-                f"proxy could not bind {self.reg.proxy_host}:{self.reg.proxy_port} "
-                f"({proxy_err}). Another llmodem instance is probably still running. "
-                "The endpoint/model windows still work here.",
-                severity="warning", timeout=10)
+                f"Proxy NOT listening on {self.reg.proxy_host}:{self.reg.proxy_port} "
+                f"({proxy_err}). Stop any other llmodem (or free that port) and restart.",
+                severity="error", timeout=15)
         self._probe_all_endpoints()
 
     async def on_unmount(self) -> None:
@@ -871,8 +870,33 @@ class LlmodemApp(App):
         host = resolve_display_host(self.reg.proxy_host)
         base = f"proxy http://{host}:{self.reg.proxy_port}/v1"
         if proxy_err:
-            base += " (NOT serving — port busy)"
+            base += " (NOT serving — port busy or health check failed)"
+            self.title = "llmodem — NOT SERVING"
+        else:
+            self.title = self.TITLE
         self.sub_title = f"{base}   default_model={self.reg.default_model or '-'}"
+
+    async def _verify_proxy(self) -> Optional[str]:
+        """Confirm the proxy is actually accepting connections after start()."""
+        err = getattr(self.proxy, "bind_error", None)
+        if err:
+            return str(err)
+        if not self.proxy.is_serving:
+            return "proxy thread exited without binding"
+        url = (f"http://{_chat_bind(self.reg.proxy_host)}:"
+               f"{self.reg.proxy_port}/health")
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                r = await client.get(url)
+            if r.status_code != 200:
+                return f"health check returned HTTP {r.status_code}"
+        except Exception as e:  # noqa: BLE001
+            return f"health check failed: {e}"
+        return None
+
+    def _schedule_refresh(self) -> None:
+        """Refresh tables on the app loop (safe from checker callbacks)."""
+        self.call_later(0, self._refresh_all)
 
     def _probe_all_endpoints(self) -> None:
         """Probe every enabled endpoint once (startup + manual refresh)."""
@@ -1098,7 +1122,10 @@ class LlmodemApp(App):
             if m:
                 self.reg.default_model = m
                 self.reg.save()
-                self._update_sub_title(getattr(self.proxy, "bind_error", None))
+                err = getattr(self.proxy, "bind_error", None)
+                if not err and not self.proxy.is_serving:
+                    err = "proxy not running"
+                self._update_sub_title(err)
                 self._refresh_all()
         self.push_screen(ModelSelectModal(self.reg), done)
 
