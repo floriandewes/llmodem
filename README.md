@@ -52,7 +52,7 @@ it.
 ## Install & run
 
 ```bash
-cd ~/quantenland.ai/llmodem
+cd <your llmodem clone>
 uv venv --python 3.12 .venv        # Python >= 3.11 (requires-python >=3.11)
 uv pip install --python .venv/bin/python textual aiohttp httpx pytest
 .venv/bin/python seed_config.py        # optional: seed with known endpoints
@@ -124,9 +124,14 @@ with `y`.
 
 ## Config
 
-`~/quantenland.ai/llmodem/config.json` — edit directly if you prefer. To
-change the proxy port, set `proxy.port`. Point your apps at whatever port you
-configure here.
+Configuration is stored as `config.json` **in the project root** (the directory
+you cloned into) — it is gitignored, so it is never committed and each checkout
+keeps its own settings. To point everything at a different location, export
+`LLMODEM_DIR=/some/other/dir` before starting llmodem; the config is then read
+and written under `$LLMODEM_DIR/config.json`.
+
+You can edit `config.json` directly if you prefer. To change the proxy port,
+set `proxy.port`. Point your apps at whatever port you configure here.
 
 ## Files
 
@@ -140,5 +145,5 @@ llmodem/
     stats.py      access log + request counters
     metrics.py    prometheus /metrics scraper
   seed_config.py  seed config with known endpoints
-  config.json     (generated)
+  config.json     (generated; gitignored, lives in the project root)
 ```

@@ -5,14 +5,14 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from llmodem.endpoints import normalize_url  # noqa: E402
+from llmodem.endpoints import CONFIG_PATH, normalize_url  # noqa: E402
 
 SEED = [
     # (name, raw_url, api_key)
     ("spark-sgta", "10.10.1.101:8000", ""),
     ("gold-qwen", "10.10.1.11:8001", ""),
 ]
-cfg_path = Path.home() / "quantenland.ai" / "llmodem" / "config.json"
+cfg_path = CONFIG_PATH
 cfg_path.parent.mkdir(parents=True, exist_ok=True)
 
 if cfg_path.exists():

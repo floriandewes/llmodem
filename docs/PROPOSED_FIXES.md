@@ -126,8 +126,8 @@ under **served**.
 
 ### P2 — docs drift (after the remaining code changes)
 
-- README install path still says `~/quantenland.ai/llmodem` (this tree is
-  `llmodem-dev`) and Python 3.14 while `requires-python` is `>=3.11`.
+- README install path no longer hardcodes `~/quantenland.ai/llmodem` — it uses
+  `<your clone>`, and `requires-python` is `>=3.11` (not 3.14).
 - `LOG_PATH` is defined and unused. Either log to it or delete it.
 - `_CONTENT_TYPES` in `proxy.py` and `NGINX_DEFAULT` in `checker.py` are
   dead.
@@ -148,8 +148,9 @@ switcher:
 - Capability-confirmed routing (don’t even *offer* vision fallback from a
   name regex).
 - The proxy’s own Prometheus `/metrics`.
-- XDG config dir (`~/.config/llmodem`) — keep
-  `~/quantenland.ai/llmodem/config.json` + `LLMODEM_DIR` for now.
+- XDG config dir (`~/.config/llmodem`) — config currently lives in the project
+  root (no fixed path) and is redirectable via `LLMODEM_DIR`; `~/.config` stays
+  a future option.
 
 ---
 

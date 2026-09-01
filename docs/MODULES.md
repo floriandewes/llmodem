@@ -14,7 +14,7 @@ normalisation, and capability-name heuristics.
 
 | symbol | value | note |
 |---|---|---|
-| `APP_DIR` | `$LLMODEM_DIR` or `~/quantenland.ai/llmodem` | base dir override via env var |
+| `APP_DIR` | `$LLMODEM_DIR` or the project root | base dir override via env var; default = the directory containing the `llmodem/` package (no fixed path) |
 | `CONFIG_PATH` | `APP_DIR/config.json` | |
 | `DEFAULT_PROXY_HOST` | `"127.0.0.1"` | |
 | `DEFAULT_PROXY_PORT` | `8000` | |
@@ -326,9 +326,10 @@ builds a `Registry` (from default `CONFIG_PATH`), and runs `LlmodemApp(reg).run(
 ## `seed_config.py`
 
 One-shot helper that generates an initial `config.json` from a hardcoded
-`SEED` list of known endpoints. Exits 0 without overwriting if the config
-already exists. Not part of the package; run directly:
-`.venv/bin/python seed_config.py`.
+`SEED` list of known endpoints, written to the same location the app uses
+(`CONFIG_PATH` — the project root by default, `$LLMODEM_DIR` if set). Exits 0
+without overwriting if the config already exists. Not part of the package; run
+directly: `.venv/bin/python seed_config.py`.
 
 ---
 

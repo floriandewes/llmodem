@@ -1,6 +1,6 @@
 # llmodem — Architecture
 
-> Technical documentation for the `~/quantenland.ai/llmodem` codebase.
+> Technical documentation for the llmodem codebase.
 > Written from source review. This is a living doc — update it whenever the
 > code changes.
 
@@ -94,8 +94,13 @@ Checker task (per enabled endpoint, every check_interval_s)
 
 ### 4.3 Configuration persistence
 
-`Registry.load()` / `Registry.save()` read and write `config.json`
-(`~/quantenland.ai/llmodem/config.json`). Runtime probe results (`online`,
+`Registry.load()` / `Registry.save()` read and write `config.json`. The config
+dir defaults to the **project root** (the directory containing the `llmodem/`
+package) — no absolute path is baked in, so the repo runs from anywhere on
+disk — and can be redirected with the `LLMODEM_DIR` environment variable
+(`config.json` then lives at `$LLMODEM_DIR/config.json`). Passing a `path`
+argument to the `Registry` constructor overrides the location for that instance.
+Runtime probe results (`online`,
 `latency`, `models`, `capabilities`, `metrics`) are **not** persisted — they are
 recomputed on each startup.
 
