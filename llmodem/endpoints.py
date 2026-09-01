@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import threading
 import uuid
 from pathlib import Path
@@ -18,7 +19,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = Path(os.environ.get("LLMODEM_DIR", _PROJECT_ROOT))
 CONFIG_PATH = APP_DIR / "config.json"
 
-DEFAULT_PROXY_HOST = "127.0.0.1"
+DEFAULT_PROXY_HOST = "0.0.0.0"  # bind all interfaces: reachable from outside
 DEFAULT_PROXY_PORT = 8000
 DEFAULT_CHECK_INTERVAL = 30  # seconds
 
@@ -31,6 +32,35 @@ DEFAULT_UNAVAILABLE_MODEL_POLICY = "fallback"
 # The literal model name a client can send to reach the configured default
 # model ("this default model is accessible via the 'default' model").
 DEFAULT_MODEL_ALIAS = "default"
+
+
+def get_host_ip() -> str:
+    """Return a non-loopback IPv4 of this host (the externally reachable one).
+
+    Used so the TUI can publish the *real* address to connect to even though
+    the proxy binds the catch-all ``0.0.0.0``. The UDP-connect trick picks the
+    address of the default route without sending any packets; it falls back to
+    resolving the hostname, then to loopback if nothing is reachable.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))  # no packet is actually sent
+        ip = s.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    finally:
+        s.close()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None,
+                                       socket.AF_INET):
+            ip = str(info[4][0])
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
 
 
 def _coerce_choice(value: Any, allowed: tuple[str, ...], default: str) -> str:
@@ -54,10 +84,10 @@ def normalize_url(raw: str) -> str:
     """Normalize a user-entered endpoint into http(s)://host[:port]/v1 form.
 
     Examples:
-        "10.10.1.11:8000"       -> "http://10.10.1.11:8000/v1"
-        "10.10.1.11:8000/"      -> "http://10.10.1.11:8000/v1"
-        "http://10.10.1.11:8000/v1" -> unchanged
-        "https://x.ai/v1"       -> unchanged
+        "192.168.1.10:8000"       -> "http://192.168.1.10:8000/v1"
+        "192.168.1.10:8000/"      -> "http://192.168.1.10:8000/v1"
+        "http://192.168.1.10:8000/v1" -> unchanged
+        "https://x.ai/v1"         -> unchanged
     """
     s = (raw or "").strip().rstrip("/")
     if not s:

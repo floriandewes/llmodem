@@ -9,8 +9,8 @@ from llmodem.endpoints import CONFIG_PATH, normalize_url  # noqa: E402
 
 SEED = [
     # (name, raw_url, api_key)
-    ("spark-sgta", "10.10.1.101:8000", ""),
-    ("gold-qwen", "10.10.1.11:8001", ""),
+    # Start empty: add your own endpoints from the TUI (`n`). No machine-specific
+    # LAN addresses are baked in.
 ]
 cfg_path = CONFIG_PATH
 cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -36,7 +36,7 @@ config = {
     "endpoints": endpoints,
     "default_model": "deepseek-v4-flash-0731",
     "unavailable_model_policy": "fallback",
-    "proxy": {"host": "127.0.0.1", "port": 8000},
+    "proxy": {"host": "0.0.0.0", "port": 8000},
 }
 cfg_path.write_text(json.dumps(config, indent=2, ensure_ascii=False))
 print(f"wrote seed config: {cfg_path}")
