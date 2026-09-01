@@ -15,6 +15,28 @@ CONFIG_PATH = APP_DIR / "config.json"
 
 DEFAULT_PROXY_HOST = "127.0.0.1"
 DEFAULT_PROXY_PORT = 8000
+
+
+def resolve_display_host(bind_host: str) -> str:
+    """Human-readable proxy address for the UI.
+
+    When the listener binds ``0.0.0.0`` (all interfaces), show a reachable LAN
+    IP instead of the catch-all literal.
+    """
+    host = (bind_host or DEFAULT_PROXY_HOST).strip()
+    if host not in ("0.0.0.0", "", "::", "[::]"):
+        return host
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        pass
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return DEFAULT_PROXY_HOST
 DEFAULT_CHECK_INTERVAL = 30  # seconds
 
 # What to do when the requested model is not available on any online endpoint

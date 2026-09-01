@@ -408,7 +408,8 @@ def test_inspect_opens_detail_modal(tmp_path):
             app.stats.record(AccessRecord(
                 ts=time.time(), endpoint_name="dummy", requested_model="mod-a",
                 served_model="mod-a", action="chat/completions", status=200,
-                duration_ms=12.3, tokens_in=5, tokens_out=9,
+                duration_ms=12.3, source_ip="10.0.0.5",
+                tokens_in=5, tokens_out=9,
                 note="", prompt="user: hello inspect", reply="this is the answer"))
             app._refresh_all()
             await pilot.pause(0.1)
@@ -437,6 +438,7 @@ def test_inspect_opens_detail_modal(tmp_path):
                 row_texts.append(pt)
             joined = " ".join(row_texts)
             assert "mod-a" in joined
+            assert "10.0.0.5" in joined
             assert "chat/completions" in joined
             await pilot.press("escape")
             await pilot.pause(0.2)
@@ -626,3 +628,40 @@ def test_endpoint_persists_across_restart(tmp_path):
             assert "persist-ep" in names, f"endpoint lost across restart: {names}"
             print(f"endpoint persisted across restart: {names}")
     _run(go())
+
+
+def test_configured_endpoints_show_on_startup_even_if_proxy_bind_fails(tmp_path):
+    """Endpoints from config.json must render even when the proxy port is busy."""
+    import socket
+    from llmodem.app import LlmodemApp
+    from llmodem.endpoints import Registry
+
+    cfg = Path(tmp_path) / "config.json"
+    reg = Registry(path=cfg)
+    reg.proxy_port = free_port()
+    reg.add("ep-a", "http://10.0.0.1:8000/v1")
+    reg.add("ep-b", "http://10.0.0.2:8000/v1")
+
+    blocker = socket.socket()
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("127.0.0.1", reg.proxy_port))
+    blocker.listen(1)
+    try:
+        async def go():
+            app = LlmodemApp(reg)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                et = app.query_one("#endpoints-table")
+                assert et.row_count == 2, et.row_count
+                assert app.proxy.bind_error
+                assert "NOT serving" in (app.sub_title or "")
+        _run(go())
+    finally:
+        blocker.close()
+
+
+def test_resolve_display_host():
+    from llmodem.endpoints import resolve_display_host
+    assert resolve_display_host("127.0.0.1") == "127.0.0.1"
+    assert resolve_display_host("10.1.2.3") == "10.1.2.3"
+    assert resolve_display_host("0.0.0.0") not in ("0.0.0.0", "", "::")
