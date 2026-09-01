@@ -34,12 +34,15 @@ from .stats import Stats, AccessRecord
 
 log = logging.getLogger("llmodem.proxy")
 
-# Outcomes from _resolve. "ok" / "fallback" forward; the rest short-circuit.
-_FORWARD = {"ok", "fallback"}
+# errno values for "address already in use" (macOS/Linux/Windows).
+_ADDR_IN_USE = frozenset({48, 98, 10048})
 
 # Upper bound on forwarding attempts for one request. "One retry, same request
 # body, is enough" — so at most the first candidate plus one failover.
 _MAX_ATTEMPTS = 2
+
+# Outcomes from _resolve. "ok" / "fallback" forward; the rest short-circuit.
+_FORWARD = {"ok", "fallback"}
 
 
 class _UpstreamFailed(Exception):
@@ -84,6 +87,15 @@ class Proxy:
         self.bind_error: Optional[str] = None
         self._setup_routes()
 
+    @property
+    def is_serving(self) -> bool:
+        """True when the HTTP listener thread is up and bound."""
+        return (self.bind_error is None
+                and self._thread is not None
+                and self._thread.is_alive()
+                and self._srv_loop is not None
+                and self._srv_loop.is_running())
+
     def _setup_routes(self) -> None:
         app = self._app
         app.router.add_get("/health", self._health)
@@ -122,9 +134,26 @@ class Proxy:
                         total=900, connect=10, sock_read=120))
                     self._runner = web.AppRunner(self._app)
                     await self._runner.setup()
-                    site = web.TCPSite(self._runner, self.host, self.port)
-                    await site.start()
-                    log.info("proxy listening on http://%s:%s/v1", self.host, self.port)
+                    last_err: Optional[Exception] = None
+                    for attempt in range(3):
+                        try:
+                            site = web.TCPSite(
+                                self._runner, self.host, self.port,
+                                reuse_address=True)
+                            await site.start()
+                            self.bind_error = None
+                            log.info("proxy listening on http://%s:%s/v1",
+                                     self.host, self.port)
+                            return
+                        except OSError as e:
+                            last_err = e
+                            if (attempt < 2
+                                    and getattr(e, "errno", None) in _ADDR_IN_USE):
+                                await asyncio.sleep(1.0 * (attempt + 1))
+                                continue
+                            raise
+                    if last_err is not None:
+                        raise last_err
                 try:
                     srv_loop.run_until_complete(_bring_up())
                 except Exception as e:  # noqa: BLE001 - startup failure
