@@ -533,6 +533,21 @@ def test_tab_advances_one_window_per_press(tmp_path):
             await pilot.press("shift+tab")
             await pilot.pause(0.1)
             assert app.focused is app.query_one("#models-table"), app.focused
+            # Tab cycles back through the three windows only — the debug log at
+            # the bottom must never be focused, and access wraps directly to
+            # endpoints (it does NOT stop on the log widget).
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#access-table"), app.focused
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#endpoints-table"), \
+                f"Tab landed on the debug log: {app.focused}"
+            await pilot.press("shift+tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#access-table"), app.focused
+            # the debug log widget itself is never focusable
+            assert not app.query_one("#log-widget").can_focus
             # no wrapper is ever focused
             wrappers = {"endpoints", "models", "access"}
             assert app.focused.id not in wrappers, app.focused
