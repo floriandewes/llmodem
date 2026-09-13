@@ -621,7 +621,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.2"
+    TITLE = "llmodem v0.1.3"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -749,6 +749,10 @@ class LlmodemApp(App):
         self._setup_table("#models-table", self._models_cols)
         self._setup_table("#access-table", self._access_cols)
         self._log_widget = self.query_one("#log-widget", Log)
+        # The debug log is display-only: keep it out of the focus chain so Tab
+        # / Shift+Tab cycle only through the three real windows (ENDPOINTS,
+        # MODELS, STATS/ACCESS) and never land on the log at the bottom.
+        self._log_widget.can_focus = False
         self._log_widget.clear()
         self._log_shown = 0
         self._refresh_task = self.set_interval(2.0, self._refresh_all)
