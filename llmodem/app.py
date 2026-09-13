@@ -20,20 +20,11 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
 from textual.widgets import (Header, Footer, DataTable, Static, Input, Select,
-                             Label, OptionList, Log, TabbedContent, TabPane,
+                             Label, Log, TabbedContent, TabPane,
                              RadioSet, RadioButton)
 from textual.widgets._footer import FooterKey
 from textual.screen import ModalScreen
 from rich.text import Text
-
-# `Option` is a valid public content item for `OptionList`, but in some
-# Textual versions it is not re-exported from `textual.widgets` — import it
-# from the internal module as a fallback. Do NOT pass `(prompt, value)` tuples
-# to OptionList here: current Textual treats the whole tuple as the prompt.
-try:  # pragma: no cover - import-path fallback
-    from textual.widgets import Option
-except ImportError:  # pragma: no cover - version-dependent
-    from textual.widgets._option_list import Option
 
 from .endpoints import Registry, Endpoint, normalize_url, get_host_ip
 from .stats import Stats, AccessRecord
@@ -242,48 +233,6 @@ class ConfirmModal(ModalScreen[bool]):
 
     def action_no(self) -> None:
         self.dismiss(False)
-
-
-class ModelSelectModal(ModalScreen[Optional[str]]):
-    """Pick the default model from the union of available models."""
-    BINDINGS = [Binding("escape", "cancel", "Cancel")]
-
-    def __init__(self, registry: Registry, **kw) -> None:
-        super().__init__(**kw)
-        self.reg = registry
-
-    def compose(self) -> ComposeResult:
-        options = []
-        all_models = self.reg.all_models()
-        for m in self.reg.ordered_models():
-            eps = all_models.get(m, [])
-            options.append(Option(f"{m}  [dim]({', '.join(eps)})[/dim]", id=m))
-        yield Container(
-            Label("Select default model (or type one)"),
-            Input(placeholder="type a model id to override / filter the list", id="f-model"),
-            OptionList(*options, id="f-models"),
-            Static("[b]Enter[/b] select    [dim]Esc[/dim] cancel", classes="modal-foot"),
-            classes="modal select-modal",
-        )
-
-    def on_mount(self) -> None:
-        ol = self.query_one("#f-models", OptionList)
-        if ol.option_count:
-            ol.highlighted = 0
-        # Default selection is navigation via the arrow keys, so focus the
-        # option list (not the input). Typing a name still works to override.
-        self.set_focus(ol)
-
-    def on_input_submitted(self, ev: Input.Submitted) -> None:
-        v = ev.input.value.strip()
-        if v:
-            self.dismiss(v)
-
-    def on_option_list_option_selected(self, ev) -> None:  # noqa: ANN001
-        self.dismiss(ev.option_id)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
 
 class ChatModal(ModalScreen):
@@ -672,7 +621,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.0 — endpoint switch"
+    TITLE = "llmodem v0.2.0"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -695,7 +644,6 @@ class LlmodemApp(App):
         border: round $accent;
         background: $surface;
     }
-    .select-modal { height: 20; }
     .chat-modal { width: 90%; height: 90%; }
     .chat-model-row { height: 3; align-vertical: middle; }
     .chat-model-label { content-align: left middle; margin-right: 1; }
@@ -748,7 +696,7 @@ class LlmodemApp(App):
         self._log_expanded = True
         self._log_shown = 0
         self._endpoints_cols = ["name", "status", "lat", "models", "load"]
-        self._models_cols = ["model", "endpoints", "sel"]
+        self._models_cols = ["model", "endpoints", "default"]
         self._access_cols = ["source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
@@ -869,8 +817,7 @@ class LlmodemApp(App):
     def _update_subtitle(self) -> None:
         """Refresh the top-bar proxy address and default model."""
         self.sub_title = (
-            f"proxy http://{self._proxy_display_host()}:{self.reg.proxy_port}/v1"
-            f"   default_model={self.reg.default_model or '-'}")
+            f"proxy http://{self._proxy_display_host()}:{self.reg.proxy_port}/v1")
 
     def _refresh_all(self) -> None:
         self._refresh_endpoints()
@@ -1057,13 +1004,21 @@ class LlmodemApp(App):
                                       f"[dim]{ep.base_url}[/dim]"), done)
 
     def action_default_model(self) -> None:
-        def done(m: Optional[str]) -> None:
-            if m:
-                self.reg.default_model = m
-                self.reg.save()
-                self._update_subtitle()
-                self._refresh_all()
-        self.push_screen(ModelSelectModal(self.reg), done)
+        """Set the highlighted model in the MODELS window as the default.
+
+        `m` no longer opens a picker; it promotes the currently highlighted
+        model row to be the default (the starred entry). Nothing happens when
+        no model is highlighted.
+        """
+        m = self._cursor_key(self.query_one("#models-table", DataTable))
+        if not m:
+            self.notify("select a model first", severity="warning")
+            return
+        self.reg.default_model = m
+        self.reg.save()
+        self._update_subtitle()
+        self._refresh_all()
+        self.notify(f"default model set to {m}")
 
     def action_settings(self) -> None:
         def done(res: Optional[dict]) -> None:
