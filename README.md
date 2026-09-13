@@ -49,6 +49,18 @@ it.
 - **URL autocomplete / normalisation**: typing `10.10.1.11:8000` becomes
   `http://10.10.1.11:8000/v1`.
 
+## Versioning
+
+Version numbers follow a strict **patch-increment-only** convention: each
+committed change bumps the **last** component by exactly one, e.g.
+`1.0.4 -> 1.0.5`, `0.1.1 -> 0.1.2`. The major and minor components (the first
+two numbers) are never changed by routine commits. Version is kept in
+`:sync:` at three places — bump all of them together on every commit:
+
+- `pyproject.toml` → `[project] version`
+- `llmodem/__init__.py` → `__version__`
+- `llmodem/app.py` → `LlmodemApp.TITLE`
+
 ## Install & run
 
 ```bash
