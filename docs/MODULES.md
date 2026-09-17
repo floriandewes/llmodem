@@ -78,6 +78,8 @@ CRUD / queries:
 - `model_order` / `move_model(model, delta)` — the user's model ordering, which
   also drives the fallback chain (`model_fallback_chain()` /
   `fallback_model_order()`).
+- `proxy_token` — optional access token for the local listener (persisted as
+  `proxy.token`). Empty means the listener is open.
 
 Each mutating method calls `save()`, so config is persisted on every change.
 
@@ -99,9 +101,15 @@ Implements the OpenAI-compatible proxy over aiohttp.
   creates a **single** long-lived `aiohttp.ClientSession` (15-min total
   timeout, 10s connect, 120s socket-read); `stop()` closes it.
 
+- `_check_token(request)` / `_token_ok(request, token)` — enforce the optional
+  `registry.proxy_token` on `/v1` requests: missing/invalid yields **401**
+  `invalid_api_key`; blank token leaves the listener open. `/health` is not
+  gated.
+
 Handlers:
-- `_health` — returns `{status: ok, uptime_s}`.
-- `_models` — aggregates discovered models across enabled endpoints; for a
+- `_health` — returns `{status: ok, uptime_s}` (never token-gated).
+- `_models` — requires the token when one is set; aggregates discovered models
+  across enabled endpoints; for a
   model id served by multiple hosts it **accumulates** every endpoint name
   into `endpoints: [...]` (and `owned_by` lists them). Injects `default_model`
   and the `"default"` alias when a default model is configured.
@@ -187,7 +195,9 @@ Thread-safe request statistics.
 ### `@dataclass AccessRecord`
 Immutable-ish record of one proxied request: `ts` (epoch float), `endpoint_name`,
 `requested_model`, `served_model`, `action`, `status`, `duration_ms`,
-`tokens_in`/`tokens_out` (default 0), `note`. `as_row()` renders a display row.
+`tokens_in`/`tokens_out` (default 0), `note`, `source_ip` (client address),
+`prompt`/`reply`. `as_row()` renders the ACCESS display row; the inspect modal
+leads with `source_ip`.
 
 ### `@dataclass EndpointStats`
 Per-endpoint aggregates: `requests`, `errors`, `total_duration_ms`,

@@ -346,9 +346,12 @@ class ChatModal(ModalScreen):
         model = self.query_one("#chat-model", Select).value
         if isinstance(model, str) and model:
             payload["model"] = model
+        headers: dict[str, str] = {}
+        if self.reg.proxy_token:
+            headers["Authorization"] = f"Bearer {self.reg.proxy_token}"
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
-                r = await client.post(url, json=payload)
+                r = await client.post(url, json=payload, headers=headers)
             if r.status_code == 200:
                 reply = r.json()["choices"][0]["message"]["content"].strip()
             else:
@@ -441,6 +444,7 @@ class InspectModal(ModalScreen[None]):
         r = self.rec
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.ts))
         rows = [
+            ("Source", r.source_ip or "-"),
             ("When", when),
             ("Endpoint", r.endpoint_name or "-"),
             ("Action", r.action or "-"),
@@ -509,14 +513,17 @@ class SettingsModal(ModalScreen[Optional[dict]]):
                             "HTTP 404: model not found",
                             value=(unav == "error"), id="unav-error"),
                         RadioButton(
-                            "Fall back to the default model (then the next "
-                            "reachable model in order)",
+                            "Fall back to default model (then next in order)",
                             value=(unav == "fallback"), id="unav-fallback"),
                         id="unavailable-policy",
                     )
                     yield Label(
                         "Default model: " + (self.reg.default_model or "(none set)"),
                         classes="settings-hint")
+                    yield Label("Proxy access token (required to use /v1; blank = open)")
+                    yield Input(
+                        self.reg.proxy_token, password=True,
+                        placeholder="proxy token (optional)", id="f-token")
             yield Static(
                 "[b]space[/b] select option    "
                 "[b]Enter[/b] save    [dim]Esc[/dim] cancel",
@@ -537,6 +544,7 @@ class SettingsModal(ModalScreen[Optional[dict]]):
             "unavailable_model_policy": self._pressed(
                 "unavailable-policy", _UNAVAILABLE_FROM_BTN,
                 self.reg.unavailable_model_policy),
+            "proxy_token": self.query_one("#f-token", Input).value.strip(),
         })
 
     def action_cancel(self) -> None:
@@ -621,7 +629,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.3"
+    TITLE = "llmodem v0.1.4"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -1029,9 +1037,11 @@ class LlmodemApp(App):
             if not res:
                 return
             self.reg.unavailable_model_policy = res["unavailable_model_policy"]
+            self.reg.proxy_token = res.get("proxy_token", self.reg.proxy_token)
             self.reg.save()
+            tok = "proxy token set" if self.reg.proxy_token else "proxy token cleared"
             self.notify(
-                f"unavailable model: {self.reg.unavailable_model_policy}")
+                f"unavailable model: {self.reg.unavailable_model_policy}; {tok}")
         self.push_screen(SettingsModal(self.reg), done)
 
     def action_inspect(self) -> None:

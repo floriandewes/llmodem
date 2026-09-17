@@ -205,6 +205,10 @@ class Registry:
         self.model_order: list[str] = []
         self.proxy_host = DEFAULT_PROXY_HOST
         self.proxy_port = DEFAULT_PROXY_PORT
+        # Optional access token for the local proxy listener. When non-empty,
+        # clients must present it (Authorization: Bearer <token>) to use /v1;
+        # empty means the listener is open.
+        self.proxy_token: str = ""
         self.load()
 
     # ---- persistence ----
@@ -225,8 +229,11 @@ class Registry:
                 DEFAULT_UNAVAILABLE_MODEL_POLICY)
             self.model_order = [m for m in data.get("model_order", [])
                                 if isinstance(m, str)]
-            self.proxy_host = data.get("proxy", {}).get("host", DEFAULT_PROXY_HOST)
-            self.proxy_port = int(data.get("proxy", {}).get("port", DEFAULT_PROXY_PORT))
+            proxy = data.get("proxy", {})
+            self.proxy_host = proxy.get("host", DEFAULT_PROXY_HOST)
+            self.proxy_port = int(proxy.get("port", DEFAULT_PROXY_PORT))
+            token = proxy.get("token", "")
+            self.proxy_token = token if isinstance(token, str) else ""
 
     def save(self) -> None:
         with self._lock:
@@ -235,7 +242,8 @@ class Registry:
                 "default_model": self.default_model,
                 "unavailable_model_policy": self.unavailable_model_policy,
                 "model_order": list(self.model_order),
-                "proxy": {"host": self.proxy_host, "port": self.proxy_port},
+                "proxy": {"host": self.proxy_host, "port": self.proxy_port,
+                          "token": self.proxy_token},
             }
             self._path.parent.mkdir(parents=True, exist_ok=True)
             # Write atomically (tmp + os.replace) so a crash mid-save can never
