@@ -144,7 +144,8 @@ switcher:
   currently kills the listener — acceptable while you are sitting in the
   TUI on purpose.
 - Session affinity / prefix-cache stickiness.
-- TLS on the local listener, listener auth, keyring for API keys.
+- TLS on the local listener, keyring for API keys. (A simple listener
+  access token is now implemented — see Settings `s` / `proxy.token`.)
 - Capability-confirmed routing (don’t even *offer* vision fallback from a
   name regex).
 - The proxy’s own Prometheus `/metrics`.

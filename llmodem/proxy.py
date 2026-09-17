@@ -163,11 +163,44 @@ class Proxy:
         self._runner = None
         self._session = None
 
+    # ---- access-token gate ----
+    def _check_token(self, request: web.Request) -> Optional[web.Response]:
+        """Enforce the optional proxy access token on /v1 requests.
+
+        When `registry.proxy_token` is set, every /v1 request must carry it as
+        `Authorization: Bearer <token>` (or `X-Api-Key`); otherwise the
+        listener is open and this is a no-op. `/health` is never gated so
+        monitoring keeps working.
+        """
+        token = self.registry.proxy_token
+        if not token:
+            return None
+        if self._token_ok(request, token):
+            return None
+        return web.json_response({
+            "error": {
+                "message": "llmodem: missing or invalid proxy token",
+                "type": "invalid_request_error",
+                "code": "invalid_api_key",
+            },
+        }, status=401)
+
+    @staticmethod
+    def _token_ok(request: web.Request, token: str) -> bool:
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            if auth[7:].strip() == token:
+                return True
+        return request.headers.get("X-Api-Key", "").strip() == token
+
     # ---- handlers ----
     async def _health(self, request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "uptime_s": int(self.stats.uptime)})
 
     async def _models(self, request: web.Request) -> web.Response:
+        err = self._check_token(request)
+        if err is not None:
+            return err
         # Accumulate endpoint names per model id (no more last-writer-wins).
         agg: dict[str, dict] = {}
         for ep in self.registry.enabled_ordered():
@@ -296,6 +329,9 @@ class Proxy:
         return RouteDecision(ep, serve, note or f"fallback -> {serve}", "fallback")
 
     async def _handle(self, request: web.Request, action: str) -> web.StreamResponse:
+        err = self._check_token(request)
+        if err is not None:
+            return err
         requested_model: Optional[str] = None
         body_bytes = await request.read()
         payload: Optional[dict] = None

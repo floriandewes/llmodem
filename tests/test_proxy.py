@@ -643,3 +643,71 @@ def test_empty_stream_fails_over_to_healthy_host(tmp_path):
                 finally:
                     await proxy.stop()
     _run(go())
+
+
+# ---- proxy access token ---------------------------------------------------
+
+def test_open_listener_when_no_token(tmp_path):
+    """With no token configured the listener stays open (unchanged default)."""
+    async def go():
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
+            assert reg.proxy_token == ""
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"))
+            assert r.status_code == 200, r.text
+    _run(go())
+
+
+def test_token_required_for_v1_requests(tmp_path):
+    """With a token set, /v1 must reject requests lacking/with a wrong token and
+    accept the right one (Authorization: Bearer, and X-Api-Key)."""
+    async def go():
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
+            reg.proxy_token = "s3cret"
+            # no token -> 401
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"))
+            assert r.status_code == 401, r.text
+            assert r.json()["error"]["code"] == "invalid_api_key"
+            # wrong token -> 401
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"),
+                             headers={"Authorization": "Bearer nope"})
+            assert r.status_code == 401, r.text
+            # correct Bearer -> forwarded
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"),
+                             headers={"Authorization": "Bearer s3cret"})
+            assert r.status_code == 200, r.text
+            assert "reply-gold-model-a" in r.json()["choices"][0]["message"]["content"]
+            # correct X-Api-Key -> forwarded too
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"),
+                             headers={"X-Api-Key": "s3cret"})
+            assert r.status_code == 200, r.text
+    _run(go())
+
+
+def test_token_required_for_models_listing(tmp_path):
+    """Connecting to the proxy (/v1/models) also requires the token."""
+    async def go():
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
+            reg.proxy_token = "tok"
+            r = await c.get(base + "/models")
+            assert r.status_code == 401, r.text
+            r = await c.get(base + "/models", headers={"Authorization": "Bearer tok"})
+            assert r.status_code == 200, r.text
+    _run(go())
+
+
+def test_health_is_never_gated_by_token(tmp_path):
+    """Monitoring /health must stay reachable even when a token is set."""
+    async def go():
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
+            reg.proxy_token = "tok"
+            h = (await c.get("http://127.0.0.1:%d/health" % reg.proxy_port)).json()
+            assert h["status"] == "ok"
+    _run(go())
+
+
+def test_token_persisted_in_config(tmp_path):
+    reg = Registry(path=Path(tmp_path) / "c.json")
+    reg.proxy_token = "persist-me"
+    reg.save()
+    reloaded = Registry(path=Path(tmp_path) / "c.json")
+    assert reloaded.proxy_token == "persist-me"

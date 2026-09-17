@@ -409,7 +409,8 @@ def test_inspect_opens_detail_modal(tmp_path):
                 ts=time.time(), endpoint_name="dummy", requested_model="mod-a",
                 served_model="mod-a", action="chat/completions", status=200,
                 duration_ms=12.3, tokens_in=5, tokens_out=9,
-                note="", prompt="user: hello inspect", reply="this is the answer"))
+                note="", source_ip="203.0.113.7",
+                prompt="user: hello inspect", reply="this is the answer"))
             app._refresh_all()
             await pilot.pause(0.1)
             # focus the ACCESS window: Tab twice from ENDPOINTS
@@ -438,9 +439,73 @@ def test_inspect_opens_detail_modal(tmp_path):
             joined = " ".join(row_texts)
             assert "mod-a" in joined
             assert "chat/completions" in joined
+            # the source IP is one of the first fields shown, so the operator
+            # can see where the request came from at a glance
+            assert "203.0.113.7" in joined
+            assert row_texts and row_texts[0].strip().startswith("Source"), \
+                row_texts[:3]
             await pilot.press("escape")
             await pilot.pause(0.2)
             assert type(app.screen).__name__ == "Screen"
+    _run(go())
+
+
+def test_settings_persists_proxy_token(tmp_path):
+    """The Settings window can set the proxy access token, and it is saved."""
+    from llmodem.app import LlmodemApp, SettingsModal
+    from _helpers import free_port
+
+    async def go():
+        cfg = Path(tmp_path) / "config.json"
+        reg = Registry(path=cfg)
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("s")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, SettingsModal)
+            # field starts at the (empty) configured token
+            token_in = app.screen.query_one("#f-token")
+            assert token_in.value == ""
+            token_in.value = "abc123"
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert reg.proxy_token == "abc123"
+            # persisted to disk and survives a reload
+            assert Registry(path=cfg).proxy_token == "abc123"
+            print("settings saved proxy token")
+    _run(go())
+
+
+def test_chat_sends_proxy_token(tmp_path):
+    """When a proxy token is configured, the in-app chat still reaches the
+    proxy because ChatModal presents it."""
+    async def go():
+        upstream, _reg = make_upstream(["model-alpha"], id_tag="mockup")
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            reg.proxy_token = "tk"
+            ep = reg.add("mockup", base + "/v1")
+            ep.online = True
+            ep.models = ["model-alpha"]
+            reg.default_model = "model-alpha"
+
+            app = LlmodemApp(reg)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                await pilot.press("c")
+                await pilot.pause(0.3)
+                app.screen.query_one("#chat-input").value = "hi"
+                await pilot.press("enter")
+                await pilot.pause(1.2)
+                reply = app.screen.history[1][1]
+                assert "reply-mockup-model-alpha" in reply, reply
+                print("chat presented the proxy token:", reply)
     _run(go())
 
 
