@@ -55,7 +55,9 @@ it.
   usage, and routing note, in full (bounded only by the ACCESS window's
   500-record buffer).
 - **URL autocomplete / normalisation**: typing `10.10.1.11:8000` becomes
-  `http://10.10.1.11:8000/v1`.
+  `http://10.10.1.11:8000/v1`. The endpoint name is auto-proposed as
+  **`host:port`** (e.g. `10.10.1.11:8000`), so two servers on the same host but
+  different ports get distinct names; edit the name field to override it.
 
 ## Versioning
 

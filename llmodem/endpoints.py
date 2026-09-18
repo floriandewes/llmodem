@@ -112,6 +112,22 @@ def normalize_url(raw: str) -> str:
     return f"{scheme}://{netloc}/v1"
 
 
+def suggest_name(raw: str) -> str:
+    """Propose an endpoint name from its host *and* port.
+
+    Examples:
+        "192.168.1.10:8000"  -> "192.168.1.10:8000"
+        "http://10.0.0.5/v1" -> "10.0.0.5"
+
+    The port is included whenever the URL specifies one, so two servers on the
+    same host but different ports get distinct names. Raises the same
+    ``ValueError`` as :func:`normalize_url` for an unparseable input.
+    """
+    norm = normalize_url(raw)
+    # netloc is the host[:port] portion between the scheme and the first "/".
+    return norm.split("//", 1)[1].split("/", 1)[0]
+
+
 def detect_capabilities(model_id: str) -> set[str]:
     """Heuristic capability guess from model name. Conservative."""
     caps: set[str] = set()

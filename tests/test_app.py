@@ -450,6 +450,62 @@ def test_inspect_opens_detail_modal(tmp_path):
     _run(go())
 
 
+def test_suggest_name_includes_host_and_port():
+    from llmodem.endpoints import suggest_name
+    assert suggest_name("192.168.1.10:8000") == "192.168.1.10:8000"
+    assert suggest_name("10.10.1.11:8000/v1") == "10.10.1.11:8000"
+    assert suggest_name("http://10.0.0.5/v1") == "10.0.0.5"
+    assert suggest_name("https://x.ai/v1") == "x.ai"
+
+
+def test_add_modal_auto_names_with_host_and_port(tmp_path):
+    """The add-endpoint form proposes `host:port` and keeps the suggestion in
+    sync while the URL is edited; a manual name wins, and a blank name falls
+    back to `host:port` on save."""
+    from llmodem.app import LlmodemApp
+    from _helpers import free_port
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            modal = app.screen
+            # typing host:port auto-proposes host:port
+            modal.query_one("#f-url").value = "192.168.5.9:9000"
+            await pilot.pause(0.2)
+            assert modal.query_one("#f-name").value == "192.168.5.9:9000", \
+                modal.query_one("#f-name").value
+            # still auto: changing the port refreshes the proposal
+            modal.query_one("#f-url").value = "192.168.5.9:9001"
+            await pilot.pause(0.2)
+            assert modal.query_one("#f-name").value == "192.168.5.9:9001"
+            # a manual name sticks
+            modal.query_one("#f-name").value = "my-box"
+            await pilot.pause(0.1)
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert [e.name for e in reg.ordered()] == ["dummy", "my-box"]
+            # next add: clearing the auto name still saves host:port
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            modal = app.screen
+            modal.query_one("#f-url").value = "192.168.7.7:7000"
+            await pilot.pause(0.2)
+            modal.query_one("#f-name").value = ""
+            await pilot.pause(0.1)
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert "192.168.7.7:7000" in [e.name for e in reg.ordered()]
+            print("add modal proposed host:port names")
+    _run(go())
+
+
 def test_settings_persists_proxy_token(tmp_path):
     """The Settings window can set the proxy access token, and it is saved."""
     from llmodem.app import LlmodemApp, SettingsModal

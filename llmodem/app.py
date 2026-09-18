@@ -26,7 +26,7 @@ from textual.widgets._footer import FooterKey
 from textual.screen import ModalScreen
 from rich.text import Text
 
-from .endpoints import Registry, Endpoint, normalize_url, get_host_ip
+from .endpoints import Registry, Endpoint, normalize_url, suggest_name, get_host_ip
 from .stats import Stats, AccessRecord
 from .checker import Checker
 from .proxy import Proxy
@@ -134,6 +134,13 @@ class AddEditModal(ModalScreen[Optional[dict]]):
         self.mode = mode
         self.ep = endpoint
         self._submitted = False
+        # Whether the name field is still an auto-proposed value (host:port)
+        # that may be refreshed as the URL changes, or a manual edit. Only
+        # "add" starts as auto; an existing endpoint keeps its name.
+        self._name_auto = mode == "add"
+        # Last value we auto-proposed, used to tell an auto-fill apart from a
+        # user edit (both arrive as Input.Changed on the name field).
+        self._last_auto: Optional[str] = None
 
     def compose(self) -> ComposeResult:
         title = "Add endpoint" if self.mode == "add" else f"Edit: {self.ep.name}"
@@ -145,7 +152,7 @@ class AddEditModal(ModalScreen[Optional[dict]]):
             Label("URL (e.g. 192.168.1.10:8000 — /v1 added automatically)"),
             Input(url, placeholder="host:port or url", id="f-url"),
             Static("", id="f-preview", classes="preview"),
-            Label("Name (optional; defaults to host)"),
+            Label("Name (optional; defaults to host:port)"),
             Input(name, placeholder="endpoint name", id="f-name"),
             Label("API key (optional)"),
             Input(key, password=True, id="f-key"),
@@ -169,6 +176,11 @@ class AddEditModal(ModalScreen[Optional[dict]]):
     def on_input_changed(self, ev: Input.Changed) -> None:
         if ev.input.id == "f-url":
             self._preview()
+        elif ev.input.id == "f-name":
+            # Stop auto-proposing only for a genuine edit: an auto-fill we made
+            # ourselves arrives as the same message but matches _last_auto.
+            if ev.value != (self._last_auto or ""):
+                self._name_auto = False
 
     def _preview(self) -> None:
         inp = self.query_one("#f-url", Input).value
@@ -177,9 +189,12 @@ class AddEditModal(ModalScreen[Optional[dict]]):
         try:
             norm = normalize_url(inp)
             preview.update(f"[dim]{norm}[/dim]")
-            if self.mode == "add" and not name_inp.value and "//" in norm:
-                host = norm.split("//")[1].split(":")[0]
-                name_inp.value = host
+            # Propose "host:port" while the name is still auto-managed, so a
+            # URL tweak (e.g. changing the port) refreshes the suggestion.
+            if self.mode == "add" and self._name_auto:
+                proposed = suggest_name(norm)
+                self._last_auto = proposed
+                name_inp.value = proposed
         except ValueError as e:
             preview.update(f"[red]{e}[/red]")
 
@@ -197,7 +212,8 @@ class AddEditModal(ModalScreen[Optional[dict]]):
         key = self.query_one("#f-key", Input).value
         scrape = self.query_one("#f-metrics", Select).value
         self._submitted = True
-        self.dismiss({"url": url, "name": name or url.split("//")[1].split(":")[0],
+        proposed = name or suggest_name(url)
+        self.dismiss({"url": url, "name": proposed,
                       "api_key": key, "scrape_metrics": bool(scrape)})
 
     def action_cancel(self) -> None:
@@ -634,7 +650,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.5"
+    TITLE = "llmodem v0.1.6"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }

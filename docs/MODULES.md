@@ -23,6 +23,12 @@ normalisation, and capability-name heuristics.
 
 ### Functions
 
+#### `suggest_name(raw: str) -> str`
+Proposes an endpoint name from its **host and port**, e.g. `192.168.1.10:8000`
+(just the host when no port is given). Used by the add form so two servers on
+the same host but different ports get distinct names. Raises `ValueError` for
+unparseable input (same as `normalize_url`).
+
 #### `normalize_url(raw: str) -> str`
 Normalises user-entered text into `scheme://host[:port]/v1` form:
 - strips whitespace and trailing `/`
