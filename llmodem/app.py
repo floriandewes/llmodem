@@ -538,6 +538,7 @@ class SettingsModal(ModalScreen[Optional[dict]]):
                     yield Label(
                         "Default model: " + (self.reg.default_model or "(none set)"),
                         classes="settings-hint")
+                with TabPane("Security", id="security"):
                     yield Label("Require a token to connect to the proxy")
                     yield Switch(value=self.reg.proxy_token_required,
                                  id="f-require-token")
@@ -652,7 +653,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.7"
+    TITLE = "llmodem v0.1.8"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }

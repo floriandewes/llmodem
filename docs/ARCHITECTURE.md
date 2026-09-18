@@ -155,8 +155,11 @@ indices to `0..n-1` before writing, so order is always contiguous.
 - API keys are stored **in plaintext** in `config.json` (the file is `chmod
   600` on save). The local listener (`0.0.0.0:8000` in the shipped config) is
   open on all interfaces — anyone on the network can reach the proxy and, in
-  turn, the configured backends. No authentication is required of local
-  clients.
+  turn, the configured backends. Authentication is optional: the **Security**
+  tab in Settings (`s`) has an on/off switch plus a token; when enabled, every
+  `/v1` request must send `Authorization: Bearer <token>` (or `X-Api-Key`),
+  else it gets **401**. When disabled (or no token set) the listener is open.
+  `/health` is never gated.
 - Only a fixed subset of upstream headers are forwarded (`content-type`,
   `accept`, `authorization`, and any `x-*` headers) — other headers are not
   passed through.
