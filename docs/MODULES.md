@@ -79,7 +79,11 @@ CRUD / queries:
   also drives the fallback chain (`model_fallback_chain()` /
   `fallback_model_order()`).
 - `proxy_token` — optional access token for the local listener (persisted as
-  `proxy.token`). Empty means the listener is open.
+  `proxy.token`).
+- `proxy_token_required` — on/off switch (persisted as `proxy.require_token`)
+  deciding whether the token is enforced. When the key is absent in an old
+  config, it defaults to `bool(proxy_token)` so previously-tokenised setups
+  keep enforcing.
 
 Each mutating method calls `save()`, so config is persisted on every change.
 
@@ -101,10 +105,11 @@ Implements the OpenAI-compatible proxy over aiohttp.
   creates a **single** long-lived `aiohttp.ClientSession` (15-min total
   timeout, 10s connect, 120s socket-read); `stop()` closes it.
 
-- `_check_token(request)` / `_token_ok(request, token)` — enforce the optional
-  `registry.proxy_token` on `/v1` requests: missing/invalid yields **401**
-  `invalid_api_key`; blank token leaves the listener open. `/health` is not
-  gated.
+- `_check_token(request)` / `_token_ok(request, token)` — enforce the token on
+  `/v1` requests when `registry.proxy_token_required` is on: missing/invalid
+  yields **401** `invalid_api_key`, and it fails closed if the switch is on but
+  no token is set. Switch off (or blank) leaves the listener open. `/health` is
+  not gated.
 
 Handlers:
 - `_health` — returns `{status: ok, uptime_s}` (never token-gated).

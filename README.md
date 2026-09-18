@@ -24,11 +24,14 @@ it.
   fallback onto the **default model** (then the next model in your model
   order). Down endpoints never receive traffic.
   See `docs/PROPOSED_FIXES.md`.
-- **Proxy access token**: in Settings (`s`) you can set an optional token for
-  the local listener. When set, every `/v1` request must present it as
-  `Authorization: Bearer <token>` (or `X-Api-Key`); otherwise `/v1` returns
-  **401** `invalid_api_key`. Leave it blank for an open listener. `/health` is
-  never gated, and the in-app chat window sends the token automatically.
+- **Proxy access token**: in Settings (`s`) there is a **switch** that turns
+  token enforcement on/off, plus a field to store the token. Switch **on** →
+  every `/v1` request must present the token as `Authorization: Bearer
+  <token>` (or `X-Api-Key`), else `/v1` returns **401** `invalid_api_key`
+  (fails closed if no token is set). Switch **off** → the listener is open and
+  any stored token is ignored; the token is kept so you can re-enable it
+  later. `/health` is never gated, and the in-app chat window sends the token
+  automatically.
 - **Fallback chain**: the fallback resolution is fixed and not separately
   toggleable — it always targets the **default model** first, and if *that* is
   unreachable, walks the other currently-reachable models in **your model
@@ -147,8 +150,10 @@ keeps its own settings. To point everything at a different location, export
 and written under `$LLMODEM_DIR/config.json`.
 
 You can edit `config.json` directly if you prefer. To change the proxy port,
-set `proxy.port`; to require a token on the listener, set `proxy.token` (blank
-or absent = open). Point your apps at whatever port you configure here.
+set `proxy.port`; to store a token set `proxy.token`, and `proxy.require_token`
+is the on/off switch (`true` enforces it, `false`/absent leaves the listener
+open unless a legacy token is present). Point your apps at whatever port you
+configure here.
 
 ## Files
 

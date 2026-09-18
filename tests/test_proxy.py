@@ -657,12 +657,40 @@ def test_open_listener_when_no_token(tmp_path):
     _run(go())
 
 
-def test_token_required_for_v1_requests(tmp_path):
-    """With a token set, /v1 must reject requests lacking/with a wrong token and
-    accept the right one (Authorization: Bearer, and X-Api-Key)."""
+def test_token_not_required_keeps_listener_open(tmp_path):
+    """A stored token with the require-switch OFF must NOT be enforced, so the
+    listener stays open (the token can be saved for later use)."""
     async def go():
         async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
             reg.proxy_token = "s3cret"
+            reg.proxy_token_required = False
+            # no token presented, yet the request is served
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"))
+            assert r.status_code == 200, r.text
+            r = await c.get(base + "/models")
+            assert r.status_code == 200, r.text
+    _run(go())
+
+
+def test_token_required_without_token_rejects_all(tmp_path):
+    """Requiring a token while none is configured must fail closed."""
+    async def go():
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
+            reg.proxy_token_required = True
+            reg.proxy_token = ""
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"))
+            assert r.status_code == 401, r.text
+            assert r.json()["error"]["code"] == "invalid_api_key"
+    _run(go())
+
+
+def test_token_required_for_v1_requests(tmp_path):
+    """With the switch ON and a token set, /v1 must reject requests lacking/with
+    a wrong token and accept the right one (Authorization: Bearer, X-Api-Key)."""
+    async def go():
+        async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
+            reg.proxy_token = "s3cret"
+            reg.proxy_token_required = True
             # no token -> 401
             r = await c.post(base + "/chat/completions", json=_chat("model-a"))
             assert r.status_code == 401, r.text
@@ -688,6 +716,7 @@ def test_token_required_for_models_listing(tmp_path):
     async def go():
         async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
             reg.proxy_token = "tok"
+            reg.proxy_token_required = True
             r = await c.get(base + "/models")
             assert r.status_code == 401, r.text
             r = await c.get(base + "/models", headers={"Authorization": "Bearer tok"})
@@ -700,14 +729,36 @@ def test_health_is_never_gated_by_token(tmp_path):
     async def go():
         async with _scenario(tmp_path, {"gold": {"models": ["model-a"]}}) as (c, base, reg, regs):
             reg.proxy_token = "tok"
+            reg.proxy_token_required = True
             h = (await c.get("http://127.0.0.1:%d/health" % reg.proxy_port)).json()
             assert h["status"] == "ok"
     _run(go())
 
 
-def test_token_persisted_in_config(tmp_path):
+def test_token_and_switch_persisted_in_config(tmp_path):
     reg = Registry(path=Path(tmp_path) / "c.json")
     reg.proxy_token = "persist-me"
+    reg.proxy_token_required = True
     reg.save()
     reloaded = Registry(path=Path(tmp_path) / "c.json")
     assert reloaded.proxy_token == "persist-me"
+    assert reloaded.proxy_token_required is True
+
+
+def test_legacy_config_with_token_defaults_to_required(tmp_path):
+    """An old config that has a token but no switch must keep enforcing it
+    (backwards compatible)."""
+    cfg = Path(tmp_path) / "c.json"
+    cfg.write_text(json.dumps({"proxy": {"host": "1.2.3.4", "port": 8000,
+                                          "token": "old"}}))
+    reg = Registry(path=cfg)
+    assert reg.proxy_token == "old"
+    assert reg.proxy_token_required is True
+
+
+def test_config_without_token_defaults_to_open(tmp_path):
+    cfg = Path(tmp_path) / "c.json"
+    cfg.write_text(json.dumps({"proxy": {"host": "1.2.3.4", "port": 8000}}))
+    reg = Registry(path=cfg)
+    assert reg.proxy_token == ""
+    assert reg.proxy_token_required is False

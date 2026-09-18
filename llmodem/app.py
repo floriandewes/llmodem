@@ -21,7 +21,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, ScrollableContainer, Container
 from textual.widgets import (Header, Footer, DataTable, Static, Input, Select,
                              Label, Log, TabbedContent, TabPane,
-                             RadioSet, RadioButton)
+                             RadioSet, RadioButton, Switch)
 from textual.widgets._footer import FooterKey
 from textual.screen import ModalScreen
 from rich.text import Text
@@ -520,7 +520,10 @@ class SettingsModal(ModalScreen[Optional[dict]]):
                     yield Label(
                         "Default model: " + (self.reg.default_model or "(none set)"),
                         classes="settings-hint")
-                    yield Label("Proxy access token (required to use /v1; blank = open)")
+                    yield Label("Require a token to connect to the proxy")
+                    yield Switch(value=self.reg.proxy_token_required,
+                                 id="f-require-token")
+                    yield Label("Proxy access token")
                     yield Input(
                         self.reg.proxy_token, password=True,
                         placeholder="proxy token (optional)", id="f-token")
@@ -545,6 +548,8 @@ class SettingsModal(ModalScreen[Optional[dict]]):
                 "unavailable-policy", _UNAVAILABLE_FROM_BTN,
                 self.reg.unavailable_model_policy),
             "proxy_token": self.query_one("#f-token", Input).value.strip(),
+            "proxy_token_required": bool(
+                self.query_one("#f-require-token", Switch).value),
         })
 
     def action_cancel(self) -> None:
@@ -629,7 +634,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.4"
+    TITLE = "llmodem v0.1.5"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -1038,8 +1043,13 @@ class LlmodemApp(App):
                 return
             self.reg.unavailable_model_policy = res["unavailable_model_policy"]
             self.reg.proxy_token = res.get("proxy_token", self.reg.proxy_token)
+            self.reg.proxy_token_required = res.get(
+                "proxy_token_required", self.reg.proxy_token_required)
             self.reg.save()
-            tok = "proxy token set" if self.reg.proxy_token else "proxy token cleared"
+            if self.reg.proxy_token_required:
+                tok = "token required"
+            else:
+                tok = "token not required (listener open)"
             self.notify(
                 f"unavailable model: {self.reg.unavailable_model_policy}; {tok}")
         self.push_screen(SettingsModal(self.reg), done)
