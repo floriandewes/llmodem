@@ -183,36 +183,49 @@ def test_endpoints_window_focused_with_address_column(tmp_path):
     _run(go())
 
 
-def test_all_popups_have_same_size(tmp_path):
-    """Every pop-up window shares one size so they don't jump around."""
+def test_all_popups_have_same_size_and_centered(tmp_path):
+    """Every pop-up window shares one size (80% of the screen) so they don't
+    jump around, and each is centred horizontally and vertically."""
     from llmodem.app import LlmodemApp
     from _helpers import free_port
 
     async def go():
+        screen_w, screen_h = 140, 40
+        exp_w, exp_h = int(screen_w * 0.8), int(screen_h * 0.8)
         reg = Registry(path=Path(tmp_path) / "config.json")
         reg.proxy_host = "127.0.0.1"
         reg.proxy_port = free_port()
         reg.add("dummy", "http://127.0.0.1:1/v1")
         app = LlmodemApp(reg)
-        async with app.run_test(size=(140, 40)) as pilot:
+
+        def measure(key: str, sizes: dict, centers: dict) -> None:
+            m = app.screen.query_one(".modal")
+            sizes[key] = (m.outer_size.width, m.outer_size.height)
+            # content-region centre == screen centre when perfectly centred
+            centers[key] = (m.region.x + m.region.width / 2,
+                            m.region.y + m.region.height / 2)
+
+        async with app.run_test(size=(screen_w, screen_h)) as pilot:
             await pilot.pause(0.3)
             sizes: dict[str, tuple[int, int]] = {}
+            centers: dict[str, tuple[float, float]] = {}
             for key in ("n", "s", "h", "c"):
                 await pilot.press(key)
                 await pilot.pause(0.25)
-                m = app.screen.query_one(".modal")
-                sizes[key] = (m.outer_size.width, m.outer_size.height)
+                measure(key, sizes, centers)
                 await pilot.press("escape")
                 await pilot.pause(0.2)
             # confirm popup is a modal too
             await pilot.press("q")
             await pilot.pause(0.25)
-            m = app.screen.query_one(".modal")
-            sizes["q"] = (m.outer_size.width, m.outer_size.height)
+            measure("q", sizes, centers)
             await pilot.press("escape")
             await pilot.pause(0.2)
-            assert set(sizes.values()) == {(82, 32)}, sizes
-            print("all popups share size (82, 32):", sizes)
+            assert set(sizes.values()) == {(exp_w, exp_h)}, sizes
+            for key, (cx, cy) in centers.items():
+                assert abs(cx - screen_w / 2) <= 1, (key, cx)
+                assert abs(cy - screen_h / 2) <= 1, (key, cy)
+            print("all popups are 80% and centred:", sizes, centers)
     _run(go())
 
 

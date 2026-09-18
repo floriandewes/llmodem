@@ -263,7 +263,7 @@ Textual TUI — the foreground control surface. See ARCHITECTURE for component
 roles; this is the largest file (~460 loc).
 
 ### Modal screens
-All modals use the shared `.modal` size (82×32).
+All modals use the shared `.modal` size (80% of the screen) and are centred.
 
 - `AddEditModal(registry, mode, endpoint=None)` → `Optional[dict] | None`.
   Add/edit form: URL input with **live normalisation preview** (auto-fills the
@@ -327,8 +327,9 @@ All modals use the shared `.modal` size (82×32).
   (source/requested/served). Refreshed every 2s via `set_interval(2.0, ...)`.
 - On startup the ENDPOINTS window is explicitly focused so the initial
   selection is deterministic.
-- All modal screens share one size (width 82, height 32) so pop-ups do not
-  jump around; the shared size lives on the `.modal` CSS class.
+- All modal screens share one size — **80% of the screen, centred
+  horizontally and vertically** — so pop-ups do not jump around; the shared
+  size lives on the `.modal` CSS class (`ModalScreen { align: center middle; }`).
 - A collapsible **debug log** panel pinned to the bottom of the screen. It is a
   `Log` widget fed from a bounded in-memory buffer that a
   `TuiLogHandler` (a `logging.Handler`) writes captured application log records
