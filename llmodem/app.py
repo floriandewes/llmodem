@@ -653,7 +653,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.8"
+    TITLE = "llmodem v0.1.9"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -670,10 +670,12 @@ class LlmodemApp(App):
     .log-bar { height: 1; }
     .log-hint { color: $text-muted; padding: 0 1; }
     #log-panel.collapsed { display: none; }
-    /* One shared size for every pop-up window so they all match. */
+    /* One shared size for every pop-up window so they all match: 80% of the
+       screen, centred both horizontally and vertically. */
+    ModalScreen { align: center middle; }
     .modal {
-        width: 82;
-        height: 32;
+        width: 80%;
+        height: 80%;
         padding: 1 2;
         border: round $accent;
         background: $surface;
