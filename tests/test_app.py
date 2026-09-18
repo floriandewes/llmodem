@@ -596,6 +596,35 @@ def test_settings_persists_proxy_token(tmp_path):
     _run(go())
 
 
+def test_settings_security_tab_holds_token_widgets(tmp_path):
+    """The token field and its on/off switch live on a dedicated Security tab,
+    not on the General tab."""
+    from llmodem.app import LlmodemApp, SettingsModal
+    from textual.widgets import TabPane
+    from _helpers import free_port
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("s")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, SettingsModal)
+            security = app.screen.query_one("#security", TabPane)
+            general = app.screen.query_one("#general", TabPane)
+            assert len(security.query("#f-token")) == 1
+            assert len(security.query("#f-require-token")) == 1
+            # token widgets were moved *out* of General
+            assert len(general.query("#f-token")) == 0
+            assert len(general.query("#f-require-token")) == 0
+            print("token widgets live on the Security tab")
+    _run(go())
+
+
 def test_settings_token_switch_toggles_enforcement(tmp_path):
     """The Settings switch turns token enforcement on/off; the stored token is
     kept either way so it can be re-enabled later."""

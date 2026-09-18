@@ -24,8 +24,9 @@ it.
   fallback onto the **default model** (then the next model in your model
   order). Down endpoints never receive traffic.
   See `docs/PROPOSED_FIXES.md`.
-- **Proxy access token**: in Settings (`s`) there is a **switch** that turns
-  token enforcement on/off, plus a field to store the token. Switch **on** →
+- **Proxy access token**: the **Security** tab in Settings (`s`) has a
+  **switch** that turns token enforcement on/off, plus a field to store the
+  token. Switch **on** →
   every `/v1` request must present the token as `Authorization: Bearer
   <token>` (or `X-Api-Key`), else `/v1` returns **401** `invalid_api_key`
   (fails closed if no token is set). Switch **off** → the listener is open and
