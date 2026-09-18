@@ -296,7 +296,9 @@ class ChatModal(ModalScreen):
                 Label("Model: ", classes="chat-model-label"),
                 Select(
                     self._model_options(),
-                    value=self._model,
+                    # No model configured -> use the blank sentinel; passing
+                    # None raises InvalidSelectValueError in Textual.
+                    value=self._model if self._model else Select.NULL,
                     allow_blank=True,
                     prompt="model",
                     id="chat-model",
@@ -650,7 +652,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.6"
+    TITLE = "llmodem v0.1.7"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -667,27 +669,24 @@ class LlmodemApp(App):
     .log-bar { height: 1; }
     .log-hint { color: $text-muted; padding: 0 1; }
     #log-panel.collapsed { display: none; }
+    /* One shared size for every pop-up window so they all match. */
     .modal {
-        width: 64;
+        width: 82;
+        height: 32;
         padding: 1 2;
         border: round $accent;
         background: $surface;
     }
-    .chat-modal { width: 90%; height: 90%; }
     .chat-model-row { height: 3; align-vertical: middle; }
     .chat-model-label { content-align: left middle; margin-right: 1; }
     .chat-modal #chat-model { max-width: 60; }
-    .settings-modal { width: 82; height: 32; }
-    .help-modal { width: 82; height: 28; }
     .help-body { color: $text; }
-    .inspect-modal { width: 90%; height: 90%; }
     #inspect-body { height: 1fr; }
     .inspect-label { margin-top: 1; color: #9aa; }
     .inspect-content { width: 100%; color: $text; }
     #settings-tabs { height: 1fr; }
     #chat-log { height: 1fr; border: round #3a3a3a; }
     .modal-title { text-style: bold; margin-bottom: 1; }
-    .confirm { width: 52; }
     .modal-btn { margin: 1 1 0 0; }
     .modal-foot { height: 1; margin-top: 1; color: $text-muted; }
     .preview { height: 1; color: $text-muted; }
@@ -724,7 +723,7 @@ class LlmodemApp(App):
         self._refresh_task = None
         self._log_expanded = True
         self._log_shown = 0
-        self._endpoints_cols = ["name", "status", "lat", "models", "load"]
+        self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
         self._models_cols = ["model", "endpoints", "default"]
         self._access_cols = ["source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
@@ -777,6 +776,9 @@ class LlmodemApp(App):
         self._setup_table("#endpoints-table", self._endpoints_cols)
         self._setup_table("#models-table", self._models_cols)
         self._setup_table("#access-table", self._access_cols)
+        # Open on the ENDPOINTS window so startup selection is deterministic
+        # (the first window the user expects to interact with).
+        self.query_one("#endpoints-table", DataTable).focus()
         self._log_widget = self.query_one("#log-widget", Log)
         # The debug log is display-only: keep it out of the focus chain so Tab
         # / Shift+Tab cycle only through the three real windows (ENDPOINTS,
@@ -891,6 +893,7 @@ class LlmodemApp(App):
         for ep in self.reg.ordered():
             rows.append([
                 Text(f"{ep.name}", style="bold"),
+                Text(suggest_name(ep.base_url)),
                 self._status_text(ep),
                 Text(f"{ep.latency_ms:.0f}ms" if ep.latency_ms is not None else "—",
                      style="dim"),
