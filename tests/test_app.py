@@ -480,6 +480,50 @@ def test_settings_persists_proxy_token(tmp_path):
     _run(go())
 
 
+def test_settings_token_switch_toggles_enforcement(tmp_path):
+    """The Settings switch turns token enforcement on/off; the stored token is
+    kept either way so it can be re-enabled later."""
+    from llmodem.app import LlmodemApp, SettingsModal
+    from textual.widgets import Switch
+    from _helpers import free_port
+
+    async def go():
+        cfg = Path(tmp_path) / "config.json"
+        reg = Registry(path=cfg)
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("s")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, SettingsModal)
+            switch = app.screen.query_one("#f-require-token", Switch)
+            # off by default (listener open)
+            assert switch.value is False
+            app.screen.query_one("#f-token").value = "abc"
+            switch.value = True
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert reg.proxy_token_required is True
+            assert reg.proxy_token == "abc"
+            # reopen: switch reflects the saved state; turn enforcement off but
+            # keep the token stored
+            await pilot.press("s")
+            await pilot.pause(0.3)
+            switch = app.screen.query_one("#f-require-token", Switch)
+            assert switch.value is True
+            switch.value = False
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert reg.proxy_token_required is False
+            assert reg.proxy_token == "abc"
+            assert Registry(path=cfg).proxy_token_required is False
+            print("settings token switch toggled")
+    _run(go())
+
+
 def test_chat_sends_proxy_token(tmp_path):
     """When a proxy token is configured, the in-app chat still reaches the
     proxy because ChatModal presents it."""
@@ -490,6 +534,7 @@ def test_chat_sends_proxy_token(tmp_path):
             reg.proxy_host = "127.0.0.1"
             reg.proxy_port = free_port()
             reg.proxy_token = "tk"
+            reg.proxy_token_required = True
             ep = reg.add("mockup", base + "/v1")
             ep.online = True
             ep.models = ["model-alpha"]

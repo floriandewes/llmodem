@@ -167,15 +167,17 @@ class Proxy:
     def _check_token(self, request: web.Request) -> Optional[web.Response]:
         """Enforce the optional proxy access token on /v1 requests.
 
-        When `registry.proxy_token` is set, every /v1 request must carry it as
-        `Authorization: Bearer <token>` (or `X-Api-Key`); otherwise the
-        listener is open and this is a no-op. `/health` is never gated so
-        monitoring keeps working.
+        Enforcement is governed by the `proxy_token_required` switch: when it
+        is off the listener is open (a stored token is ignored); when it is on
+        every /v1 request must carry the token as `Authorization: Bearer
+        <token>` (or `X-Api-Key`). If the switch is on but no token is set, all
+        /v1 requests are refused until one is configured. `/health` is never
+        gated so monitoring keeps working.
         """
-        token = self.registry.proxy_token
-        if not token:
+        if not self.registry.proxy_token_required:
             return None
-        if self._token_ok(request, token):
+        token = self.registry.proxy_token
+        if token and self._token_ok(request, token):
             return None
         return web.json_response({
             "error": {

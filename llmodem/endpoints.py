@@ -205,10 +205,12 @@ class Registry:
         self.model_order: list[str] = []
         self.proxy_host = DEFAULT_PROXY_HOST
         self.proxy_port = DEFAULT_PROXY_PORT
-        # Optional access token for the local proxy listener. When non-empty,
-        # clients must present it (Authorization: Bearer <token>) to use /v1;
-        # empty means the listener is open.
+        # Optional access token for the local proxy listener, plus the switch
+        # that decides whether it is enforced. When `proxy_token_required` is
+        # True, clients must present the token (Authorization: Bearer <token>)
+        # to use /v1; when False the listener is open even if a token is stored.
         self.proxy_token: str = ""
+        self.proxy_token_required: bool = False
         self.load()
 
     # ---- persistence ----
@@ -234,6 +236,11 @@ class Registry:
             self.proxy_port = int(proxy.get("port", DEFAULT_PROXY_PORT))
             token = proxy.get("token", "")
             self.proxy_token = token if isinstance(token, str) else ""
+            # Legacy configs had no switch: a configured token implied
+            # enforcement, so default to that when the key is absent.
+            req = proxy.get("require_token")
+            self.proxy_token_required = (
+                bool(req) if req is not None else bool(self.proxy_token))
 
     def save(self) -> None:
         with self._lock:
@@ -243,7 +250,8 @@ class Registry:
                 "unavailable_model_policy": self.unavailable_model_policy,
                 "model_order": list(self.model_order),
                 "proxy": {"host": self.proxy_host, "port": self.proxy_port,
-                          "token": self.proxy_token},
+                          "token": self.proxy_token,
+                          "require_token": self.proxy_token_required},
             }
             self._path.parent.mkdir(parents=True, exist_ok=True)
             # Write atomically (tmp + os.replace) so a crash mid-save can never
