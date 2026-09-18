@@ -156,6 +156,66 @@ def test_tui_smoke_and_r_probes_and_chat(tmp_path):
     _run(go())
 
 
+def test_endpoints_window_focused_with_address_column(tmp_path):
+    """At startup the ENDPOINTS window is focused, it has an address column
+    showing host:port, and the address cell holds the endpoint's host:port."""
+    from llmodem.app import LlmodemApp
+    from _helpers import free_port
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            # startup selection is the ENDPOINTS window
+            assert app.focused is app.query_one("#endpoints-table"), app.focused
+            tbl = app.query_one("#endpoints-table")
+            cols = [c.label.plain if hasattr(c.label, "plain") else str(c.label)
+                    for c in tbl.ordered_columns]
+            assert any("ADDRESS" in c for c in cols), cols
+            cells = [c.plain if hasattr(c, "plain") else str(c)
+                     for c in tbl.get_row_at(0)]
+            assert "127.0.0.1:1" in " ".join(cells), cells
+            print("endpoints window focused, address column present:", cols)
+    _run(go())
+
+
+def test_all_popups_have_same_size(tmp_path):
+    """Every pop-up window shares one size so they don't jump around."""
+    from llmodem.app import LlmodemApp
+    from _helpers import free_port
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            sizes: dict[str, tuple[int, int]] = {}
+            for key in ("n", "s", "h", "c"):
+                await pilot.press(key)
+                await pilot.pause(0.25)
+                m = app.screen.query_one(".modal")
+                sizes[key] = (m.outer_size.width, m.outer_size.height)
+                await pilot.press("escape")
+                await pilot.pause(0.2)
+            # confirm popup is a modal too
+            await pilot.press("q")
+            await pilot.pause(0.25)
+            m = app.screen.query_one(".modal")
+            sizes["q"] = (m.outer_size.width, m.outer_size.height)
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            assert set(sizes.values()) == {(82, 32)}, sizes
+            print("all popups share size (82, 32):", sizes)
+    _run(go())
+
+
 def test_reorder_keys_are_bound(tmp_path):
     """The + / - reorder keys must be bound without stealing plain up/down."""
     from llmodem.app import LlmodemApp

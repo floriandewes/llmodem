@@ -42,9 +42,11 @@ it.
   available models, guesses capabilities (vision / embedding / image / audio
   from model names), and scrapes Prometheus `/metrics` where available
   (vLLM tokens/s, queue length, running requests, GPU utilisation).
-- **TUI (Textual)**: coloured status table, add/remove/rename endpoints,
-  move endpoints up/down the priority order, pick the default model, live
-  stats + access log.
+- **TUI (Textual)**: coloured status table with an **address** column
+  (`host:port`) next to each endpoint name, add/remove/rename endpoints, move
+  endpoints up/down the priority order, pick the default model, live stats +
+  access log. The ENDPOINTS window is selected on startup, and every pop-up
+  shares one size so the layout stays stable.
 - **In-TUI debug log**: application log/error output is captured into a
   collapsible window at the bottom of the screen (`l` to collapse/expand)
   instead of printing over the top of the terminal — so it no longer corrupts

@@ -263,6 +263,8 @@ Textual TUI — the foreground control surface. See ARCHITECTURE for component
 roles; this is the largest file (~460 loc).
 
 ### Modal screens
+All modals use the shared `.modal` size (82×32).
+
 - `AddEditModal(registry, mode, endpoint=None)` → `Optional[dict] | None`.
   Add/edit form: URL input with **live normalisation preview** (auto-fills the
   name field from host for `add` mode), name, API key (masked), Prometheus
@@ -320,9 +322,13 @@ roles; this is the largest file (~460 loc).
 - The ENDPOINTS table is an `EndpointTable` (a `DataTable` subclass) whose
   priority `enter` binding opens the edit popup for the selected row, because a
   plain `DataTable` consumes Enter for cursor selection and never bubbles it.
-- Three tables: endpoints (name/status/lat/models/caps/load),
-  models (model/endpoints/caps/sel), access (time/ep/requested/served/action/
-  st/dur/note). Refreshed every 2s via `set_interval(2.0, ...)`.
+- Three tables: endpoints (name/address/status/lat/models/load — `address`
+  shows `host:port`), models (model/endpoints/sel), access
+  (source/requested/served). Refreshed every 2s via `set_interval(2.0, ...)`.
+- On startup the ENDPOINTS window is explicitly focused so the initial
+  selection is deterministic.
+- All modal screens share one size (width 82, height 32) so pop-ups do not
+  jump around; the shared size lives on the `.modal` CSS class.
 - A collapsible **debug log** panel pinned to the bottom of the screen. It is a
   `Log` widget fed from a bounded in-memory buffer that a
   `TuiLogHandler` (a `logging.Handler`) writes captured application log records
