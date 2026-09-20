@@ -102,8 +102,22 @@ Image generation, routed identically.
 
 ## POST /v1/audio/transcriptions  ·  POST /v1/audio/speech
 
-Audio transcription / speech synthesis. Supported in routing (form/multipart
-bodies are passed through without JSON rewriting).
+Whisper speech-to-text / speech synthesis, routed as a first-class **audio**
+service.
+
+- `POST /v1/audio/transcriptions` is `multipart/form-data`. The `model` form
+  field names the whisper checkpoint and is used for routing exactly like a
+  JSON `model` field — so `model=whisper-1` reaches the endpoint serving
+  `whisper-1`, not the default chat model. The uploaded audio is passed through
+  verbatim; if routing falls back to a different audio model, the form's
+  `model` field is rewritten to the model actually chosen.
+- `POST /v1/audio/speech` is JSON and routes on its `model` field.
+- Audio routing is capability-aware: an audio request never falls back onto a
+  text (chat) model, and a text request never falls back onto an audio model,
+  even if the user's model order would otherwise put it first. If the requested
+  whisper model is unavailable and no audio-capable fallback exists, the
+  request gets `404 model_not_found` rather than being replayed against a chat
+  endpoint.
 
 ---
 

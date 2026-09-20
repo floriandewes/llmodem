@@ -123,3 +123,23 @@ def test_r_probes_via_checker(tmp_path):
             assert "model-from-mock" in ep.models
             await checker.stop()
     _run(go())
+
+
+def test_check_detects_whisper_audio_capability(tmp_path):
+    """A whisper checkpoint must be discovered as an `audio` (STT) model so the
+    proxy can route speech-to-text requests to it."""
+    async def go():
+        app, _ = make_upstream(
+            ["whisper-1", "Systran/faster-whisper-large-v3", "chat-model"])
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        ep = reg.add("mock", "http://127.0.0.1:1/v1")
+        async with serve(app) as (base, _runner):
+            ep.base_url = base + "/v1"
+            checker = Checker(reg)
+            await checker._check(ep)
+            assert ep.online is True, ep.last_error
+            assert ep.capabilities.get("audio") == [
+                "whisper-1", "Systran/faster-whisper-large-v3"], ep.capabilities
+            assert "chat-model" not in ep.capabilities.get("audio", [])
+            await checker.stop()
+    _run(go())

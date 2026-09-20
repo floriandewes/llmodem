@@ -820,3 +820,40 @@ def test_tab_advances_one_window_per_press(tmp_path):
             wrappers = {"endpoints", "models", "access"}
             assert app.focused.id not in wrappers, app.focused
     _run(go())
+
+
+def test_models_window_shows_audio_service_for_whisper(tmp_path):
+    """The MODELS window labels a whisper checkpoint as the `audio` service, so
+    speech-to-text is visible as a first-class service alongside chat."""
+    from llmodem.app import LlmodemApp
+
+    async def go():
+        upstream, _reg = make_upstream(["whisper-1", "chat-model"], id_tag="w")
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            ep = reg.add("mockup", base + "/v1")
+            ep.online = None
+            ep.models = []
+            app = LlmodemApp(reg)
+            async with app.run_test(size=(140, 40)) as pilot:
+                # let the checker discover models + capability heuristics
+                mt = app.query_one("#models-table")
+                idx = None
+                for _ in range(100):
+                    await pilot.pause(0.2)
+                    try:
+                        idx = mt.get_row_index("whisper-1")
+                        break
+                    except Exception:  # not discovered yet
+                        continue
+                assert idx is not None, "whisper-1 never appeared in MODELS"
+                cols = [c.label.plain if hasattr(c.label, "plain") else str(c.label)
+                        for c in mt.ordered_columns]
+                assert any("SERVICE" in c for c in cols), cols
+                cells = [c.plain if hasattr(c, "plain") else str(c)
+                         for c in mt.get_row_at(idx)]
+                assert "audio" in " ".join(cells), cells
+                print("MODELS window shows whisper as audio service:", cells)
+    _run(go())

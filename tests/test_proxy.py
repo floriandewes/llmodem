@@ -16,9 +16,9 @@ from aiohttp import web
 
 from _helpers import make_upstream, serve, free_port
 
-from llmodem.endpoints import Registry
+from llmodem.endpoints import Registry, detect_capabilities
 from llmodem.stats import Stats
-from llmodem.proxy import Proxy
+from llmodem.proxy import Proxy, form_field, replace_form_field
 
 
 @asynccontextmanager
@@ -48,6 +48,11 @@ async def _scenario(tmp_path, endpoints: dict, *,
             registers[name] = register
             ep.online = True
             ep.models = list(model_ids)  # as the checker would discover
+            caps: dict[str, list[str]] = {}
+            for m in model_ids:
+                for c in detect_capabilities(m):
+                    caps.setdefault(c, []).append(m)
+            ep.capabilities = caps
             if load is not None:
                 q, r = load
                 ep.metrics = {"metrics": {"queue": float(q), "running": float(r)}, "ok": True}
@@ -762,3 +767,160 @@ def test_config_without_token_defaults_to_open(tmp_path):
     reg = Registry(path=cfg)
     assert reg.proxy_token == ""
     assert reg.proxy_token_required is False
+
+
+# ---- whisper speech-to-text (audio transcription) --------------------------
+# Audio transcription is the one OpenAI service whose body is multipart/form,
+# naming the whisper checkpoint in a `model` field. These tests lock in that a
+# whisper request routes to the whisper endpoint, never to the default chat
+# model, and that service capability is respected in both directions.
+
+def _transcribe_kwargs(model=None):
+    """httpx kwargs for a multipart transcription request (with optional model)."""
+    kw = {"files": {"file": ("clip.mp3", b"RIFFxxxx", "audio/mpeg")}}
+    if model is not None:
+        kw["data"] = {"model": model}
+    return kw
+
+
+def test_audio_transcription_routes_by_multipart_model(tmp_path):
+    """A multipart transcription naming a whisper model goes to the endpoint
+    serving that model, even when a chat endpoint is present and online."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["whisper-1"], "transcribe": True},
+            "chat": {"models": ["chat-model"]},
+        }, default_model="chat-model") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("whisper-1"))
+            assert r.status_code == 200, r.text
+            assert r.json()["text"] == "transcript-whisper-whisper-1"
+            assert regs["whisper"]["last_form"]["model"] == "whisper-1"
+            assert regs["chat"]["n"] == 0, "audio must not hit the chat endpoint"
+    _run(go())
+
+
+def test_audio_without_model_routes_to_audio_capable_endpoint(tmp_path):
+    """When the transcription body omits `model`, route by capability: pick
+    the whisper endpoint, not the configured default chat model."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["whisper-1"], "transcribe": True},
+            "chat": {"models": ["chat-model"]},
+        }, default_model="chat-model") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs())
+            assert r.status_code == 200, r.text
+            assert r.json()["text"] == "transcript-whisper-whisper-1"
+            # the chosen model is written into the multipart form for upstream
+            assert regs["whisper"]["last_form"]["model"] == "whisper-1"
+            assert regs["chat"]["n"] == 0
+    _run(go())
+
+
+def test_audio_request_does_not_fall_back_to_chat_model(tmp_path):
+    """A transcription for an unavailable whisper model must NOT be replayed
+    against a text model under the fallback policy — that would 404 upstream.
+    It surfaces a model_not_found instead."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "chat": {"models": ["chat-model"]},
+        }, default_model="chat-model", unavailable_model_policy="fallback") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("whisper-missing"))
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
+            assert regs["chat"]["n"] == 0
+    _run(go())
+
+
+def test_chat_request_does_not_fall_back_to_whisper_model(tmp_path):
+    """Text fallback must skip audio-capable models even if the user's model
+    order puts a whisper checkpoint first."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["whisper-1"], "transcribe": True},
+            "chat": {"models": ["model-a"]},
+        }) as (c, base, reg, regs):
+            reg.model_order = ["whisper-1", "model-a"]
+            r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
+            j = r.json()
+            assert r.status_code == 200, r.text
+            assert j["model"] == "model-a", j
+            assert "reply-chat-model-a" in j["choices"][0]["message"]["content"]
+            assert regs["whisper"]["n"] == 0, "chat must not land on whisper"
+    _run(go())
+
+
+def test_audio_fallback_rewrites_form_model(tmp_path):
+    """Falling back from an unavailable whisper model to a reachable one must
+    rewrite the multipart `model` field so upstream is asked for what we chose."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["whisper-new"], "transcribe": True},
+        }, unavailable_model_policy="fallback") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("whisper-missing"))
+            assert r.status_code == 200, r.text
+            assert r.json()["text"] == "transcript-whisper-whisper-new"
+            assert regs["whisper"]["last_form"]["model"] == "whisper-new"
+    _run(go())
+
+
+def test_form_helpers_urlencoded_roundtrip():
+    body = b"model=whisper-old&temperature=0"
+    assert form_field(body, "application/x-www-form-urlencoded", "model") == "whisper-old"
+    out = replace_form_field(body, "application/x-www-form-urlencoded",
+                             "model", "whisper-new")
+    assert form_field(out, "application/x-www-form-urlencoded", "model") == "whisper-new"
+    assert b"temperature=0" in out
+
+
+def test_form_helpers_multipart_roundtrip():
+    boundary = "BOUND"
+    body = (
+        b"--BOUND\r\n"
+        b'Content-Disposition: form-data; name="model"\r\n\r\n'
+        b"whisper-old\r\n"
+        b"--BOUND\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="a.mp3"\r\n'
+        b"Content-Type: audio/mpeg\r\n\r\n"
+        b"\x00\x01RIFFbinary\r\n"
+        b"--BOUND--\r\n"
+    )
+    ct = 'multipart/form-data; boundary="BOUND"'
+    assert form_field(body, ct, "model") == "whisper-old"
+    out = replace_form_field(body, ct, "model", "whisper-new")
+    assert form_field(out, ct, "model") == "whisper-new"
+    # the binary file payload is untouched
+    assert b"\x00\x01RIFFbinary" in out
+    # boundary is still "BOUND"
+    assert out.count(b"--BOUND") == 3
+
+
+def test_model_capabilities_union(tmp_path):
+    reg = Registry(path=Path(tmp_path) / "c.json")
+    ep = reg.add("w", "http://127.0.0.1:1/v1")
+    ep.online = True
+    ep.models = ["whisper-1", "bge-m3"]
+    ep.capabilities = {"audio": ["whisper-1"], "embedding": ["bge-m3"]}
+    assert reg.model_capabilities("whisper-1") == {"audio"}
+    assert reg.model_capabilities("bge-m3") == {"embedding"}
+    assert reg.model_capabilities("unknown") == set()
+
+
+def test_audio_default_alias_uses_audio_service_not_default_chat_model(tmp_path):
+    """`model=default` on an audio request must resolve to an audio-capable
+    model, not the configured (chat) default model."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["whisper-1"], "transcribe": True},
+            "chat": {"models": ["chat-model"]},
+        }, default_model="chat-model") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("default"))
+            assert r.status_code == 200, r.text
+            assert r.json()["text"] == "transcript-whisper-whisper-1"
+            assert regs["whisper"]["last_form"]["model"] == "whisper-1"
+            assert regs["chat"]["n"] == 0
+    _run(go())

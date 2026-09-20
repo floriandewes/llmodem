@@ -382,6 +382,24 @@ class Registry:
     def find_online_endpoints_with_model(self, model: str) -> list[Endpoint]:
         return [e for e in self.online_enabled_ordered() if self.has_model(e, model)]
 
+    def model_capabilities(self, model: str, *,
+                           online_only: bool = True) -> set[str]:
+        """Union of detected capabilities for `model` across endpoints.
+
+        A model id is sniffed the same way everywhere, so the result is stable
+        regardless of how many hosts serve it. `online_only=True` (the default,
+        used by routing) ignores models reachable only on a down host; the TUI
+        passes False so the service label survives a temporary outage.
+        """
+        eps = (self.find_online_endpoints_with_model(model) if online_only
+               else self.find_endpoints_with_model(model))
+        caps: set[str] = set()
+        for e in eps:
+            for cap, models in e.capabilities.items():
+                if model in models:
+                    caps.add(cap)
+        return caps
+
     def all_models(self) -> dict[str, list[str]]:
         """model_id -> list of endpoint names offering it."""
         out: dict[str, list[str]] = {}
