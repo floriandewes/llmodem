@@ -175,6 +175,17 @@ class AddEditModal(ModalScreen[Optional[dict]]):
                 value=bool(self.ep.extra.get("scrape_metrics", True)) if self.ep else True,
                 id="f-metrics", prompt="Prometheus /metrics",
             ),
+            Label("Service (auto detects from the model name)"),
+            Select(
+                [("auto (detect from name)", "auto"),
+                 ("chat", "chat"),
+                 ("audio (speech-to-text)", "audio"),
+                 ("embedding", "embedding"),
+                 ("image", "image")],
+                value=self.ep.service if self.ep else "auto",
+                allow_blank=False,
+                id="f-service", prompt="service",
+            ),
             Horizontal(
                 Static("", classes="spacer"),
                 Static("[b]Enter[/b] save    [dim]Esc[/dim] cancel", id="f-hint"),
@@ -225,10 +236,12 @@ class AddEditModal(ModalScreen[Optional[dict]]):
         name = self.query_one("#f-name", Input).value.strip()
         key = self.query_one("#f-key", Input).value
         scrape = self.query_one("#f-metrics", Select).value
+        service = self.query_one("#f-service", Select).value
         self._submitted = True
         proposed = name or suggest_name(url)
         self.dismiss({"url": url, "name": proposed,
-                      "api_key": key, "scrape_metrics": bool(scrape)})
+                      "api_key": key, "scrape_metrics": bool(scrape),
+                      "service": service if isinstance(service, str) else "auto"})
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -560,6 +573,21 @@ class SettingsModal(ModalScreen[Optional[dict]]):
                     yield Input(
                         self.reg.proxy_token, password=True,
                         placeholder="proxy token (optional)", id="f-token")
+                with TabPane("Audio", id="audio"):
+                    yield Label("Cap the size of a proxied request body")
+                    yield Switch(value=self.reg.body_cap_enabled,
+                                 id="f-body-cap")
+                    yield Label("Maximum upload size (MB)")
+                    yield Input(value=str(self.reg.max_body_mb),
+                                placeholder="512", id="f-max-mb")
+                    yield Label("Max concurrent audio jobs")
+                    yield Input(value=str(self.reg.max_concurrent_audio),
+                                placeholder="1", id="f-max-audio")
+                    yield Label(
+                        "Whisper uploads can be large: raise the cap or switch "
+                        "it off for multi-GB files. Audio jobs are serialised "
+                        "so the worker is not overloaded.",
+                        classes="settings-hint")
             yield Static(
                 "[b]space[/b] select option    "
                 "[b]Enter[/b] save    [dim]Esc[/dim] cancel",
@@ -583,7 +611,26 @@ class SettingsModal(ModalScreen[Optional[dict]]):
             "proxy_token": self.query_one("#f-token", Input).value.strip(),
             "proxy_token_required": bool(
                 self.query_one("#f-require-token", Switch).value),
+            "body_cap_enabled": bool(
+                self.query_one("#f-body-cap", Switch).value),
+            "max_body_mb": self._mb_value(),
+            "max_concurrent_audio": self._int_value(
+                "#f-max-audio", self.reg.max_concurrent_audio),
         })
+
+    def _mb_value(self) -> float:
+        raw = self.query_one("#f-max-mb", Input).value.strip()
+        try:
+            return max(float(raw), 0.0)
+        except (TypeError, ValueError):
+            return self.reg.max_body_mb
+
+    def _int_value(self, selector: str, default: int) -> int:
+        raw = self.query_one(selector, Input).value.strip()
+        try:
+            return max(int(raw), 1)
+        except (TypeError, ValueError):
+            return default
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -667,7 +714,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.10"
+    TITLE = "llmodem v0.1.11"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -1022,6 +1069,7 @@ class LlmodemApp(App):
                 return
             ep = self.reg.add(res["name"], res["url"], res["api_key"])
             ep.extra["scrape_metrics"] = res["scrape_metrics"]
+            ep.service = res.get("service", "auto")
             self.reg.save()
             self.checker.on_endpoints_changed()
             self._refresh_all()
@@ -1040,6 +1088,7 @@ class LlmodemApp(App):
             ep.base_url = res["url"]
             ep.api_key = res["api_key"]
             ep.extra["scrape_metrics"] = res["scrape_metrics"]
+            ep.service = res.get("service", ep.service)
             self.reg.save()
             self.checker.on_endpoints_changed()
             self._refresh_all()
@@ -1084,13 +1133,25 @@ class LlmodemApp(App):
             self.reg.proxy_token = res.get("proxy_token", self.reg.proxy_token)
             self.reg.proxy_token_required = res.get(
                 "proxy_token_required", self.reg.proxy_token_required)
+            self.reg.body_cap_enabled = res.get(
+                "body_cap_enabled", self.reg.body_cap_enabled)
+            self.reg.max_body_mb = res.get("max_body_mb", self.reg.max_body_mb)
+            self.reg.max_concurrent_audio = res.get(
+                "max_concurrent_audio", self.reg.max_concurrent_audio)
             self.reg.save()
+            # Apply the body cap / audio concurrency to the running listener.
+            self.proxy.update_limits()
             if self.reg.proxy_token_required:
                 tok = "token required"
             else:
                 tok = "token not required (listener open)"
+            if self.reg.body_cap_enabled:
+                cap = f"body cap {self.reg.max_body_mb:g} MB"
+            else:
+                cap = "body cap off"
             self.notify(
-                f"unavailable model: {self.reg.unavailable_model_policy}; {tok}")
+                f"unavailable model: {self.reg.unavailable_model_policy}; "
+                f"{tok}; {cap}")
         self.push_screen(SettingsModal(self.reg), done)
 
     def action_inspect(self) -> None:

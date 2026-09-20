@@ -16,17 +16,21 @@ from aiohttp import web
 
 from _helpers import make_upstream, serve, free_port
 
-from llmodem.endpoints import Registry, detect_capabilities
+from llmodem.endpoints import Registry, detect_capabilities, SERVICE_CAPABILITIES
 from llmodem.stats import Stats
 from llmodem.proxy import Proxy, form_field, replace_form_field
 
 
 @asynccontextmanager
 async def _scenario(tmp_path, endpoints: dict, *,
-                    unavailable_model_policy="fallback", default_model=None):
+                    unavailable_model_policy="fallback", default_model=None,
+                    max_body_mb=None, body_cap_enabled=None,
+                    max_concurrent_audio=None):
     """Serve upstreams, build a registry, mark all online, start a proxy.
 
     `endpoints` maps name -> dict of make_upstream kwargs (models etc.).
+    Optional `service` per endpoint pins its capabilities via
+    SERVICE_CAPABILITIES (otherwise the name heuristic is used).
     Yields (client, base_url, registry, registers).
     """
     reg = Registry(path=Path(tmp_path) / "config.json")
@@ -34,12 +38,19 @@ async def _scenario(tmp_path, endpoints: dict, *,
     reg.proxy_port = free_port()
     reg.unavailable_model_policy = unavailable_model_policy
     reg.default_model = default_model
+    if max_body_mb is not None:
+        reg.max_body_mb = max_body_mb
+    if body_cap_enabled is not None:
+        reg.body_cap_enabled = body_cap_enabled
+    if max_concurrent_audio is not None:
+        reg.max_concurrent_audio = max_concurrent_audio
     up_ctxs = []
     registers = {}
     try:
         for name, kwargs in endpoints.items():
             model_ids = kwargs.pop("models")
             load = kwargs.pop("load", None)
+            service = kwargs.pop("service", "auto")
             app, register = make_upstream(model_ids, id_tag=name, **kwargs)
             cm = serve(app)
             base, runner = await cm.__aenter__()
@@ -48,10 +59,16 @@ async def _scenario(tmp_path, endpoints: dict, *,
             registers[name] = register
             ep.online = True
             ep.models = list(model_ids)  # as the checker would discover
+            ep.service = service
             caps: dict[str, list[str]] = {}
-            for m in model_ids:
-                for c in detect_capabilities(m):
-                    caps.setdefault(c, []).append(m)
+            if service != "auto":
+                # explicit declaration pins every model to that service
+                for c in SERVICE_CAPABILITIES.get(service, set()):
+                    caps[c] = list(model_ids)
+            else:
+                for m in model_ids:
+                    for c in detect_capabilities(m):
+                        caps.setdefault(c, []).append(m)
             ep.capabilities = caps
             if load is not None:
                 q, r = load
@@ -923,4 +940,154 @@ def test_audio_default_alias_uses_audio_service_not_default_chat_model(tmp_path)
             assert r.json()["text"] == "transcript-whisper-whisper-1"
             assert regs["whisper"]["last_form"]["model"] == "whisper-1"
             assert regs["chat"]["n"] == 0
+    _run(go())
+
+
+# ---- Fix 1: request-body cap (was aiohttp's 1 MiB default) ----------------
+
+def test_large_audio_body_above_aiohttp_default_passes(tmp_path):
+    """A >1 MiB multipart upload must reach the whisper endpoint."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["large-v3-turbo"], "transcribe": True},
+        }) as (c, base, reg, regs):
+            big = b"RIFF" + b"\x00" * (2 * 1024 * 1024)
+            r = await c.post(base + "/audio/transcriptions",
+                             data={"model": "large-v3-turbo"},
+                             files={"file": ("big.wav", big, "audio/wav")})
+            assert r.status_code == 200, r.text
+            assert "transcript-whisper-large-v3-turbo" in r.json()["text"]
+    _run(go())
+
+
+def test_body_cap_rejects_over_limit(tmp_path):
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["large-v3-turbo"], "transcribe": True},
+        }, max_body_mb=0.01) as (c, base, reg, regs):  # ~10 KB cap
+            big = b"x" * (20 * 1024)
+            r = await c.post(base + "/audio/transcriptions",
+                             data={"model": "large-v3-turbo"},
+                             files={"file": ("big.wav", big, "audio/wav")})
+            assert r.status_code == 413, r.text
+            assert regs["whisper"]["n"] == 0, "must not reach upstream"
+    _run(go())
+
+
+def test_body_cap_off_allows_large_body(tmp_path):
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["large-v3-turbo"], "transcribe": True},
+        }, body_cap_enabled=False, max_body_mb=0.01) as (c, base, reg, regs):
+            big = b"x" * (2 * 1024 * 1024)
+            r = await c.post(base + "/audio/transcriptions",
+                             data={"model": "large-v3-turbo"},
+                             files={"file": ("big.wav", big, "audio/wav")})
+            assert r.status_code == 200, r.text
+    _run(go())
+
+
+def test_body_cap_and_audio_concurrency_persisted(tmp_path):
+    reg = Registry(path=Path(tmp_path) / "c.json")
+    reg.body_cap_enabled = False
+    reg.max_body_mb = 1024.0
+    reg.max_concurrent_audio = 3
+    reg.save()
+    r = Registry(path=Path(tmp_path) / "c.json")
+    assert r.body_cap_enabled is False
+    assert r.max_body_mb == 1024.0
+    assert r.max_concurrent_audio == 3
+    assert r.max_body_bytes == 0, "cap off -> no bytes limit"
+
+
+def test_max_body_bytes_default(tmp_path):
+    reg = Registry(path=Path(tmp_path) / "c.json")
+    assert reg.body_cap_enabled is True
+    assert reg.max_body_bytes == int(512.0 * 1024 * 1024)
+
+
+# ---- Fix 2: recognise whisper / declared audio service --------------------
+
+def test_large_v3_turbo_detected_as_audio():
+    assert detect_capabilities("large-v3-turbo") == {"audio"}
+    assert detect_capabilities("whisper-large-v3-turbo") == {"audio"}
+
+
+def test_audio_default_alias_routes_to_large_v3_turbo(tmp_path):
+    """`model=default` audio routes to the large-v3-turbo whisper endpoint
+    instead of the chat default (name heuristic now recognises it)."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["large-v3-turbo"], "transcribe": True},
+            "chat": {"models": ["chat-model"]},
+        }, default_model="chat-model") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("default"))
+            assert r.status_code == 200, r.text
+            assert "transcript-whisper-large-v3-turbo" in r.json()["text"]
+            assert regs["chat"]["n"] == 0
+    _run(go())
+
+
+def test_declared_audio_service_routes_odd_model_names(tmp_path):
+    """An endpoint explicitly declared as audio routes even when its model name
+    gives no heuristic hints (e.g. 'llm-small')."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["llm-small"], "transcribe": True,
+                        "service": "audio"},
+            "chat": {"models": ["chat-model"], "service": "chat"},
+        }, default_model="chat-model") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("default"))
+            assert r.status_code == 200, r.text
+            assert "transcript-whisper-llm-small" in r.json()["text"]
+            assert regs["chat"]["n"] == 0
+    _run(go())
+
+
+def test_declared_chat_service_blocks_audio_fallback(tmp_path):
+    """An endpoint declared as chat is not used for audio even if a model name
+    looks like whisper."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "chat": {"models": ["whisper-1"], "service": "chat"},
+        }, default_model="whisper-1") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("default"))
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
+            assert regs["chat"]["n"] == 0
+    _run(go())
+
+
+# ---- Fix 3B: audio jobs are serialised ------------------------------------
+
+def test_audio_jobs_are_serialised_by_default(tmp_path):
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["large-v3-turbo"], "transcribe": True,
+                        "transcribe_delay": 0.25},
+        }) as (c, base, reg, regs):
+            async def one():
+                return await c.post(base + "/audio/transcriptions",
+                                    **_transcribe_kwargs("large-v3-turbo"))
+            rs = await asyncio.gather(one(), one())
+            assert all(r.status_code == 200 for r in rs), [r.status_code for r in rs]
+            assert regs["whisper"]["max_active"] == 1, regs["whisper"]
+    _run(go())
+
+
+def test_audio_jobs_concurrency_configurable(tmp_path):
+    async def go():
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["large-v3-turbo"], "transcribe": True,
+                        "transcribe_delay": 0.25},
+        }, max_concurrent_audio=2) as (c, base, reg, regs):
+            async def one():
+                return await c.post(base + "/audio/transcriptions",
+                                    **_transcribe_kwargs("large-v3-turbo"))
+            rs = await asyncio.gather(one(), one())
+            assert all(r.status_code == 200 for r in rs)
+            assert regs["whisper"]["max_active"] == 2, regs["whisper"]
     _run(go())

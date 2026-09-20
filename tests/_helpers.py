@@ -5,6 +5,7 @@ read the real port back), so tests never clash and can run in parallel.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 from collections.abc import Callable
@@ -50,6 +51,7 @@ def make_upstream(
     chat_calls: Optional[dict] = None,
     chat_status: int = 200,
     transcribe: bool = False,
+    transcribe_delay: float = 0.0,
 ) -> tuple[web.Application, dict]:
     """Build a mock OpenAI-compatible upstream (aiohttp app).
 
@@ -64,7 +66,9 @@ def make_upstream(
     if chat_calls is None:
         chat_calls = {"n": 0}
     register = chat_calls
-    app = web.Application()
+    # A real whisper/OpenAI endpoint accepts large uploads; give the mock the
+    # same headroom so tests exercise the proxy's cap, not the mock's.
+    app = web.Application(client_max_size=64 * 1024 * 1024)
 
     async def models_handler(req: web.Request) -> web.Response:
         data = [{"id": m, "object": "model"} for m in model_ids]
@@ -105,10 +109,18 @@ def make_upstream(
 
     async def transcribe_handler(req: web.Request) -> web.Response:
         register["n"] += 1
-        data = await req.post()
-        register["last_form"] = {k: data.get(k) for k in data}
-        model = data.get("model")
-        return web.json_response({"text": f"transcript-{id_tag}-{model}"})
+        register["active"] = register.get("active", 0) + 1
+        register["max_active"] = max(register.get("max_active", 0),
+                                     register["active"])
+        try:
+            if transcribe_delay:
+                await asyncio.sleep(transcribe_delay)
+            data = await req.post()
+            register["last_form"] = {k: data.get(k) for k in data}
+            model = data.get("model")
+            return web.json_response({"text": f"transcript-{id_tag}-{model}"})
+        finally:
+            register["active"] -= 1
 
     app.router.add_get("/v1/models", models_handler)
     app.router.add_post("/v1/chat/completions", chat_handler)

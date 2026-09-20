@@ -19,7 +19,11 @@ normalisation, and capability-name heuristics.
 | `DEFAULT_PROXY_HOST` | `"127.0.0.1"` | |
 | `DEFAULT_PROXY_PORT` | `8000` | |
 | `DEFAULT_CHECK_INTERVAL` | `30` | seconds |
-| `_VISION_HINTS`, `_EMBEDDING_HINTS`, `_IMAGE_HINTS`, `_AUDIO_HINTS` | compiled regexes | heuristics for capability guessing |
+| `DEFAULT_MAX_BODY_MB` / `DEFAULT_BODY_CAP_ENABLED` | `512.0` / `True` | proxy request-body cap (Settings → Audio) |
+| `DEFAULT_MAX_CONCURRENT_AUDIO` | `1` | serialize whisper audio jobs |
+| `ENDPOINT_SERVICES` / `DEFAULT_ENDPOINT_SERVICE` | `auto/chat/audio/embedding/image` / `auto` | per-endpoint declared service |
+| `SERVICE_CAPABILITIES` | dict | capabilities implied by a declared service |
+| `_VISION_HINTS`, `_EMBEDDING_HINTS`, `_IMAGE_HINTS`, `_AUDIO_HINTS` | compiled regexes | heuristics for capability guessing (`_AUDIO_HINTS` also matches `large-v[0-9]`) |
 
 ### Functions
 
@@ -43,13 +47,16 @@ Raises `ValueError` on empty or malformed input.
 #### `detect_capabilities(model_id: str) -> set[str]`
 Regex-sniffs a model id and returns a subset of
 `{"vision","embedding","image","audio"}`. Conservative by design but purely
+heuristic. Audio also matches whisper-family names such as `large-v3-turbo`
+(via `large-v[0-9]`). Per-endpoint service declarations (below) override the
 heuristic.
 
 ### `class Endpoint`
 Holds **persisted** config and **live runtime** state.
 
 Persisted (via `to_dict`/`from_dict`): `id` (defaults to a 12-hex uuid),
-`name`, `base_url` (normalised), `api_key`, `enabled`, `order`, plus `extra`
+`name`, `base_url` (normalised), `api_key`, `enabled`, `order`, `service`
+(`auto` | `chat` | `audio` | `embedding` | `image`), plus `extra`
 dict (carries `check_interval_s`, `scrape_metrics`).
 
 Runtime-only (never persisted): `online`, `latency_ms`, `last_error`,
@@ -93,6 +100,10 @@ CRUD / queries:
   deciding whether the token is enforced. When the key is absent in an old
   config, it defaults to `bool(proxy_token)` so previously-tokenised setups
   keep enforcing.
+- `body_cap_enabled` / `max_body_mb` / `max_concurrent_audio` — the Settings →
+  Audio controls (persisted as `proxy.body_cap_enabled`, `proxy.max_body_mb`,
+  `proxy.max_concurrent_audio`). `max_body_bytes` is a computed property:
+  `max_body_mb * 1024**2`, or `0` (no cap) when disabled.
 
 Each mutating method calls `save()`, so config is persisted on every change.
 
@@ -112,7 +123,13 @@ Implements the OpenAI-compatible proxy over aiohttp.
   - `* /v1/{tail:.*}` → passthrough (generic).
 - `start()` / `stop()` manage the aiohttp runner/site lifecycle. `start()`
   creates a **single** long-lived `aiohttp.ClientSession` (15-min total
-  timeout, 10s connect, 120s socket-read); `stop()` closes it.
+  timeout, 10s connect, 120s socket-read); `stop()` closes it. The
+  `web.Application` is built with `client_max_size=registry.max_body_bytes`
+  (raising aiohttp's 1 MiB default), and `update_limits()` re-applies the
+  Settings → Audio body cap / audio concurrency live (aiohttp reads
+  `_client_max_size` per request). Audio requests acquire a lazily-created
+  `asyncio.Semaphore(registry.max_concurrent_audio)` so whisper jobs do not run
+  in parallel.
 
 Service capability (`_SERVICE_CAPABILITY` in `proxy.py`): each proxied action
 maps to the capability it needs — `embeddings`→embedding,
@@ -197,14 +214,20 @@ registry. Reuses a **single** `httpx.AsyncClient` for the process lifetime
 - `_loop(ep)` — per-endpoint loop: calls `_check`, fires `_emit`, sleeps
   `check_interval_s`.
 - `_check(ep)` — performs one probe:
-  - `GET {base}/models` with Bearer auth if an API key is set (10s timeout).
-  - **On 200**: sets `online=True`, latency, clears `last_error`, records model
-    list + capability map; if `scrape_metrics`, calls
+  - `GET {base}/models` with Bearer auth if an API key is set (30s timeout).
+  - **On 200**: sets `online=True`, resets `_probe_fail_streak`, records model
+    list + capability map. Capabilities come from the endpoint's declared
+    `service` (`SERVICE_CAPABILITIES`) when it is not `auto`, else from
+    `detect_capabilities()` per model. If `scrape_metrics`, calls
     `metrics.scrape_endpoint` (reusing the shared client) and derives a real
     `tokens_s` rate via `_derive_tokens_rate`.
-  - **On non-200**: marks offline with `HTTP <status>`.
-  - **On transport error**: marks offline with `unreachable (<type>)`.
-  - **On other exception**: offline with `error: <e>`.
+  - **On failure**: calls `_probe_failed()`. A *soft* failure (timeout or 5xx)
+    increments `_probe_fail_streak` and keeps a currently-online endpoint
+    online until `_PROBE_FAILURES_BEFORE_DOWN = 2` in a row; a *hard* failure
+    (connection/transport error) marks it down immediately. A single busy
+    worker timeout therefore no longer flaps the endpoint out of routing.
+- `_probe_failed(ep, msg, *, soft, latency=None)` — records the error and
+  applies the soft/hard debounce described above.
 - `_derive_tokens_rate(ep)` — converts the cumulative `tokens_total` counter
   into a tokens/s rate as its delta over the elapsed time since the previous
   probe. With only one sample there is no rate, so `tokens_s` is left absent.
@@ -285,10 +308,18 @@ All modals use the shared `.modal` size (80% of the screen) and are centred.
 - `AddEditModal(registry, mode, endpoint=None)` → `Optional[dict] | None`.
   Add/edit form: URL input with **live normalisation preview** (auto-fills the
   name field from host for `add` mode), name, API key (masked), Prometheus
-  scrape toggle. Enter submits, Esc cancels.
+  scrape toggle, and a **Service** selector (`auto`/`chat`/`audio`/
+  `embedding`/`image`) that overrides the name heuristic for that endpoint.
+  Enter submits, Esc cancels.
 - `ConfirmModal(message)` → `bool`. **Keyboard-only — no buttons**: `y` = yes,
   `n` / `enter` / `esc` = no. Enter is deliberately routed to *no* so a stray
   Enter never triggers the destructive/quit action.
+- `SettingsModal(registry)` → `Optional[dict] | None`. Tabs: **General**
+  (unavailable-model policy), **Security** (proxy token + enforcement switch),
+  and **Audio** (request-body cap on/off + max MB, and max concurrent audio
+  jobs). Saving applies `registry.body_cap_enabled` / `max_body_mb` /
+  `max_concurrent_audio` and calls `Proxy.update_limits()` so the running
+  listener picks them up.
 - `ModelSelectModal(registry)` → `Optional[str]`. Pick/set the default model
   from the union of discovered models (or type a custom id). The option list is
   focused on open so ↑/↓ arrow keys drive selection by default; the text field

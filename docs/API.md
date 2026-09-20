@@ -118,6 +118,10 @@ service.
   whisper model is unavailable and no audio-capable fallback exists, the
   request gets `404 model_not_found` rather than being replayed against a chat
   endpoint.
+- Audio jobs are **serialised** (default 1 concurrent) so a single whisper
+  worker is not overloaded, and the request-body cap is raised to 512 MB by
+  default (Settings -> Audio) so large uploads are not rejected by aiohttp's
+  1 MiB default. When the cap is exceeded the proxy returns `413`.
 
 ---
 

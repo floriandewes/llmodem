@@ -25,9 +25,18 @@ it.
   different audio model rewrites the form's `model` field too. The MODELS
   window labels each model with its **service** (`chat`, `audio`, `embedding`,
   `image`, `chat (vision)`) so whisper endpoints are easy to spot.
-  As with every endpoint, the whisper server must expose `/v1/models` for
-  llmodem to discover it and mark it online — OpenAI-compatible whisper
-  servers such as faster-whisper-server / speaches do.
+  Whisper-named checkpoints (`whisper-*`, `large-v3-turbo`, …) are recognised
+  automatically; for an oddly-named checkpoint use the **Service** selector in
+  the add/edit endpoint form (`e`) and set it to **audio**. As with every
+  endpoint, the whisper server must expose `/v1/models` for llmodem to
+  discover it and mark it online — OpenAI-compatible whisper servers such as
+  faster-whisper-server / speaches do.
+- **Audio settings**: Settings (`s`) has an **Audio** tab that controls the
+  proxy's request-body cap (a switch plus a max size in MB; default on, 512
+  MB) so large uploads like a 25 MB episode are not rejected by the default
+  1 MiB aiohttp limit, and the **max concurrent audio jobs** (default 1) so
+  whisper jobs are serialised instead of overloading the worker. Changes
+  apply live, without restarting the listener.
 - **`default` model**: the configured default model is reachable under the
   literal model name `default`. Faithful clients that only know how to say
   "default" get the default model without knowing its real id.
@@ -53,9 +62,13 @@ it.
   `model_order`.
 - **Background engine**: constantly checks endpoint availability, discovers
   available models, guesses capabilities (vision / embedding / image / audio
-  from model names), and scrapes Prometheus `/metrics` where available
-  (vLLM tokens/s, queue length, running requests, GPU utilisation). Audio
-  capability is used for routing (see the Whisper bullet), not just display.
+  from model names, or the endpoint's declared service), and scrapes
+  Prometheus `/metrics` where available (vLLM tokens/s, queue length, running
+  requests, GPU utilisation). Audio capability is used for routing (see the
+  Whisper bullet), not just display. A single slow `/models` probe (e.g. while
+  a busy whisper worker is transcribing) does not mark the endpoint down:
+  timeouts/5xx are debounced over two consecutive probes, and only connection
+  failures take a host out immediately.
 - **TUI (Textual)**: coloured status table with an **address** column
   (`host:port`) next to each endpoint name, add/remove/rename endpoints, move
   endpoints up/down the priority order, pick the default model, live stats +
@@ -172,7 +185,9 @@ You can edit `config.json` directly if you prefer. To change the proxy port,
 set `proxy.port`; to store a token set `proxy.token`, and `proxy.require_token`
 is the on/off switch (`true` enforces it, `false`/absent leaves the listener
 open unless a legacy token is present). Point your apps at whatever port you
-configure here.
+configure here. The Settings → Audio controls persist as
+`proxy.body_cap_enabled` (`false` = no body cap), `proxy.max_body_mb`, and
+`proxy.max_concurrent_audio`.
 
 ## Files
 

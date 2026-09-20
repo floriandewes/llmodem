@@ -100,11 +100,14 @@ class Proxy:
         self.stats = stats
         self.host = host
         self.port = port
-        self._app = web.Application()
+        self._app = web.Application(client_max_size=registry.max_body_bytes)
         self._runner: Optional[web.AppRunner] = None
         # One aiohttp.ClientSession for the process lifetime, created lazily in
         # start() (needs a running loop) and closed on stop().
         self._session: Optional[ClientSession] = None
+        # Serialises heavy audio (whisper) jobs; created lazily on the server
+        # loop. Rebuilt by update_limits() when the setting changes.
+        self._audio_sem: Optional[asyncio.Semaphore] = None
         # The HTTP server runs on its OWN thread + event loop, isolated from the
         # caller's loop (the Textual TUI loop in app.py). See start().
         self._thread: Optional[threading.Thread] = None
@@ -124,6 +127,16 @@ class Proxy:
         app.router.add_post("/v1/audio/speech", self._route("audio/speech"))
         # Generic pass-through: forward /v1/{tail} onto the chosen endpoint.
         app.router.add_route("*", "/v1/{tail:.*}", self._route("passthrough"))
+
+    def update_limits(self) -> None:
+        """Apply the Settings -> Audio body-cap / concurrency changes live.
+
+        `web.Application._client_max_size` is read per request, so updating it
+        takes effect without restarting the listener. The audio semaphore is
+        rebuilt so a new concurrency limit applies on the next audio request.
+        """
+        self._app._client_max_size = self.registry.max_body_bytes
+        self._audio_sem = None
 
     async def start(self) -> None:
         """Start the HTTP server on a dedicated background thread + event loop.
@@ -398,9 +411,20 @@ class Proxy:
             requested_model = form_field(body_bytes, ctype, "model") or None
 
         decision = self._resolve(requested_model, action)
+        source_ip = self._source_ip(request)
+        if action.startswith("audio/"):
+            # Heavy whisper jobs are serialised (default 1) so two concurrent
+            # uploads don't starve the worker and trip the health probe.
+            if self._audio_sem is None:
+                self._audio_sem = asyncio.Semaphore(
+                    max(1, int(self.registry.max_concurrent_audio)))
+            async with self._audio_sem:
+                return await self._run(decision, request, action,
+                                       requested_model, payload, is_form,
+                                       stream, body_bytes, source_ip=source_ip)
         return await self._run(decision, request, action, requested_model,
                                payload, is_form, stream, body_bytes,
-                               source_ip=self._source_ip(request))
+                               source_ip=source_ip)
 
     async def _run(self, decision: RouteDecision, request: web.Request,
                    action: str, requested_model: Optional[str],
