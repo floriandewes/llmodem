@@ -66,14 +66,15 @@ Dependencies (from `pyproject.toml`): `textual>=0.86` (TUI), `aiohttp>=3.9`
 OpenAI client
   -> POST http://127.0.0.1:8000/v1/chat/completions {model, messages, stream}
        -> Proxy._handle()
-            - parses body (JSON or form/multipart)
-            - reads requested_model + stream flag
-       -> Proxy._resolve(requested_model)
+            - parses body (JSON, or form/multipart for audio transcription)
+            - reads requested_model + stream flag (form `model` field included)
+       -> Proxy._resolve(requested_model, action)
             - 1. exact model available? -> highest-priority endpoint with it
-            - 2. else fallback per policy (default endpoint + default model)
+            - 2. else fallback per policy (default model + model order), but
+                 restricted to models whose capability fits the service
             - returns (endpoint, model_to_serve, note)
        -> Proxy._forward()
-            - rewrites "model" in request body to serve_model
+            - rewrites "model" in request body to serve_model (JSON or form)
             - streams request to upstream endpoint
             - if streamed: relays SSE chunks; if not: returns full body
             - rewrites model name in response
@@ -124,6 +125,14 @@ Given a requested model:
    handled identically to any other requested model (serve it if reachable,
    otherwise the unavailable policy).
 6. **No endpoints configured / nothing reachable** → `404 model_not_found`.
+7. **Service capability** — the proxied action determines a required
+   capability (`embeddings`→embedding, `images/generations`→image,
+   `audio/transcriptions` & `audio/speech`→audio; everything else is a text
+   service). Fallback candidates are filtered by it, so an audio (whisper)
+   request is never replayed onto a chat model and a chat request is never
+   sent to an audio/embedding/image model, even when the user's model order
+   would put it first. Audio transcription (multipart) has its `model` field
+   read for routing and rewritten on fallback.
 
 Model names are rewritten in **both** the outgoing request and the response so
 the client sees a stable, consistent model id.
@@ -171,7 +180,9 @@ indices to `0..n-1` before writing, so order is always contiguous.
 - Request/response streaming works, but token counting is heuristic (chunk
   snapping), not byte-exact.
 - Capabilities (vision/embedding/image/audio) are **guessed from model names**,
-  not confirmed — these can be wrong for exotic naming schemes.
+  not confirmed — these can be wrong for exotic naming schemes. Audio is used
+  for service routing (whisper STT), so a misnamed whisper checkpoint will not
+  be recognised as audio.
 - Prometheus scraping targets both `/metrics` and `${base_without_/v1}/metrics`;
   it is opportunistic and best-effort. `tokens_s` is a real rate (delta of the
   cumulative counter over the check interval), not the raw counter.

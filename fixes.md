@@ -58,6 +58,16 @@ the next work.
 - **ChatModal bind address.** Uses `proxy_host` when it is a real bind
   address; keeps `127.0.0.1` for the `0.0.0.0` catch-all.
 - **`fallback_policy` removed.** Dead symbol deleted from code and config.
+- **Whisper speech-to-text is a supported service.** `/v1/audio/transcriptions`
+  (multipart) now has its `model` form field read for routing, so a request for
+  `whisper-1` reaches the whisper endpoint instead of the default chat model.
+  Routing is capability-aware per service: `audio/transcriptions` and
+  `audio/speech` require the `audio` capability, `embeddings` requires
+  `embedding`, `images/generations` requires `image`, and text services refuse
+  audio/embedding/image models — so an audio request never falls back onto a
+  chat model and vice versa. A fallback onto a different audio model rewrites
+  the multipart `model` field. The MODELS window adds a **service** column
+  (`chat`, `audio`, `embedding`, `image`, `chat (vision)`).
 
 ## Runtime — DONE
 

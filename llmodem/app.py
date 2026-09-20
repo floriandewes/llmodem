@@ -117,6 +117,20 @@ def _col_widths(rows: "list[list]") -> "list[int]":
     return widths
 
 
+def _service_label(caps: set[str]) -> str:
+    """Human label for the service a model serves, from its capabilities.
+
+    `audio` is the whisper speech-to-text / speech service; `embedding` and
+    `image` are the other non-chat services. Vision models are still chat
+    models, so they read as `chat (vision)`.
+    """
+    labels = [c for c in ("audio", "image", "embedding") if c in caps]
+    if labels:
+        return "+".join(labels)
+    if "vision" in caps:
+        return "chat (vision)"
+    return "chat"
+
 
 # ---------------------------------------------------------------------------
 # Modals
@@ -653,7 +667,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.9"
+    TITLE = "llmodem v0.1.10"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -727,7 +741,7 @@ class LlmodemApp(App):
         self._log_expanded = True
         self._log_shown = 0
         self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
-        self._models_cols = ["model", "endpoints", "default"]
+        self._models_cols = ["model", "service", "endpoints", "default"]
         self._access_cols = ["source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
@@ -951,7 +965,10 @@ class LlmodemApp(App):
         for m in self.reg.ordered_models()[:300]:
             eps = all_models.get(m, [])
             sel = "★" if m == self.reg.default_model else ""
-            rows.append([Text(m), Text(",".join(eps), style="dim"),
+            service = _service_label(
+                self.reg.model_capabilities(m, online_only=False))
+            rows.append([Text(m), Text(service, style="cyan"),
+                         Text(",".join(eps), style="dim"),
                          Text(sel, style="bold yellow")])
             ids.append(m)
         widths = self._target_widths("#models-table", rows)

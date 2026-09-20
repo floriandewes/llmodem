@@ -16,6 +16,18 @@ it.
   running), falling back to the priority order as the tiebreak; a chosen
   endpoint that 5xxs or times out triggers one failover to the next eligible
   online host before `unavailable_model_policy` applies.
+- **Whisper speech-to-text**: `/v1/audio/transcriptions` (and `/v1/audio/speech`)
+  are first-class **audio** services. A multipart transcription's `model` form
+  field is read and routed like any other model, so a request for
+  `whisper-1` reaches the endpoint serving that whisper checkpoint instead of
+  the default chat model. Audio requests never fall back onto a text model,
+  and text requests never fall back onto a whisper model; a fallback onto a
+  different audio model rewrites the form's `model` field too. The MODELS
+  window labels each model with its **service** (`chat`, `audio`, `embedding`,
+  `image`, `chat (vision)`) so whisper endpoints are easy to spot.
+  As with every endpoint, the whisper server must expose `/v1/models` for
+  llmodem to discover it and mark it online — OpenAI-compatible whisper
+  servers such as faster-whisper-server / speaches do.
 - **`default` model**: the configured default model is reachable under the
   literal model name `default`. Faithful clients that only know how to say
   "default" get the default model without knowing its real id.
@@ -42,7 +54,8 @@ it.
 - **Background engine**: constantly checks endpoint availability, discovers
   available models, guesses capabilities (vision / embedding / image / audio
   from model names), and scrapes Prometheus `/metrics` where available
-  (vLLM tokens/s, queue length, running requests, GPU utilisation).
+  (vLLM tokens/s, queue length, running requests, GPU utilisation). Audio
+  capability is used for routing (see the Whisper bullet), not just display.
 - **TUI (Textual)**: coloured status table with an **address** column
   (`host:port`) next to each endpoint name, add/remove/rename endpoints, move
   endpoints up/down the priority order, pick the default model, live stats +

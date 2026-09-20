@@ -49,12 +49,16 @@ def make_upstream(
     metrics_text: "str | Callable[[web.Request], str]" = "",
     chat_calls: Optional[dict] = None,
     chat_status: int = 200,
+    transcribe: bool = False,
 ) -> tuple[web.Application, dict]:
     """Build a mock OpenAI-compatible upstream (aiohttp app).
 
     `error_status` (when set) makes every chat request return that HTTP status
     with an OpenAI-shaped error body — use 5xx values to test failover and a
     4xx value to test that non-5xx responses are relayed, not retried.
+    `transcribe=True` additionally mounts `/v1/audio/transcriptions`, which
+    reads the multipart `model` field and replies with a tagged transcript
+    (`register["last_form"]["model"]` holds the model it saw).
     Returns (app, call_register) whose "n" key counts chat requests received.
     """
     if chat_calls is None:
@@ -99,7 +103,16 @@ def make_upstream(
         text = str(metrics_text(req)) if callable(metrics_text) else metrics_text
         return web.Response(text=text, content_type="text/plain")
 
+    async def transcribe_handler(req: web.Request) -> web.Response:
+        register["n"] += 1
+        data = await req.post()
+        register["last_form"] = {k: data.get(k) for k in data}
+        model = data.get("model")
+        return web.json_response({"text": f"transcript-{id_tag}-{model}"})
+
     app.router.add_get("/v1/models", models_handler)
     app.router.add_post("/v1/chat/completions", chat_handler)
     app.router.add_get("/metrics", metrics_handler)
+    if transcribe:
+        app.router.add_post("/v1/audio/transcriptions", transcribe_handler)
     return app, register

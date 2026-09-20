@@ -79,7 +79,10 @@ CRUD / queries:
   (reorder ±1).
 - `get(ep_id)`; `ordered()`; `enabled_ordered()`; `online_enabled_ordered()`.
 - `has_model(ep, model)`; `find_endpoints_with_model(model)` (respects enabled
-  order); `find_online_endpoints_with_model(model)`; `all_models()` →
+  order); `find_online_endpoints_with_model(model)`;
+  `model_capabilities(model, online_only=True)` (union of guessed capabilities
+  across endpoints — used by the proxy to keep service routing honest and by
+  the TUI to label each model's service); `all_models()` →
   `{model: [endpoint_name,...]}`.
 - `model_order` / `move_model(model, delta)` — the user's model ordering, which
   also drives the fallback chain (`model_fallback_chain()` /
@@ -111,6 +114,13 @@ Implements the OpenAI-compatible proxy over aiohttp.
   creates a **single** long-lived `aiohttp.ClientSession` (15-min total
   timeout, 10s connect, 120s socket-read); `stop()` closes it.
 
+Service capability (`_SERVICE_CAPABILITY` in `proxy.py`): each proxied action
+maps to the capability it needs — `embeddings`→embedding,
+`images/generations`→image, `audio/transcriptions` & `audio/speech`→audio.
+Actions not listed are text services that must not fall back onto an
+audio/embedding/image model. This is what makes whisper speech-to-text route
+to whisper endpoints instead of the default chat model.
+
 - `_check_token(request)` / `_token_ok(request, token)` — enforce the token on
   `/v1` requests when `registry.proxy_token_required` is on: missing/invalid
   yields **401** `invalid_api_key`, and it fails closed if the switch is on but
@@ -128,12 +138,17 @@ Handlers:
 - `_load_key(ep)` / `_eligible_online(model)` — score online endpoints by
   `(queue, running, priority order)`; `_eligible_online` returns the
   load-sorted candidate list for a model.
-- `_resolve(requested_model)` → `RouteDecision` — the routing logic described
-  in ARCHITECTURE §5. On a direct model match it carries the load-sorted
-  `candidates` for failover.
+- `_pick_fallback_target(requested_model, action, exclude)` — walks the fallback
+  chain, skipping models already tried and models whose detected capabilities
+  do not fit `action` (so audio never falls back to chat, chat never to audio).
+- `_resolve(requested_model, action)` → `RouteDecision` — the routing logic
+  described in ARCHITECTURE §5. On a direct model match it carries the
+  load-sorted `candidates` for failover.
 - `_handle(request, action)` — reads/parses the body, extracts `model` +
-  `stream`, calls `_resolve`, rewrites the outgoing body's `model`, then runs
-  the decision.
+  `stream`. JSON bodies are read normally; form/multipart bodies (audio
+  transcription) have their `model` field read via `form_field()`. Calls
+  `_resolve`, rewrites the outgoing body's `model` (`replace_form_field()` for
+  forms), then runs the decision.
 - `_run(decision, ...)` — executes a decision: short-circuits error outcomes,
   otherwise forwards. For the direct-match path it iterates the load-sorted
   candidates (at most `_MAX_ATTEMPTS = 2`), failing over on `_UpstreamFailed`
@@ -144,8 +159,10 @@ Handlers:
   returns the full body, records stats.
 - `_record(...)` — writes an `AccessRecord` to `Stats`.
 
-Helpers: `_upstream_target(action, request)` (maps action → URL path suffix;
-`passthrough` → captured `{tail}`).
+Helpers: `form_field(body, content_type, name)` / `replace_form_field(body,
+content_type, name, value)` (urlencoded + multipart readers/rewriters that
+leave uploaded binary untouched); `_upstream_target(action, request)` (maps
+action → URL path suffix; `passthrough` → captured `{tail}`).
 
 ### Streaming behaviour
 - If the request had `stream=true`, or the action is chat and the upstream
@@ -323,7 +340,9 @@ All modals use the shared `.modal` size (80% of the screen) and are centred.
   priority `enter` binding opens the edit popup for the selected row, because a
   plain `DataTable` consumes Enter for cursor selection and never bubbles it.
 - Three tables: endpoints (name/address/status/lat/models/load — `address`
-  shows `host:port`), models (model/endpoints/sel), access
+  shows `host:port`), models (model/**service**/endpoints/sel — `service` is
+  the detected capability label from `_service_label()`, e.g. `audio` for
+  whisper, `embedding`, `image`, `chat`, `chat (vision)`), access
   (source/requested/served). Refreshed every 2s via `set_interval(2.0, ...)`.
 - On startup the ENDPOINTS window is explicitly focused so the initial
   selection is deterministic.

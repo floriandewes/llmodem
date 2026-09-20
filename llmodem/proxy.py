@@ -22,10 +22,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
+from urllib.parse import parse_qs, parse_qsl, urlencode
 
 from aiohttp import web, ClientSession, ClientTimeout
 
@@ -40,6 +42,35 @@ _FORWARD = {"ok", "fallback"}
 # Upper bound on forwarding attempts for one request. "One retry, same request
 # body, is enough" — so at most the first candidate plus one failover.
 _MAX_ATTEMPTS = 2
+
+# Which capability a proxied *service* requires. Actions not listed are text
+# services (chat / completions / moderations / passthrough) that must not be
+# routed to a model the checker only knows as audio/embedding/image. This is
+# what lets whisper speech-to-text be routed to whisper endpoints instead of
+# being treated as just another model name.
+_SERVICE_CAPABILITY: dict[str, str] = {
+    "embeddings": "embedding",
+    "images/generations": "image",
+    "audio/transcriptions": "audio",
+    "audio/speech": "audio",
+}
+# Capabilities that are *not* plain text generation. A text service must not
+# fall back onto one of these; a service-specific one requires its own.
+_NON_TEXT_CAPABILITIES = frozenset({"embedding", "image", "audio"})
+
+
+def _required_capability(action: str) -> Optional[str]:
+    return _SERVICE_CAPABILITY.get(action)
+
+
+def _model_capabilities_allowed(caps: set[str], action: str) -> bool:
+    """Whether a model with detected `caps` may serve `action` as a fallback."""
+    req = _required_capability(action)
+    if req is not None:
+        return req in caps
+    # Text services accept anything that is not exclusively audio/embedding/
+    # image; a vision model still qualifies (it is text-capable too).
+    return not (caps & _NON_TEXT_CAPABILITIES)
 
 
 class _UpstreamFailed(Exception):
@@ -251,7 +282,7 @@ class Proxy:
         eps = self.registry.find_online_endpoints_with_model(model)
         return sorted(eps, key=self._load_key)
 
-    def _pick_fallback_target(self, requested_model: Optional[str],
+    def _pick_fallback_target(self, requested_model: Optional[str], action: str,
                               exclude: Optional[set[str]] = None) -> tuple[Optional[Endpoint], str, str]:
         """Choose an online endpoint + model for fallback. Never a down box.
 
@@ -260,12 +291,16 @@ class Proxy:
         order, serving the first that an online endpoint can carry. Models in
         `exclude` (e.g. already tried and failed this request) are skipped so a
         runtime failure advances down the chain instead of re-picking the same
-        model.
+        model. Models whose detected capabilities do not fit the requested
+        service (`action`) are skipped too, so an audio request never falls
+        back onto a chat model (or vice versa).
         """
         excl = set(exclude or ())
         reg = self.registry
         for m in reg.fallback_model_order():
             if m in excl:
+                continue
+            if not _model_capabilities_allowed(reg.model_capabilities(m), action):
                 continue
             hosts = reg.find_online_endpoints_with_model(m)
             if hosts:
@@ -277,34 +312,37 @@ class Proxy:
             return None, requested_model, "no online fallback model"
         return None, "", "no model available"
 
-    def _resolve(self, requested_model: Optional[str]) -> RouteDecision:
+    def _resolve(self, requested_model: Optional[str], action: str) -> RouteDecision:
         """Pick an online endpoint, or a configured short-circuit outcome."""
         reg = self.registry
         if requested_model == DEFAULT_MODEL_ALIAS:
             # Explicit "default" alias -> the configured default model. If that
-            # is not reachable, fall through to the unavailable policy.
+            # is not reachable *or does not fit the requested service*, fall
+            # through to the unavailable policy.
             eff = reg.default_model
-            if eff:
+            if eff and _model_capabilities_allowed(
+                    reg.model_capabilities(eff), action):
                 candidates = self._eligible_online(eff)
                 if candidates:
                     return RouteDecision(candidates[0], eff, "", "ok",
                                          candidates=candidates)
-            return self._apply_unavailable(requested_model, eff)
+            return self._apply_unavailable(requested_model, eff, action)
         if requested_model:
             candidates = self._eligible_online(requested_model)
             if candidates:
                 return RouteDecision(candidates[0], requested_model, "", "ok",
                                      candidates=candidates)
-            return self._apply_unavailable(requested_model, requested_model)
+            return self._apply_unavailable(requested_model, requested_model, action)
         # Bare request (no model): serve the default model, else the best
-        # reachable model in order. Only errors when nothing is reachable.
-        ep, serve, note = self._pick_fallback_target(None)
+        # reachable model that fits the service. Only errors when nothing is
+        # reachable.
+        ep, serve, note = self._pick_fallback_target(None, action)
         if ep is None:
             return RouteDecision(None, "", note or "no reachable model", "unavailable")
         return RouteDecision(ep, serve, note, "ok")
 
     def _apply_unavailable(self, requested_model: Optional[str],
-                           eff: Optional[str],
+                           eff: Optional[str], action: str,
                            runtime_note: Optional[str] = None,
                            exclude: Optional[set[str]] = None) -> RouteDecision:
         """Handle a requested model that is not available, per
@@ -323,7 +361,7 @@ class Proxy:
         if policy == "error":
             return RouteDecision(None, eff or requested_model or "", why,
                                  "unavailable")
-        ep, serve, note = self._pick_fallback_target(requested_model, exclude)
+        ep, serve, note = self._pick_fallback_target(requested_model, action, exclude)
         if ep is None:
             return RouteDecision(None, eff or requested_model or "",
                                  why + "; no reachable fallback model",
@@ -337,10 +375,13 @@ class Proxy:
         requested_model: Optional[str] = None
         body_bytes = await request.read()
         payload: Optional[dict] = None
-        is_form = bool(request.content_type and (
-            "application/x-www-form-urlencoded" in request.content_type
-            or "multipart/form-data" in request.content_type
-        ))
+        # Use the full Content-Type header: aiohttp's `request.content_type`
+        # drops parameters, and multipart needs the boundary token.
+        ctype = request.headers.get("Content-Type", "") or ""
+        is_form = bool(
+            "application/x-www-form-urlencoded" in ctype
+            or "multipart/form-data" in ctype
+        )
         stream = False
         if body_bytes and not is_form:
             try:
@@ -350,8 +391,13 @@ class Proxy:
         if isinstance(payload, dict):
             requested_model = payload.get("model") or None
             stream = bool(payload.get("stream"))
+        elif is_form:
+            # Audio transcription posts multipart/form-data; read the `model`
+            # field so a whisper request routes to the endpoint that serves
+            # that whisper checkpoint instead of the default chat model.
+            requested_model = form_field(body_bytes, ctype, "model") or None
 
-        decision = self._resolve(requested_model)
+        decision = self._resolve(requested_model, action)
         return await self._run(decision, request, action, requested_model,
                                payload, is_form, stream, body_bytes,
                                source_ip=self._source_ip(request))
@@ -389,6 +435,15 @@ class Proxy:
             out_payload = dict(payload)
             out_payload["model"] = serve_model
             body_bytes = json.dumps(out_payload).encode()
+        elif (is_form and action.startswith("audio/") and serve_model
+              and serve_model != (requested_model or "")):
+            # Keep the JSON path's model rewrite promise for the audio service
+            # too: a whisper fallback must request the model we actually chose.
+            # Only audio forms are touched — an unrelated multipart pass-through
+            # must be forwarded byte-for-byte.
+            body_bytes = replace_form_field(
+                body_bytes, request.headers.get("Content-Type", ""),
+                "model", serve_model)
 
         candidates = decision.candidates or [decision.endpoint]
 
@@ -419,7 +474,7 @@ class Proxy:
                 # Don't re-pick the very model whose endpoints just failed.
                 excl.add(decision.serve_model)
             unav = self._apply_unavailable(requested_model, requested_model,
-                                           runtime_note, excl)
+                                           action, runtime_note, excl)
             return await self._run(unav, request, action, requested_model,
                                    payload, is_form, stream, body_bytes,
                                    _exclude=excl, source_ip=source_ip)
@@ -431,7 +486,7 @@ class Proxy:
         failed_model = decision.serve_model
         if failed_model:
             excl.add(failed_model)
-        nextep, serve, nnote = self._pick_fallback_target(requested_model, excl)
+        nextep, serve, nnote = self._pick_fallback_target(requested_model, action, excl)
         if nextep is None:
             # Chain exhausted at runtime — a genuine upstream outage.
             fail_note = (note or "upstream forward failed") + \
@@ -708,6 +763,107 @@ class Proxy:
             if isinstance(txt, str):
                 text = txt
         return text, (usage if isinstance(usage, dict) else {})
+
+
+# ---- form / multipart helpers -------------------------------------------
+# Audio transcription is the one OpenAI service whose request body is a form
+# (multipart/form-data). Its `model` field names the whisper checkpoint, so we
+# must read (and, on fallback, rewrite) it without disturbing the uploaded
+# file. These helpers work on the already-buffered body bytes, so the file is
+# forwarded verbatim.
+_BOUNDARY_RE = re.compile(r'boundary="?([^";]+)"?', re.I)
+
+
+def _boundary(content_type: str) -> Optional[str]:
+    m = _BOUNDARY_RE.search(content_type or "")
+    return m.group(1) if m else None
+
+
+def _disposition_name(head: bytes) -> Optional[str]:
+    m = re.search(rb'name="([^"]*)"', head, re.I)
+    return m.group(1).decode("utf-8", "replace") if m else None
+
+
+def _multipart_parts(body: bytes, boundary: str):
+    """Yield `(head_bytes, value_bytes)` for every part of a multipart body."""
+    delim = b"--" + boundary.encode("utf-8", "replace")
+    for raw in body.split(delim):
+        raw = raw.strip(b"\r\n")
+        if not raw or raw == b"--":
+            continue
+        if b"\r\n\r\n" in raw:
+            head, value = raw.split(b"\r\n\r\n", 1)
+        elif b"\n\n" in raw:
+            head, value = raw.split(b"\n\n", 1)
+        else:
+            head, value = raw, b""
+        yield head, value
+
+
+def form_field(body: bytes, content_type: str, name: str) -> Optional[str]:
+    """Return the value of a form field from a urlencoded/multipart body."""
+    ct = (content_type or "").lower()
+    if "application/x-www-form-urlencoded" in ct:
+        values = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
+        vals = values.get(name)
+        return vals[0] if vals else None
+    if "multipart/form-data" in ct:
+        boundary = _boundary(content_type)
+        if not boundary:
+            return None
+        for head, value in _multipart_parts(body, boundary):
+            if _disposition_name(head) == name:
+                return value.decode("utf-8", "replace").strip()
+    return None
+
+
+def replace_form_field(body: bytes, content_type: str, name: str,
+                       value: str) -> bytes:
+    """Return `body` with form field `name` set to `value`.
+
+    Rewrites (or inserts) the field so a fallback onto a different model is
+    actually requested upstream, matching the JSON path's model rewrite. The
+    rest of the body — crucially any uploaded audio — is preserved.
+    """
+    ct = (content_type or "").lower()
+    enc = value.encode("utf-8", "replace")
+    if "application/x-www-form-urlencoded" in ct:
+        pairs = parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
+        out: list[tuple[str, str]] = []
+        found = False
+        for k, v in pairs:
+            if k == name:
+                out.append((k, value))
+                found = True
+            else:
+                out.append((k, v))
+        if not found:
+            out.append((name, value))
+        return urlencode(out).encode("utf-8")
+    if "multipart/form-data" in ct:
+        boundary = _boundary(content_type)
+        if not boundary:
+            return body
+        bnd = re.escape(boundary.encode("utf-8", "replace"))
+        # Replace the part whose Content-Disposition names `name`. DOTALL /
+        # non-greedy stops at the next boundary, so binary payloads survive.
+        pattern = re.compile(
+            rb'(name="' + re.escape(name.encode("utf-8", "replace")) +
+            rb'".*?\r\n\r\n)(.*?)(\r\n--' + bnd + rb')', re.DOTALL)
+        new_body, n = pattern.subn(
+            lambda m: m.group(1) + enc + m.group(3), body, count=1)
+        if n:
+            return new_body
+        # Field absent: append a fresh part before the closing boundary so the
+        # upstream is told the model we actually chose.
+        closing = b"\r\n--" + boundary.encode("utf-8", "replace") + b"--"
+        if closing in body:
+            part = (b"\r\n--" + boundary.encode("utf-8", "replace") +
+                    b'\r\nContent-Disposition: form-data; name="' +
+                    name.encode("utf-8", "replace") + b'"\r\n\r\n' + enc)
+            return body.replace(closing, part + closing, 1)
+        return body
+    return body
 
 
 def _upstream_target(ep: Endpoint, action: str, request: web.Request) -> str:
