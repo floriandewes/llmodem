@@ -857,3 +857,96 @@ def test_models_window_shows_audio_service_for_whisper(tmp_path):
                 assert "audio" in " ".join(cells), cells
                 print("MODELS window shows whisper as audio service:", cells)
     _run(go())
+
+
+def test_settings_audio_tab_holds_body_cap_widgets(tmp_path):
+    """The body-size cap switch + max-MB/concurrency fields live on a dedicated
+    Audio tab, not on General/Security."""
+    from llmodem.app import LlmodemApp, SettingsModal
+    from textual.widgets import TabPane
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("s")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, SettingsModal)
+            audio = app.screen.query_one("#audio", TabPane)
+            general = app.screen.query_one("#general", TabPane)
+            assert len(audio.query("#f-body-cap")) == 1
+            assert len(audio.query("#f-max-mb")) == 1
+            assert len(audio.query("#f-max-audio")) == 1
+            assert len(general.query("#f-body-cap")) == 0
+            print("Audio tab holds the body-cap widgets")
+    _run(go())
+
+
+def test_settings_audio_saves_cap_and_concurrency(tmp_path):
+    from llmodem.app import LlmodemApp, SettingsModal
+    from textual.widgets import Switch
+
+    async def go():
+        cfg = Path(tmp_path) / "config.json"
+        reg = Registry(path=cfg)
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("s")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, SettingsModal)
+            cap = app.screen.query_one("#f-body-cap", Switch)
+            assert cap.value is True  # default: on
+            cap.value = False
+            app.screen.query_one("#f-max-mb").value = "1024"
+            app.screen.query_one("#f-max-audio").value = "3"
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert reg.body_cap_enabled is False
+            assert reg.max_body_mb == 1024.0
+            assert reg.max_concurrent_audio == 3
+            # applied live to the running listener (cap off -> 0 = no limit)
+            assert app.proxy._app._client_max_size == 0
+            reloaded = Registry(path=cfg)
+            assert reloaded.body_cap_enabled is False
+            assert reloaded.max_body_mb == 1024.0
+            assert reloaded.max_concurrent_audio == 3
+            print("Audio settings saved and applied")
+    _run(go())
+
+
+def test_add_modal_service_select_saves(tmp_path):
+    """The add/edit form can declare an endpoint's service explicitly."""
+    from llmodem.app import LlmodemApp
+    from textual.widgets import Select
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            modal = app.screen
+            modal.query_one("#f-url").value = "10.0.0.9:9000"
+            await pilot.pause(0.15)  # let the auto-name proposal settle
+            modal.query_one("#f-name").value = "my-whisper"
+            modal.query_one("#f-service", Select).value = "audio"
+            await pilot.pause(0.1)
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            ep = next(e for e in reg.ordered() if e.name == "my-whisper")
+            assert ep.service == "audio", ep.service
+            assert Registry(path=Path(tmp_path) / "config.json").get(ep.id).service == "audio"
+            print("endpoint service declaration saved")
+    _run(go())

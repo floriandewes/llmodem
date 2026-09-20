@@ -17,10 +17,18 @@ from typing import Callable, Optional
 
 import httpx
 
-from .endpoints import Endpoint, Registry, DEFAULT_CHECK_INTERVAL, detect_capabilities
+from .endpoints import (Endpoint, Registry, DEFAULT_CHECK_INTERVAL,
+                        detect_capabilities, SERVICE_CAPABILITIES)
 from . import metrics as metrics_mod
 
 log = logging.getLogger("llmodem.checker")
+
+# One slow/failed probe must not take a healthy endpoint out of service: a busy
+# whisper job can make /v1/models time out while the endpoint is still serving.
+# A *soft* failure (timeout, 5xx) keeps the endpoint online until this many
+# happen in a row; a *hard* failure (connection refused / transport error)
+# marks it down immediately.
+_PROBE_FAILURES_BEFORE_DOWN = 2
 
 
 class Checker:
@@ -34,8 +42,10 @@ class Checker:
         self._client: Optional[httpx.AsyncClient] = None
 
     def _http(self) -> httpx.AsyncClient:
+        # A generous read timeout: a busy audio worker can be slow to answer
+        # even /v1/models (see _PROBE_FAILURES_BEFORE_DOWN for the debounce).
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
         return self._client
 
     async def start(self) -> None:
@@ -109,14 +119,23 @@ class Checker:
                 models = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
                 models = [m for m in models if m]
                 ep.online = True
+                ep._probe_fail_streak = 0
                 ep.latency_ms = duration
                 ep.last_error = None
                 ep.last_checked = time.time()
                 ep.models = models
                 caps: dict[str, list[str]] = {}
+                declared = ep.service if ep.service != "auto" else None
                 for m in models:
-                    for c in detect_capabilities(m):
-                        caps.setdefault(c, []).append(m)
+                    if declared is not None:
+                        # Explicit service declaration pins every model on this
+                        # endpoint to that service's capability (e.g. a whisper
+                        # host whose checkpoints are named "large-v3-turbo").
+                        for c in SERVICE_CAPABILITIES.get(declared, set()):
+                            caps.setdefault(c, []).append(m)
+                    else:
+                        for c in detect_capabilities(m):
+                            caps.setdefault(c, []).append(m)
                 ep.capabilities = caps
                 if ep.extra.get("scrape_metrics", True):
                     try:
@@ -128,21 +147,36 @@ class Checker:
                         ep.metrics_error = str(e)
                         ep.metrics = {}
                 return
-            # non-200
-            ep.online = False
-            ep.latency_ms = duration
-            ep.last_error = f"HTTP {r.status_code}"
-            ep.last_checked = time.time()
+            # non-200: reachable but not serving /models. A 5xx may just be a
+            # busy worker, so treat it as soft; a 4xx is a hard misconfig.
+            self._probe_failed(ep, f"HTTP {r.status_code}",
+                               soft=r.status_code >= 500, latency=duration)
+        except httpx.TimeoutException as e:
+            # Endpoint answered too slowly (e.g. busy transcribing) -> soft.
+            self._probe_failed(ep, f"probe timeout ({type(e).__name__})",
+                               soft=True)
         except httpx.RequestError as e:
-            ep.online = False
-            ep.latency_ms = None
-            ep.last_error = f"unreachable ({type(e).__name__})"
-            ep.last_checked = time.time()
+            self._probe_failed(ep, f"unreachable ({type(e).__name__})",
+                               soft=False)
         except Exception as e:  # noqa: BLE001
-            ep.online = False
-            ep.latency_ms = None
-            ep.last_error = f"error: {e}"
-            ep.last_checked = time.time()
+            self._probe_failed(ep, f"error: {e}", soft=False)
+
+    def _probe_failed(self, ep: Endpoint, msg: str, *, soft: bool,
+                      latency: Optional[float] = None) -> None:
+        """Record a failed probe, debouncing soft failures.
+
+        A soft failure while the endpoint is currently online is ignored until
+        `_PROBE_FAILURES_BEFORE_DOWN` consecutive ones; this keeps a busy but
+        healthy endpoint routable. Hard failures always mark it down.
+        """
+        ep.latency_ms = latency
+        ep.last_error = msg
+        ep.last_checked = time.time()
+        ep._probe_fail_streak += 1
+        if (soft and ep.online is True
+                and ep._probe_fail_streak < _PROBE_FAILURES_BEFORE_DOWN):
+            return
+        ep.online = False
 
     def _derive_tokens_rate(self, ep: Endpoint) -> None:
         """Convert a cumulative token counter into a tokens/s rate.

@@ -23,6 +23,18 @@ DEFAULT_PROXY_HOST = "0.0.0.0"  # bind all interfaces: reachable from outside
 DEFAULT_PROXY_PORT = 8000
 DEFAULT_CHECK_INTERVAL = 30  # seconds
 
+# Cap on one proxied request body. aiohttp defaults to 1 MiB, far too small
+# for audio transcription uploads (a 25 MB episode is routine), so raise it.
+# Both the on/off switch and the size are tunable from Settings -> Audio and
+# persisted under `proxy.*` in config.json. `0` bytes means no cap.
+DEFAULT_MAX_BODY_MB = 512.0
+DEFAULT_BODY_CAP_ENABLED = True
+
+# Audio (whisper) jobs can be heavy on a single GPU, so default to running one
+# at a time; the checker would otherwise see a busy worker time out and (before
+# debouncing) mark the endpoint down. Tunable from Settings -> Audio.
+DEFAULT_MAX_CONCURRENT_AUDIO = 1
+
 # What to do when the requested model is not available on any online endpoint
 # (unadvertised, every host serving it down, or all online attempts failed).
 # "error" | "fallback"  — see docs/PROPOSED_FIXES.md
@@ -32,6 +44,19 @@ DEFAULT_UNAVAILABLE_MODEL_POLICY = "fallback"
 # The literal model name a client can send to reach the configured default
 # model ("this default model is accessible via the 'default' model").
 DEFAULT_MODEL_ALIAS = "default"
+
+# Explicit per-endpoint service declaration (`Endpoint.service`). "auto" keeps
+# the name-based heuristic; the others pin every model a host serves to that
+# service's capability set, so oddly-named checkpoints (e.g. "large-v3-turbo")
+# still route to the right service.
+ENDPOINT_SERVICES = ("auto", "chat", "audio", "embedding", "image")
+DEFAULT_ENDPOINT_SERVICE = "auto"
+SERVICE_CAPABILITIES: dict[str, set[str]] = {
+    "chat": set(),          # text service: no non-text capability
+    "audio": {"audio"},
+    "embedding": {"embedding"},
+    "image": {"image"},
+}
 
 
 def get_host_ip() -> str:
@@ -68,6 +93,14 @@ def _coerce_choice(value: Any, allowed: tuple[str, ...], default: str) -> str:
         return value
     return default
 
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    return bool(value)
+
 # Heuristic markers that suggest a model has associated capabilities.
 _VISION_HINTS = re.compile(
     r"(?i)(\bvl\b|-vl\b|-vl-|vision|visual|llava|\.5?vl|qwen.*vl|internvl|minicpm-v|"
@@ -77,7 +110,9 @@ _EMBEDDING_HINTS = re.compile(
     r"(?i)(embedding|embed|bge|e5-|text-embedding|instructor|gte-)"
 )
 _IMAGE_HINTS = re.compile(r"(?i)(tri?gg?er|flux|sdxl|stable-diffusion|mixtral-.*img|image-gen|imagen)")
-_AUDIO_HINTS = re.compile(r"(?i)(whisper|tts|asr|stt|speech|audio)")
+_AUDIO_HINTS = re.compile(
+    r"(?i)(whisper|tts|asr|stt|speech|audio|large-v[0-9])"
+)
 
 
 def normalize_url(raw: str) -> str:
@@ -152,6 +187,7 @@ class Endpoint:
         enabled: bool = True,
         endpoint_id: Optional[str] = None,
         order: int = 0,
+        service: str = DEFAULT_ENDPOINT_SERVICE,
         **extra: Any,
     ) -> None:
         self.id = endpoint_id or uuid.uuid4().hex[:12]
@@ -160,6 +196,10 @@ class Endpoint:
         self.api_key = api_key
         self.enabled = enabled
         self.order = order
+        # Explicit service declaration: "auto" uses the name heuristic, the
+        # others pin the endpoint to that service (see SERVICE_CAPABILITIES).
+        self.service = (service if service in ENDPOINT_SERVICES
+                        else DEFAULT_ENDPOINT_SERVICE)
         self.extra: dict[str, Any] = extra
         # runtime state (not persisted directly)
         self.online: Optional[bool] = None
@@ -174,6 +214,9 @@ class Endpoint:
         # cumulative vLLM counters across check intervals. Not persisted.
         self._tokens_prev_total: Optional[float] = None
         self._tokens_prev_ts: Optional[float] = None
+        # Consecutive *soft* probe failures (e.g. a /models timeout while the
+        # worker is busy). Runtime-only; keeps a busy endpoint online.
+        self._probe_fail_streak = 0
 
     @property
     def client_base(self) -> str:
@@ -187,6 +230,7 @@ class Endpoint:
             "api_key": self.api_key,
             "enabled": self.enabled,
             "order": self.order,
+            "service": self.service,
             "check_interval_s": self.extra.get("check_interval_s", DEFAULT_CHECK_INTERVAL),
             "scrape_metrics": self.extra.get("scrape_metrics", True),
         }
@@ -201,6 +245,7 @@ class Endpoint:
             enabled=d.get("enabled", True),
             endpoint_id=d.get("id"),
             order=d.get("order", 0),
+            service=d.get("service", DEFAULT_ENDPOINT_SERVICE),
             check_interval_s=d.get("check_interval_s", DEFAULT_CHECK_INTERVAL),
             scrape_metrics=d.get("scrape_metrics", True),
         )
@@ -227,6 +272,10 @@ class Registry:
         # to use /v1; when False the listener is open even if a token is stored.
         self.proxy_token: str = ""
         self.proxy_token_required: bool = False
+        # Body-size cap + audio concurrency (Settings -> Audio tab).
+        self.body_cap_enabled: bool = DEFAULT_BODY_CAP_ENABLED
+        self.max_body_mb: float = DEFAULT_MAX_BODY_MB
+        self.max_concurrent_audio: int = DEFAULT_MAX_CONCURRENT_AUDIO
         self.load()
 
     # ---- persistence ----
@@ -257,6 +306,21 @@ class Registry:
             req = proxy.get("require_token")
             self.proxy_token_required = (
                 bool(req) if req is not None else bool(self.proxy_token))
+            # Body-size cap + audio concurrency (Settings -> Audio tab). Invalid
+            # values fall back to the defaults rather than crashing startup.
+            self.body_cap_enabled = _coerce_bool(
+                proxy.get("body_cap_enabled"), DEFAULT_BODY_CAP_ENABLED)
+            try:
+                self.max_body_mb = float(
+                    proxy.get("max_body_mb", DEFAULT_MAX_BODY_MB))
+            except (TypeError, ValueError):
+                self.max_body_mb = DEFAULT_MAX_BODY_MB
+            try:
+                self.max_concurrent_audio = max(
+                    1, int(proxy.get("max_concurrent_audio",
+                                     DEFAULT_MAX_CONCURRENT_AUDIO)))
+            except (TypeError, ValueError):
+                self.max_concurrent_audio = DEFAULT_MAX_CONCURRENT_AUDIO
 
     def save(self) -> None:
         with self._lock:
@@ -267,7 +331,10 @@ class Registry:
                 "model_order": list(self.model_order),
                 "proxy": {"host": self.proxy_host, "port": self.proxy_port,
                           "token": self.proxy_token,
-                          "require_token": self.proxy_token_required},
+                          "require_token": self.proxy_token_required,
+                          "body_cap_enabled": self.body_cap_enabled,
+                          "max_body_mb": self.max_body_mb,
+                          "max_concurrent_audio": self.max_concurrent_audio},
             }
             self._path.parent.mkdir(parents=True, exist_ok=True)
             # Write atomically (tmp + os.replace) so a crash mid-save can never
@@ -381,6 +448,21 @@ class Registry:
 
     def find_online_endpoints_with_model(self, model: str) -> list[Endpoint]:
         return [e for e in self.online_enabled_ordered() if self.has_model(e, model)]
+
+    @property
+    def max_body_bytes(self) -> int:
+        """Effective request-body cap in bytes; 0 means no cap at all.
+
+        aiohttp skips its body-size check when this is falsy, so switching the
+        cap off in Settings -> Audio truly disables it.
+        """
+        if not self.body_cap_enabled:
+            return 0
+        try:
+            mb = float(self.max_body_mb)
+        except (TypeError, ValueError):
+            mb = DEFAULT_MAX_BODY_MB
+        return int(max(mb, 0.0) * 1024 * 1024)
 
     def model_capabilities(self, model: str, *,
                            online_only: bool = True) -> set[str]:

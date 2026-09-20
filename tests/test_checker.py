@@ -143,3 +143,78 @@ def test_check_detects_whisper_audio_capability(tmp_path):
             assert "chat-model" not in ep.capabilities.get("audio", [])
             await checker.stop()
     _run(go())
+
+
+# ---- declared service (Fix 2B) --------------------------------------------
+
+def test_check_declared_audio_service_marks_every_model(tmp_path):
+    """An endpoint declared as audio gets the audio capability for all its
+    models, even when the names give no heuristic hint."""
+    async def go():
+        app, _ = make_upstream(["llm-small", "creature-big"])
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        ep = reg.add("whisper", "http://127.0.0.1:1/v1")
+        ep.service = "audio"
+        async with serve(app) as (base, _runner):
+            ep.base_url = base + "/v1"
+            checker = Checker(reg)
+            await checker._check(ep)
+            assert ep.capabilities.get("audio") == ["llm-small", "creature-big"]
+            await checker.stop()
+    _run(go())
+
+
+def test_check_declared_chat_service_ignores_whisper_name(tmp_path):
+    """An endpoint declared as chat is treated as text even if a model name
+    looks like whisper."""
+    async def go():
+        app, _ = make_upstream(["whisper-1"])
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        ep = reg.add("chat", "http://127.0.0.1:1/v1")
+        ep.service = "chat"
+        async with serve(app) as (base, _runner):
+            ep.base_url = base + "/v1"
+            checker = Checker(reg)
+            await checker._check(ep)
+            assert ep.capabilities == {}, ep.capabilities
+            await checker.stop()
+    _run(go())
+
+
+# ---- soft/hard probe failures (Fix 3A) ------------------------------------
+
+def test_soft_probe_failure_keeps_endpoint_online(tmp_path):
+    reg = Registry(path=Path(tmp_path) / "config.json")
+    ep = reg.add("busy", "http://127.0.0.1:1/v1")
+    ep.online = True
+    checker = Checker(reg)
+    # one timeout while busy must NOT take it out of service
+    checker._probe_failed(ep, "probe timeout (TimeoutException)", soft=True)
+    assert ep.online is True, "one soft failure must keep it online"
+    assert ep._probe_fail_streak == 1
+    # a second consecutive soft failure marks it down
+    checker._probe_failed(ep, "probe timeout (TimeoutException)", soft=True)
+    assert ep.online is False, "two soft failures mark it down"
+    # a hard (connection) error marks it down immediately
+    ep.online = True
+    ep._probe_fail_streak = 0
+    checker._probe_failed(ep, "unreachable (ConnectError)", soft=False)
+    assert ep.online is False
+    assert ep.last_error.startswith("unreachable")
+
+
+def test_successful_probe_resets_fail_streak(tmp_path):
+    async def go():
+        app, _ = make_upstream(["m"])
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        ep = reg.add("mock", "http://127.0.0.1:1/v1")
+        ep.online = False
+        ep._probe_fail_streak = 3
+        async with serve(app) as (base, _runner):
+            ep.base_url = base + "/v1"
+            checker = Checker(reg)
+            await checker._check(ep)
+            assert ep.online is True
+            assert ep._probe_fail_streak == 0
+            await checker.stop()
+    _run(go())

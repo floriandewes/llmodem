@@ -131,8 +131,13 @@ Given a requested model:
    service). Fallback candidates are filtered by it, so an audio (whisper)
    request is never replayed onto a chat model and a chat request is never
    sent to an audio/embedding/image model, even when the user's model order
-   would put it first. Audio transcription (multipart) has its `model` field
-   read for routing and rewritten on fallback.
+   would put it first. A model's capability comes from the name heuristic, or
+   from the endpoint's declared `service` (`Endpoint.service`, set in the
+   add/edit form), which pins every model on that host to one service so
+   oddly-named checkpoints (e.g. `large-v3-turbo`) still route correctly.
+   Audio transcription (multipart) has its `model` field read for routing and
+   rewritten on fallback, and audio jobs are serialised (concurrency 1 by
+   default).
 
 Model names are rewritten in **both** the outgoing request and the response so
 the client sees a stable, consistent model id.
@@ -179,10 +184,18 @@ indices to `0..n-1` before writing, so order is always contiguous.
 
 - Request/response streaming works, but token counting is heuristic (chunk
   snapping), not byte-exact.
-- Capabilities (vision/embedding/image/audio) are **guessed from model names**,
-  not confirmed — these can be wrong for exotic naming schemes. Audio is used
-  for service routing (whisper STT), so a misnamed whisper checkpoint will not
-  be recognised as audio.
+- The proxy caps a request body at `proxy.max_body_mb` (default 512 MB, on;
+  `proxy.body_cap_enabled` off means no cap). Over the cap returns `413`.
+- Audio jobs are serialised by `proxy.max_concurrent_audio` (default 1);
+  extra requests wait rather than running in parallel.
+- A single soft probe failure (timeout / 5xx) no longer marks an endpoint
+  down; two consecutive soft failures are required, while connection errors
+  take effect immediately.
+- Capabilities (vision/embedding/image/audio) are **guessed from model names**
+  by default, not confirmed — these can be wrong for exotic naming schemes.
+  Audio is used for service routing (whisper STT), so a misnamed whisper
+  checkpoint is only recognised if the endpoint declares its Service
+  explicitly (or the name matches the `large-v[0-9]` / whisper heuristics).
 - Prometheus scraping targets both `/metrics` and `${base_without_/v1}/metrics`;
   it is opportunistic and best-effort. `tokens_s` is a real rate (delta of the
   cumulative counter over the check interval), not the raw counter.

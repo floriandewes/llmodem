@@ -147,9 +147,10 @@ switcher:
 - TLS on the local listener, keyring for API keys. (A simple listener
   access token is now implemented — see Settings `s` / `proxy.token`.)
 - Capability-confirmed routing (don’t even *offer* vision fallback from a
-  name regex). Audio/embedding/image service routing now uses the name-based
-  capability to keep services apart; making that admin-configurable and
-  confirming vision is still later.
+  name regex). Audio/embedding/image service routing uses the name-based
+  capability, and an endpoint can now **declare** its service in the add/edit
+  form (overriding the heuristic for odd checkpoint names); confirming vision
+  automatically is still later.
 - The proxy’s own Prometheus `/metrics`.
 - XDG config dir (`~/.config/llmodem`) — config currently lives in the project
   root (no fixed path) and is redirectable via `LLMODEM_DIR`; `~/.config` stays

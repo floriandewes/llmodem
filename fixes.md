@@ -115,6 +115,29 @@ the next work.
 
 ---
 
+## Audio uploads & probe resilience — DONE
+
+- **Request-body cap raised and made configurable.** `web.Application` was
+  built with aiohttp's 1 MiB default, so a 25 MB episode (and even a 2 MB WAV)
+  got `413` before reaching whisper. The proxy now uses
+  `client_max_size=registry.max_body_bytes`, default **512 MB**, with a
+  **Settings → Audio** tab holding the cap on/off switch, the max size in MB,
+  and the max concurrent audio jobs. `Proxy.update_limits()` re-applies it
+  live (aiohttp reads `_client_max_size` per request).
+- **Whisper checkpoints with no name hints now route.** `_AUDIO_HINTS` matches
+  `large-v[0-9]` too, so `large-v3-turbo` is detected as audio; and every
+  endpoint has a persisted **`service`** declaration (`auto`/`chat`/`audio`/
+  `embedding`/`image`, set in the add/edit form) that pins its models to one
+  service, for odd names such as `llm-small`. This makes `model="default"`
+  audio fall through to the whisper endpoint instead of 404ing when the global
+  default is a chat model.
+- **Transient 404 after a long job fixed.** A `/models` probe timeout while a
+  whisper worker was busy marked the endpoint down until the next 30 s tick.
+  The checker now treats timeout/5xx as *soft* failures debounced over two
+  consecutive probes (connection errors stay immediate), the probe timeout is
+  30 s, and audio jobs are serialised via a semaphore (`max_concurrent_audio`,
+  default 1) so the worker is not overloaded.
+
 ## Later (not this app yet)
 
 - Split TUI and proxy into two processes. Quitting the TUI currently kills
