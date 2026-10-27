@@ -1,0 +1,44 @@
+# Terminal
+
+The terminal controls the same service as the [web UI](web.md). Use it when you are already in a shell.
+
+The text interface needs the optional extra:
+
+```bash
+uv pip install --python .venv/bin/python -e '.[tui]'
+```
+
+## Commands
+
+```bash
+.venv/bin/llmodem start          # run in the background and print the URLs
+.venv/bin/llmodem status         # is it up, and where
+.venv/bin/llmodem tui            # open the text interface; starts the service if needed
+.venv/bin/llmodem tui --no-start # attach only when the service is already running
+.venv/bin/llmodem stop           # shut it down
+```
+
+`./run.sh` opens the terminal the same way. Quitting it leaves the proxy running. `llmodem stop` shuts the service down.
+
+## Keys
+
+`Tab` and `Shift+Tab` move between Endpoints, Models, the access pane, and the log. Arrow keys move inside the current pane. `h` lists every key on screen.
+
+| Key | Action |
+| --- | --- |
+| `n` | add an endpoint |
+| `e` or Enter | edit the selected row |
+| `x` | delete (asks first) |
+| Space | enable or disable |
+| `+` / `-` | move the row up or down |
+| `m` | set the default model |
+| `s` | settings |
+| `i` | open the selected request |
+| `c` | chat through the proxy |
+| `r` | probe every endpoint now |
+| `l` | show or hide the log |
+| `q` | quit (asks first; `y` to confirm) |
+
+In the add form, `10.10.1.11:8000` becomes `http://10.10.1.11:8000/v1`, and the suggested name is `10.10.1.11:8000`.
+
+Settings (`s`) match the web UI: what to do when a model is missing, the proxy token, and the audio limits. The pages in the [web guide](web.md) describe what those controls do.

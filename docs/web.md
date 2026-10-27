@@ -1,0 +1,62 @@
+# Web UI
+
+This is the usual way to run llmodem. The [terminal](terminal.md) controls the same service if you would rather stay in a shell.
+
+Start the service, then open [http://127.0.0.1:8080/](http://127.0.0.1:8080/):
+
+```bash
+.venv/bin/llmodem start
+```
+
+If a web token is required, the first screen asks for it. That token is only for the browser. It is separate from any token your tools send to the proxy.
+
+## Pages
+
+- **Overview** — the proxy address, with a button to copy it, plus how many endpoints are up, how many models were found, and the latest requests.
+- **Endpoints** — the servers llmodem can route to.
+- **Models** — what those servers advertise, which model is the default, and the fallback order.
+- **Access** — requests the proxy has handled. Open a row to read the prompt, the reply, latency, token counts, and how it was routed.
+- **Logs** — the service log as it arrives. Clearing the view only clears the page.
+- **Chat** — a short chat that goes through the proxy, so it is routed and recorded like any other client. Pick the model in the header.
+- **Settings** — missing-model behaviour, the proxy token, upload limits, and the web token.
+
+Closing the tab leaves the proxy running.
+
+## Endpoints
+
+**Add endpoint.** A host and port is enough, for example `192.168.1.10:8000`. llmodem turns that into an OpenAI base URL. The name defaults to `host:port`. Two servers on the same machine with different ports stay distinct. Change the name if you want something else.
+
+An API key is optional. When set, that backend receives it instead of the key your client sent.
+
+**Service** stays on **Auto** unless the server is unusual. Set it to **Audio** for a speech-to-text checkpoint whose name does not look like Whisper. Chat stays on chat models. Transcriptions stay on audio models.
+
+**Up** and **Down** set priority. When two backends are equally busy, the one higher in the list is used.
+
+**Disable** keeps the endpoint in the list and sends it no traffic. **Probe now** checks every enabled endpoint immediately. Otherwise they are checked in the background.
+
+A server needs to expose `/v1/models`. That is how llmodem discovers models and marks the host online. A single slow probe, for example while a Whisper worker is busy, does not take the host down straight away.
+
+## Models
+
+Models appear here once an endpoint is online. Each row is labelled with its service: chat, audio, embedding, image, or chat with vision.
+
+**Set default** chooses the model clients get when they ask for `default`, and the first model used when fallback is on.
+
+**Up** and **Down** set the order fallback walks after the default.
+
+## Settings
+
+**Routing.** Used when no online endpoint serves the requested model.
+
+- **Return 404** — the client gets `model_not_found`.
+- **Fall back** — serve the default model, then the next reachable model in your order.
+
+**Proxy security.** Off, anything that can reach port 8000 can call `/v1`. On, clients send the token as `Authorization: Bearer <token>` or `X-Api-Key`. `/health` stays open either way. Turning the switch off keeps the saved token.
+
+**Audio.** Transcription uploads need a high size limit. It is on by default, at 512 MB. Concurrent audio jobs default to 1, so extra Whisper jobs wait instead of stacking on one worker. Saving applies immediately.
+
+**Web UI.** Require a token before the browser can sign in. Turn on the secure cookie when the UI is served over HTTPS. Changing the web token signs every browser out.
+
+## Reaching it from another machine
+
+On a normal install the UI listens only on this computer. If you open it to a network, set a web token first. For HTTPS, put it behind a reverse proxy and enable the secure cookie. See [Docker](docker.md) for the container case.

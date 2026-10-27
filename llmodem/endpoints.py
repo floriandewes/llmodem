@@ -49,7 +49,7 @@ DEFAULT_MAX_CONCURRENT_AUDIO = 1
 
 # What to do when the requested model is not available on any online endpoint
 # (unadvertised, every host serving it down, or all online attempts failed).
-# "error" | "fallback"  — see docs/PROPOSED_FIXES.md
+# "error" | "fallback"
 UNAVAILABLE_MODEL_POLICIES = ("error", "fallback")
 DEFAULT_UNAVAILABLE_MODEL_POLICY = "fallback"
 
