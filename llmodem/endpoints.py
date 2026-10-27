@@ -107,6 +107,31 @@ def _coerce_bool(value: Any, default: bool) -> bool:
         return default
     return bool(value)
 
+
+def _env_bool(name: str) -> Optional[bool]:
+    """Parse an optional boolean environment override.
+
+    Accepts 1/true/yes/on as true and 0/false/no/off as false; any other
+    non-empty value is treated as true. Returns None when unset.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    value = raw.strip().lower()
+    if value in ("0", "false", "no", "off", ""):
+        return False
+    return True
+
+
+def _env_int(name: str) -> Optional[int]:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
 # Heuristic markers that suggest a model has associated capabilities.
 _VISION_HINTS = re.compile(
     r"(?i)(\bvl\b|-vl\b|-vl-|vision|visual|llava|\.5?vl|qwen.*vl|internvl|minicpm-v|"
@@ -332,14 +357,17 @@ class Registry:
     # ---- persistence ----
     def load(self) -> None:
         with self._lock:
-            if not self._path.exists():
-                return
-            try:
-                data = json.loads(self._path.read_text())
-            except Exception as e:
-                print(f"[llmodem] config parse error: {e}")
-                return
-            self._apply_config(data)
+            if self._path.exists():
+                try:
+                    data = json.loads(self._path.read_text())
+                except Exception as e:
+                    print(f"[llmodem] config parse error: {e}")
+                else:
+                    self._apply_config(data)
+            # Environment overrides are applied last so container deployments
+            # can set bind/port/token values without editing a mounted config.
+            # They also apply when no config file exists yet.
+            self._apply_env_overrides()
 
     def _apply_config(self, data: dict[str, Any]) -> None:
         """Populate settings from a config-shaped dict (load/snapshot)."""
@@ -390,6 +418,40 @@ class Registry:
         mreq = mgmt.get("require_token")
         self.management_token_required = (
             bool(mreq) if mreq is not None else bool(self.management_token))
+
+    def _apply_env_overrides(self) -> None:
+        """Apply LLMODEM_* environment overrides (Docker/deployments).
+
+        Precedence: environment > config.json > built-in defaults. Values are
+        applied to the in-memory settings; a later save() persists them, which
+        is intentional so the effective configuration is visible.
+        """
+        env = os.environ
+        host = env.get("LLMODEM_PROXY_HOST")
+        if host is not None:
+            self.proxy_host = host
+        port = _env_int("LLMODEM_PROXY_PORT")
+        if port is not None:
+            self.proxy_port = port
+        token = env.get("LLMODEM_PROXY_TOKEN")
+        if token is not None:
+            self.proxy_token = token
+        req = _env_bool("LLMODEM_PROXY_REQUIRE_TOKEN")
+        if req is not None:
+            self.proxy_token_required = req
+
+        mhost = env.get("LLMODEM_MANAGEMENT_HOST")
+        if mhost is not None:
+            self.management_host = mhost
+        mport = _env_int("LLMODEM_MANAGEMENT_PORT")
+        if mport is not None:
+            self.management_port = mport
+        mtoken = env.get("LLMODEM_MANAGEMENT_TOKEN")
+        if mtoken is not None:
+            self.management_token = mtoken
+        mreq = _env_bool("LLMODEM_MANAGEMENT_REQUIRE_TOKEN")
+        if mreq is not None:
+            self.management_token_required = mreq
 
     def save(self) -> None:
         with self._lock:

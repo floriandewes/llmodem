@@ -15,6 +15,7 @@ normalisation, and capability-name heuristics.
 | symbol | value | note |
 |---|---|---|
 | `APP_DIR` | `$LLMODEM_DIR` or the project root | base dir override via env var; default = the directory containing the `llmodem/` package (no fixed path) |
+| `LLMODEM_PROXY_*` / `LLMODEM_MANAGEMENT_*` | env | bind/port/token overrides applied after config load (Docker/deployments) |
 | `CONFIG_PATH` | `APP_DIR/config.json` | |
 | `DEFAULT_PROXY_HOST` | `"127.0.0.1"` | |
 | `DEFAULT_PROXY_PORT` | `8000` | |
@@ -103,6 +104,10 @@ CRUD / queries:
 - `management_host` / `management_port` / `management_token` /
   `management_token_required` — local control-plane settings (persisted under
   `management`).
+- `_apply_env_overrides()` — applies `LLMODEM_PROXY_HOST/PORT/TOKEN/
+  REQUIRE_TOKEN` and `LLMODEM_MANAGEMENT_HOST/PORT/TOKEN/REQUIRE_TOKEN` after
+  config load; environment wins over config. `load()` applies these even when
+  no config file exists (fresh Docker volume).
 - `proxy_token` — optional access token for the local listener (persisted as
   `proxy.token`).
 - `proxy_token_required` — on/off switch (persisted as `proxy.require_token`)
@@ -497,3 +502,18 @@ directly: `.venv/bin/python seed_config.py`.
 
 `exec .venv/bin/python -m llmodem` from the project directory. Convenience
 launcher only; this now auto-starts the daemon and opens the TUI.
+
+---
+
+## Docker assets
+
+- `Dockerfile` — multi-stage build; runtime image has no build tooling, runs
+  as UID/GID 10001, uses `/data`, exposes 8000/8765, and runs
+  `llmodem daemon` under a healthcheck/SIGTERM.
+- `docker-compose.yml` — local example with a named `/data` volume and env
+  overrides.
+- `.dockerignore` — keeps tests/docs/runtime files out of the build context.
+- `scripts/docker-smoke.sh` — build + run + health/model checks for CI.
+- `.github/workflows/ci.yml` — pytest + Docker smoke job.
+- Textual is an optional extra (`llmodem[tui]`); the daemon image installs only
+  the base `aiohttp`/`httpx` dependencies.

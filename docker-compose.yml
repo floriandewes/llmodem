@@ -1,0 +1,44 @@
+# Local llmodem container example.
+#
+#   docker compose up --build
+#
+# Configuration lives in the named volume `llmodem-data` (/data). To use a
+# bind mount instead, replace the volume entry with e.g.
+#   - ./llmodem-data:/data
+# and ensure the directory is writable by UID/GID 10001.
+#
+# The management API is exposed on the host. Set a token for anything beyond
+# a trusted local machine:
+#   LLMODEM_MANAGEMENT_TOKEN=change-me LLMODEM_MANAGEMENT_REQUIRE_TOKEN=1 \
+#     docker compose up --build
+
+services:
+  llmodem:
+    build: .
+    image: llmodem:local
+    container_name: llmodem
+    ports:
+      - "${LLMODEM_PROXY_PORT:-8000}:${LLMODEM_PROXY_PORT:-8000}"
+      - "${LLMODEM_MANAGEMENT_PORT:-8765}:${LLMODEM_MANAGEMENT_PORT:-8765}"
+    environment:
+      LLMODEM_DIR: /data
+      LLMODEM_PROXY_HOST: 0.0.0.0
+      LLMODEM_PROXY_PORT: "${LLMODEM_PROXY_PORT:-8000}"
+      LLMODEM_PROXY_TOKEN: "${LLMODEM_PROXY_TOKEN:-}"
+      LLMODEM_PROXY_REQUIRE_TOKEN: "${LLMODEM_PROXY_REQUIRE_TOKEN:-0}"
+      LLMODEM_MANAGEMENT_HOST: 0.0.0.0
+      LLMODEM_MANAGEMENT_PORT: "${LLMODEM_MANAGEMENT_PORT:-8765}"
+      LLMODEM_MANAGEMENT_TOKEN: "${LLMODEM_MANAGEMENT_TOKEN:-}"
+      LLMODEM_MANAGEMENT_REQUIRE_TOKEN: "${LLMODEM_MANAGEMENT_REQUIRE_TOKEN:-0}"
+    volumes:
+      - llmodem-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "llmodem status >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  llmodem-data:

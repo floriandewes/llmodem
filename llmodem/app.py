@@ -727,7 +727,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.12"
+    TITLE = "llmodem v0.1.13"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }

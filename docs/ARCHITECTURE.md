@@ -30,7 +30,8 @@ llmodem runs as two processes by default:
 
 - **`llmodem daemon`** (`llmodem.daemon`) — owns `Registry`, `Checker`, `Proxy`,
   `Stats`, config writes, the PID/liveness file, the log buffer, and the local
-  management API. It can run headless (Docker/systemd).
+  management API. It can run headless (Docker/systemd); the container image
+  runs this process as UID 10001 with `LLMODEM_DIR=/data` and a healthcheck.
 - **`llmodem tui`** (`llmodem.cli` + `llmodem.app`) — Textual UI that attaches
   to a running daemon through `ControlClient`/`DaemonBackend`. Quitting it does
   not stop the proxy.
@@ -72,11 +73,15 @@ llmodem/
 __main__.py     `python -m llmodem` -> cli.main()
 seed_config.py  one-shot config generator with known endpoints
 run.sh          launcher for the venv
-tests/          test_proxy.py, test_checker.py, test_app.py, test_daemon.py
+tests/          test_proxy.py, test_checker.py, test_app.py, test_daemon.py,
+                test_docker.py
+Dockerfile      headless non-root daemon image (multi-stage)
+docker-compose.yml / scripts/docker-smoke.sh / docs/DOCKER.md
 ```
 
-Dependencies (from `pyproject.toml`): `textual>=0.86` (TUI), `aiohttp>=3.9`
-(proxy), `httpx>=0.27` (checker/metrics HTTP). Python >= 3.11.
+Dependencies (from `pyproject.toml`): `aiohttp>=3.9` (proxy), `httpx>=0.27`
+(checker/metrics/control HTTP); `textual>=0.86` is the optional `tui` extra.
+Python >= 3.11.
 
 ## 4. Data flow
 
@@ -195,6 +200,11 @@ the client sees a stable, consistent model id.
 Runtime files under `LLMODEM_DIR`: `llmodem-daemon.json` (pid, URLs, config
 path) and `llmodem-daemon.log` (detached daemon output).
 
+Environment overrides take precedence over `config.json` (and apply even when
+no config exists): `LLMODEM_PROXY_HOST/PORT/TOKEN/REQUIRE_TOKEN` and
+`LLMODEM_MANAGEMENT_HOST/PORT/TOKEN/REQUIRE_TOKEN`. This is how the Docker image
+binds the control plane to `0.0.0.0` and uses `/data` without baking a config.
+
 `save()` writes atomically (tmp + `os.replace`) and `chmod 600`s the file
 because API keys are stored in plaintext.
 
@@ -265,6 +275,8 @@ configs, so they can be run in parallel:
 - `tests/test_daemon.py` — real daemon subprocess: management API, auth,
   endpoint CRUD/probe/access, remote TUI attach, and the split guarantee that
   quitting the TUI leaves the daemon/proxy running.
+- `tests/test_docker.py` — environment-override precedence, optional Textual
+  dependency, and Docker asset wiring (Dockerfile/compose/smoke script).
 
 Run with `.venv/bin/python -m pytest tests/ [-n N]`.
 

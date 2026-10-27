@@ -74,6 +74,11 @@ debug panel can show daemon-side errors without tailing the file.
   probes work.
 - `proxy.port` and `management.port` must differ.
 
+Environment overrides (applied after config, including when no config exists):
+`LLMODEM_PROXY_HOST/PORT/TOKEN/REQUIRE_TOKEN` and
+`LLMODEM_MANAGEMENT_HOST/PORT/TOKEN/REQUIRE_TOKEN`. This is how the Docker image
+sets `/data`, `0.0.0.0` binds and token enforcement. See `docs/DOCKER.md`.
+
 ## Management API
 
 All routes are under `/api/v1`. Requests/responses are JSON. Authentication is

@@ -15,7 +15,7 @@ Setup, testing, and extension notes for contributors.
 ```bash
 cd <your llmodem clone>
 uv venv --python 3.14 .venv
-uv pip install --python .venv/bin/python textual aiohttp httpx pytest
+uv pip install --python .venv/bin/python -e '.[tui,test]'
 .venv/bin/python seed_config.py   # optional, only first time
 .venv/bin/python -m llmodem       # auto-start daemon + TUI
 ```
@@ -31,7 +31,14 @@ Daemon/headless development:
 .venv/bin/python -m llmodem stop
 ```
 
-See `docs/DAEMON.md` for the management API and security notes.
+See `docs/DAEMON.md` for the management API and security notes, and
+`docs/DOCKER.md` for the container image/env overrides/smoke test.
+
+Docker smoke test (requires docker + curl + python3):
+
+```bash
+./scripts/docker-smoke.sh
+```
 
 ## Running the tests
 
