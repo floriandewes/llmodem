@@ -43,6 +43,17 @@ function fmtMs(ms) {
   return `${Math.round(ms)} ms`;
 }
 
+function fmtUptime(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s % 60}s`;
+  return `${s}s`;
+}
+
 function showNotice(message, isError = false) {
   const box = $("#notice");
   box.textContent = message;
@@ -109,6 +120,7 @@ function showApp() {
   $("#app-view").hidden = false;
   $("#logout-btn").hidden = false;
   setConn("connected", true);
+  switchView(state.view);
   startPolling();
   refreshState();
 }
@@ -207,28 +219,56 @@ function serviceLabel(reg, model) {
 }
 
 function endpointStatus(ep) {
-  if (!ep.enabled) return { text: "disabled", cls: "status-disabled" };
+  if (!ep.enabled) return { text: "Disabled", cls: "status-disabled", title: "Excluded from routing" };
   const runtime = ep.runtime || {};
   if (runtime.online === null || runtime.online === undefined) {
-    return { text: "checking…", cls: "status-checking" };
+    return { text: "Checking", cls: "status-checking", title: "Waiting for the first probe" };
   }
   if (runtime.online) {
-    return { text: (runtime.metrics || {}).ok ? "UP" : "online", cls: "status-up" };
+    if ((runtime.metrics || {}).ok) {
+      return { text: "Up", cls: "status-up", title: "Reachable, metrics live" };
+    }
+    return { text: "Online", cls: "status-up", title: "Reachable" };
   }
-  return { text: "DOWN", cls: "status-down" };
+  return { text: "Down", cls: "status-down", title: runtime.last_error || "Unreachable" };
+}
+
+function statusCell(ep) {
+  const st = endpointStatus(ep);
+  const cell = el("td");
+  const badge = el("span", null, `badge ${st.cls}`);
+  badge.title = st.title || "";
+  badge.append(el("span", "", "dot"), document.createTextNode(st.text));
+  cell.append(badge);
+  return cell;
+}
+
+function httpBadge(status) {
+  const n = Number(status);
+  let cls = "badge status-checking";
+  if (n >= 200 && n < 300) cls = "badge status-up";
+  else if (n >= 400) cls = "badge status-down";
+  return el("span", String(status), cls);
+}
+
+function emptyRow(body, cols, message) {
+  const tr = el("tr", null, "empty-row");
+  const td = el("td", message);
+  td.colSpan = cols;
+  tr.append(td);
+  body.append(tr);
 }
 
 function loadText(ep) {
-  const m = (ep.runtime || {}).metrics || {};
-  const metrics = m.metrics || {};
+  const metrics = ((ep.runtime || {}).metrics || {}).metrics || {};
   const parts = [];
   if (metrics.tokens_s !== undefined && metrics.tokens_s !== null) {
-    parts.push(`${Math.round(metrics.tokens_s)}t/s`);
+    parts.push(`${Math.round(metrics.tokens_s)} tok/s`);
   }
-  if (metrics.queue !== undefined && metrics.queue !== null) parts.push(`q${Math.round(metrics.queue)}`);
-  if (metrics.running !== undefined && metrics.running !== null) parts.push(`run${Math.round(metrics.running)}`);
-  if (metrics.gpu_util !== undefined && metrics.gpu_util !== null) parts.push(`gpu${Math.round(metrics.gpu_util)}%`);
-  return parts.length ? parts.join(" ") : "—";
+  if (metrics.queue !== undefined && metrics.queue !== null) parts.push(`queue ${Math.round(metrics.queue)}`);
+  if (metrics.running !== undefined && metrics.running !== null) parts.push(`${Math.round(metrics.running)} running`);
+  if (metrics.gpu_util !== undefined && metrics.gpu_util !== null) parts.push(`GPU ${Math.round(metrics.gpu_util)}%`);
+  return parts.length ? parts.join(" · ") : "—";
 }
 
 function renderDashboard() {
@@ -242,22 +282,31 @@ function renderDashboard() {
   const requests = (stats.endpoints || []).reduce((n, s) => n + (s.requests || 0), 0);
 
   $("#dash-proxy").textContent = (health.proxy || {}).url || "—";
-  $("#dash-uptime").textContent = `uptime ${health.uptime_s || 0}s`;
+  $("#dash-uptime").textContent = `Up ${fmtUptime(health.uptime_s)}`;
   $("#dash-endpoints").textContent = `${online} / ${eps.length}`;
   $("#dash-models").textContent = String(models.length);
   $("#dash-requests").textContent = String(requests);
+  const policy = reg.unavailable_model_policy === "error"
+    ? "A missing model returns 404."
+    : "A missing model falls back to the default, then the next model in order.";
+  const def = reg.default_model
+    ? `Default model is ${reg.default_model}.`
+    : "No default model is set.";
+  $("#dash-routing").textContent = `${def} ${policy}`;
 
   const body = $("#dash-endpoints-table tbody");
   clear(body);
+  if (!eps.length) {
+    emptyRow(body, 6, "No endpoints yet. Add one to start routing.");
+  }
   for (const ep of eps) {
-    const st = endpointStatus(ep);
     const tr = el("tr");
     tr.append(
       el("td", ep.name),
-      el("td", ep.base_url),
-      el("td", st.text, st.cls),
-      el("td", fmtMs((ep.runtime || {}).latency_ms)),
-      el("td", String(((ep.runtime || {}).models || []).length)),
+      el("td", ep.base_url, "mono"),
+      statusCell(ep),
+      el("td", fmtMs((ep.runtime || {}).latency_ms), "num"),
+      el("td", String(((ep.runtime || {}).models || []).length), "num"),
       el("td", loadText(ep)),
     );
     body.append(tr);
@@ -265,15 +314,18 @@ function renderDashboard() {
 
   const accessBody = $("#dash-access-table tbody");
   clear(accessBody);
-  const recent = (stats.access || []).slice(-20).reverse();
+  const recent = (stats.access || []).slice(-8).reverse();
+  if (!recent.length) emptyRow(accessBody, 5, "No requests recorded yet.");
   for (const rec of recent) {
+    const status = el("td");
+    status.append(httpBadge(rec.status));
     const tr = el("tr");
     tr.append(
       el("td", fmtTime(rec.ts)),
-      el("td", rec.source_ip || "—"),
-      el("td", rec.requested_model || "—"),
-      el("td", rec.served_model || "—"),
-      el("td", String(rec.status)),
+      el("td", rec.source_ip || "—", "mono"),
+      el("td", rec.requested_model || "—", "mono"),
+      el("td", rec.served_model || "—", "mono"),
+      status,
     );
     accessBody.append(tr);
   }
@@ -284,73 +336,98 @@ function renderEndpoints() {
   const body = $("#endpoints-table tbody");
   clear(body);
   const eps = (state.data.registry || {}).endpoints || [];
-  for (const ep of eps) {
-    const st = endpointStatus(ep);
+  if (!eps.length) {
+    emptyRow(body, 7, "No endpoints yet. Add a host to start routing.");
+    return;
+  }
+  eps.forEach((ep, index) => {
     const tr = el("tr");
     tr.dataset.id = ep.id;
     const actions = el("td");
     const wrap = el("div", null, "row-actions");
-    const addBtn = (label, action) => {
-      const b = el("button", label);
+    const addBtn = (label, action, className) => {
+      const b = el("button", label, className);
       b.type = "button";
       b.dataset.action = action;
       b.dataset.id = ep.id;
       return b;
     };
+    const up = addBtn("Up", "up", "btn btn-quiet");
+    const down = addBtn("Down", "down", "btn btn-quiet");
+    up.title = "Move up";
+    down.title = "Move down";
+    if (index === 0) up.disabled = true;
+    if (index === eps.length - 1) down.disabled = true;
     wrap.append(
-      addBtn("Edit", "edit"),
-      addBtn(ep.enabled ? "Disable" : "Enable", "toggle"),
-      addBtn("↑", "up"),
-      addBtn("↓", "down"),
-      addBtn("Delete", "delete"),
+      addBtn("Edit", "edit", "btn btn-quiet"),
+      addBtn(ep.enabled ? "Disable" : "Enable", "toggle", "btn btn-quiet"),
+      up,
+      down,
+      addBtn("Delete", "delete", "btn btn-danger"),
     );
     actions.append(wrap);
     tr.append(
       el("td", ep.name),
-      el("td", ep.base_url),
-      el("td", st.text, st.cls),
-      el("td", fmtMs((ep.runtime || {}).latency_ms)),
-      el("td", String(((ep.runtime || {}).models || []).length)),
+      el("td", ep.base_url, "mono"),
+      statusCell(ep),
+      el("td", fmtMs((ep.runtime || {}).latency_ms), "num"),
+      el("td", String(((ep.runtime || {}).models || []).length), "num"),
       el("td", loadText(ep)),
       actions,
     );
     body.append(tr);
-  }
+  });
 }
 
 function renderModels() {
   if (!state.data) return;
   const reg = state.data.registry || {};
-  $("#default-model-line").textContent = `Default model: ${reg.default_model || "(none set)"}`;
+  const models = collectModels(reg);
+  $("#default-model-line").textContent = reg.default_model
+    ? `Default is ${reg.default_model}. Order below is the fallback sequence after it.`
+    : "No default model yet. Pick one once an endpoint is online.";
   const body = $("#models-table tbody");
   clear(body);
-  for (const m of collectModels(reg)) {
+  if (!models.length) {
+    emptyRow(body, 5, "No models discovered. Endpoints advertise them once they are online.");
+    return;
+  }
+  models.forEach((m, index) => {
     const tr = el("tr");
     tr.dataset.model = m.model;
     const actions = el("td");
     const wrap = el("div", null, "row-actions");
-    const addBtn = (label, action) => {
-      const b = el("button", label);
+    const addBtn = (label, action, className) => {
+      const b = el("button", label, className);
       b.type = "button";
       b.dataset.action = action;
       b.dataset.model = m.model;
       return b;
     };
-    wrap.append(
-      addBtn("Set default", "default"),
-      addBtn("↑", "up"),
-      addBtn("↓", "down"),
-    );
+    if (m.model !== reg.default_model) {
+      wrap.append(addBtn("Set default", "default", "btn btn-quiet"));
+    }
+    const up = addBtn("Up", "up", "btn btn-quiet");
+    const down = addBtn("Down", "down", "btn btn-quiet");
+    up.title = "Move up in fallback order";
+    down.title = "Move down in fallback order";
+    if (index === 0) up.disabled = true;
+    if (index === models.length - 1) down.disabled = true;
+    wrap.append(up, down);
     actions.append(wrap);
+    const flag = el("td");
+    if (m.model === reg.default_model) flag.append(el("span", "Default", "badge status-accent"));
+    const service = el("td");
+    service.append(el("span", m.service, "tag"));
     tr.append(
-      el("td", m.model),
-      el("td", m.service),
+      el("td", m.model, "mono"),
+      service,
       el("td", m.endpoints.join(", ")),
-      el("td", m.model === reg.default_model ? "★" : ""),
+      flag,
       actions,
     );
     body.append(tr);
-  }
+  });
 }
 
 function renderAccess() {
@@ -358,23 +435,29 @@ function renderAccess() {
   const body = $("#access-table tbody");
   clear(body);
   const records = ((state.data.stats || {}).access || []).slice().reverse();
+  if (!records.length) {
+    emptyRow(body, 9, "No requests recorded yet.");
+    return;
+  }
   for (const rec of records) {
     const tr = el("tr");
     tr.dataset.id = rec.id;
-    const inspect = el("button", "Inspect");
+    const inspect = el("button", "Open", "btn btn-quiet");
     inspect.type = "button";
     inspect.dataset.action = "inspect";
     inspect.dataset.id = rec.id;
     const actionCell = el("td");
     actionCell.append(inspect);
+    const status = el("td");
+    status.append(httpBadge(rec.status));
     tr.append(
       el("td", fmtTime(rec.ts)),
-      el("td", rec.source_ip || "—"),
-      el("td", rec.requested_model || "—"),
-      el("td", rec.served_model || "—"),
+      el("td", rec.source_ip || "—", "mono"),
+      el("td", rec.requested_model || "—", "mono"),
+      el("td", rec.served_model || "—", "mono"),
       el("td", rec.action || "—"),
-      el("td", String(rec.status)),
-      el("td", fmtMs(rec.duration_ms)),
+      status,
+      el("td", fmtMs(rec.duration_ms), "num"),
       el("td", rec.note || "—", "wrap"),
       actionCell,
     );
@@ -476,8 +559,13 @@ function openEndpointDialog(ep) {
   $("#endpoint-dialog").showModal();
 }
 
-function confirmAction(message, action) {
+function confirmAction(message, action, options = {}) {
+  $("#confirm-title").textContent = options.title || "Confirm";
   $("#confirm-message").textContent = message;
+  const yes = $("#confirm-yes");
+  yes.textContent = options.confirmLabel || "Confirm";
+  yes.classList.toggle("btn-danger", !!options.danger);
+  yes.classList.toggle("btn-primary", !options.danger);
   state.pendingConfirm = action;
   $("#confirm-dialog").showModal();
 }
@@ -511,8 +599,9 @@ async function inspectRecord(id) {
 }
 
 function chatMessage(who, text) {
-  const box = el("div", null, "chat-message");
-  box.append(el("div", who, "who"), el("div", text, "text"));
+  const role = who === "you" ? "user" : "assistant";
+  const box = el("div", null, `chat-message ${role}`);
+  box.append(el("div", role === "user" ? "You" : "Model", "who"), el("div", text, "text"));
   $("#chat-messages").append(box);
   $("#chat-messages").scrollTop = $("#chat-messages").scrollHeight;
   return box.querySelector(".text");
@@ -685,11 +774,11 @@ function bindEvents() {
         });
         await refreshState();
       } else if (action === "delete") {
-        confirmAction(`Delete endpoint '${ep.name}'?`, async () => {
+        confirmAction(`Delete ${ep.name}? Traffic will stop using it immediately.`, async () => {
           await api(`/ui/api/endpoints/${id}`, { method: "DELETE" });
           await refreshState();
           showNotice(`Removed ${ep.name}`);
-        });
+        }, { title: "Delete endpoint", confirmLabel: "Delete", danger: true });
       }
     } catch (err) {
       showNotice(`${action} failed: ${err.message}`, true);
@@ -723,6 +812,17 @@ function bindEvents() {
   $("#access-table tbody").addEventListener("click", (event) => {
     const btn = event.target.closest("button[data-action='inspect']");
     if (btn) inspectRecord(btn.dataset.id);
+  });
+
+  $("#copy-proxy").addEventListener("click", async () => {
+    const url = ($("#dash-proxy").textContent || "").trim();
+    if (!url || url === "—") return;
+    try {
+      await navigator.clipboard.writeText(url);
+      showNotice("Proxy URL copied");
+    } catch (_) {
+      showNotice("Could not copy the proxy URL", true);
+    }
   });
 
   $("#refresh-btn").addEventListener("click", async () => {

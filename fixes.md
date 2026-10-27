@@ -165,7 +165,7 @@ the next work.
 - **Browser interface.** The daemon serves a session-protected web UI/BFF on a
   separate listener (default `127.0.0.1:8080`). It covers endpoints, models,
   settings, live status/metrics, access inspection, logs, and streaming chat.
-  Uses Pico CSS (MIT) + vanilla ES modules, with a separate web token, signed
+  Uses self-contained HTML/CSS and vanilla ES modules, with a separate web token, signed
   HttpOnly sessions, CSRF enforcement, rate limiting, and security headers.
   The browser never receives the management token. Docker exposes 8080;
   docs in `docs/WEBUI.md`, tests in `tests/test_web.py`. See

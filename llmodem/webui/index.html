@@ -3,240 +3,396 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
+  <meta name="color-scheme" content="dark">
   <title>llmodem</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/static/pico.min.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23110f0c'/%3E%3Ccircle cx='10' cy='16' r='2' fill='%23c6a15b'/%3E%3Ccircle cx='22' cy='16' r='2' fill='%23c6a15b'/%3E%3Cpath d='M12 16h8' stroke='%23c6a15b' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <header class="container">
-    <nav>
-      <a href="/" class="brand"><strong>llmodem</strong> <small>buzzard</small></a>
-      <span id="conn-status" class="status-pill" role="status">connecting…</span>
-      <button id="logout-btn" class="outline secondary" hidden>Log out</button>
-    </nav>
-  </header>
+  <div id="notice" class="toast" role="status" hidden></div>
 
-  <main class="container">
-    <section id="login-view" hidden>
-      <article class="login-card">
-        <h2>Sign in</h2>
-        <p>Enter the llmodem web token to manage the proxy.</p>
-        <form id="login-form">
-          <label for="login-token">Web token</label>
-          <input id="login-token" type="password" autocomplete="current-password"
-                 placeholder="web token" required>
-          <button type="submit">Sign in</button>
-        </form>
-        <p id="login-error" class="error-text" role="alert" hidden></p>
-      </article>
-    </section>
+  <section id="login-view" class="login-screen" hidden>
+    <form id="login-form" class="login-card">
+      <div class="brand brand-login">
+        <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="currentColor" opacity="0.12"/>
+          <circle cx="10" cy="16" r="2.1" fill="currentColor"/>
+          <circle cx="22" cy="16" r="2.1" fill="currentColor"/>
+          <path d="M12.2 16h7.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        <span class="brand-text">
+          <strong>llmodem</strong>
+          <small>buzzard</small>
+        </span>
+      </div>
+      <h1>Sign in</h1>
+      <p class="lede">Enter the web token to manage endpoints, routing, and the proxy.</p>
+      <label class="field" for="login-token">
+        <span>Web token</span>
+        <input id="login-token" type="password" autocomplete="current-password" required>
+      </label>
+      <p id="login-error" class="form-error" role="alert" hidden></p>
+      <button type="submit" class="btn btn-primary btn-block">Sign in</button>
+    </form>
+  </section>
 
-    <section id="app-view" hidden>
-      <nav class="view-nav" aria-label="Sections">
-        <button data-view="dashboard" class="view-btn">Dashboard</button>
-        <button data-view="endpoints" class="view-btn">Endpoints</button>
-        <button data-view="models" class="view-btn">Models</button>
-        <button data-view="settings" class="view-btn">Settings</button>
-        <button data-view="access" class="view-btn">Access</button>
-        <button data-view="logs" class="view-btn">Logs</button>
-        <button data-view="chat" class="view-btn">Chat</button>
+  <div id="app-view" class="shell" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="/">
+        <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="currentColor" opacity="0.12"/>
+          <circle cx="10" cy="16" r="2.1" fill="currentColor"/>
+          <circle cx="22" cy="16" r="2.1" fill="currentColor"/>
+          <path d="M12.2 16h7.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        <span class="brand-text">
+          <strong>llmodem</strong>
+          <small>buzzard</small>
+        </span>
+      </a>
+
+      <nav class="side-nav" aria-label="Sections">
+        <button type="button" class="view-btn active" data-view="dashboard">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="9" y="1.5" width="5.5" height="5.5" rx="1"/><rect x="1.5" y="9" width="5.5" height="5.5" rx="1"/><rect x="9" y="9" width="5.5" height="5.5" rx="1"/></svg>
+          <span>Overview</span>
+        </button>
+        <button type="button" class="view-btn" data-view="endpoints">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3" cy="4" r="1.3"/><circle cx="3" cy="8" r="1.3"/><circle cx="3" cy="12" r="1.3"/><path d="M6 4h8M6 8h8M6 12h8"/></svg>
+          <span>Endpoints</span>
+        </button>
+        <button type="button" class="view-btn" data-view="models">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h7"/></svg>
+          <span>Models</span>
+        </button>
+        <button type="button" class="view-btn" data-view="access">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M2 8h12M2 12.5h8"/><circle cx="12.5" cy="12.5" r="1.2"/></svg>
+          <span>Access</span>
+        </button>
+        <button type="button" class="view-btn" data-view="logs">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.5h10M3 8h7M3 12.5h10"/></svg>
+          <span>Logs</span>
+        </button>
+        <button type="button" class="view-btn" data-view="chat">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11v7.2H6.2L3.2 13V10.7H2.5z"/></svg>
+          <span>Chat</span>
+        </button>
+        <div class="nav-rule" aria-hidden="true"></div>
+        <button type="button" class="view-btn" data-view="settings">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2"/><path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.4 3.4l1.2 1.2M11.4 11.4l1.2 1.2M12.6 3.4l-1.2 1.2M4.6 11.4l-1.2 1.2"/></svg>
+          <span>Settings</span>
+        </button>
       </nav>
 
-      <div id="notice" class="notice" role="alert" hidden></div>
+      <div class="sidebar-foot">
+        <span id="conn-status" class="status-pill" role="status">connecting…</span>
+        <button type="button" id="logout-btn" class="btn btn-ghost" hidden>Log out</button>
+      </div>
+    </aside>
 
-      <section id="view-dashboard" class="view" hidden>
-        <h2>Dashboard</h2>
-        <div class="cards">
-          <article class="card">
-            <h3>Proxy</h3>
-            <p id="dash-proxy" class="mono">—</p>
-            <small id="dash-uptime">uptime —</small>
-          </article>
-          <article class="card">
-            <h3>Endpoints</h3>
-            <p id="dash-endpoints">—</p>
-            <small>online / configured</small>
-          </article>
-          <article class="card">
-            <h3>Models</h3>
-            <p id="dash-models">—</p>
-            <small>discovered</small>
-          </article>
-          <article class="card">
-            <h3>Requests</h3>
-            <p id="dash-requests">—</p>
-            <small>recorded</small>
-          </article>
-        </div>
-        <h3>Endpoint status</h3>
-        <div class="table-wrap">
-          <table id="dash-endpoints-table">
-            <thead><tr><th>Name</th><th>Address</th><th>Status</th><th>Latency</th><th>Models</th><th>Load</th></tr></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <h3>Recent access</h3>
-        <div class="table-wrap">
-          <table id="dash-access-table">
-            <thead><tr><th>Time</th><th>Source</th><th>Requested</th><th>Served</th><th>Status</th></tr></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section id="view-endpoints" class="view" hidden>
-        <header class="section-head">
-          <h2>Endpoints</h2>
-          <div>
-            <button id="refresh-btn" class="outline">Probe now</button>
-            <button id="add-endpoint-btn">Add endpoint</button>
+    <div class="workspace">
+      <div class="workspace-body">
+        <section id="view-dashboard" class="view">
+          <header class="page-head">
+            <div>
+              <h1>Overview</h1>
+              <p>The listener, which backends are up, and the latest requests.</p>
+            </div>
+          </header>
+          <div class="metrics">
+            <article class="metric metric-wide">
+              <p class="metric-label">Proxy</p>
+              <p id="dash-proxy" class="metric-value mono">—</p>
+              <div class="metric-foot">
+                <span id="dash-uptime">—</span>
+                <button type="button" id="copy-proxy" class="btn btn-quiet">Copy URL</button>
+              </div>
+            </article>
+            <article class="metric">
+              <p class="metric-label">Endpoints</p>
+              <p id="dash-endpoints" class="metric-value">—</p>
+              <p class="metric-foot">online / configured</p>
+            </article>
+            <article class="metric">
+              <p class="metric-label">Models</p>
+              <p id="dash-models" class="metric-value">—</p>
+              <p class="metric-foot">discovered</p>
+            </article>
+            <article class="metric">
+              <p class="metric-label">Requests</p>
+              <p id="dash-requests" class="metric-value">—</p>
+              <p class="metric-foot">recorded</p>
+            </article>
           </div>
-        </header>
-        <div class="table-wrap">
-          <table id="endpoints-table">
-            <thead><tr><th>Name</th><th>Address</th><th>Status</th><th>Latency</th><th>Models</th><th>Load</th><th>Actions</th></tr></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-      </section>
+          <p id="dash-routing" class="routing-line"></p>
 
-      <section id="view-models" class="view" hidden>
-        <header class="section-head">
-          <h2>Models</h2>
-          <p id="default-model-line" class="muted"></p>
-        </header>
-        <div class="table-wrap">
-          <table id="models-table">
-            <thead><tr><th>Model</th><th>Service</th><th>Endpoints</th><th>Default</th><th>Actions</th></tr></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-      </section>
+          <section class="panel">
+            <header class="panel-head">
+              <h2>Endpoints</h2>
+            </header>
+            <div class="table-wrap">
+              <table id="dash-endpoints-table">
+                <thead><tr><th>Name</th><th>Address</th><th>Status</th><th class="num">Latency</th><th class="num">Models</th><th>Load</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
 
-      <section id="view-settings" class="view" hidden>
-        <h2>Settings</h2>
-        <form id="settings-form">
-          <fieldset>
-            <legend>Routing</legend>
-            <label>When the requested model is not available</label>
-            <label><input type="radio" name="unavailable_model_policy" value="error"> HTTP 404: model not found</label>
-            <label><input type="radio" name="unavailable_model_policy" value="fallback"> Fall back to default model (then next in order)</label>
-          </fieldset>
-          <fieldset>
-            <legend>Proxy security</legend>
-            <label><input id="proxy-token-required" type="checkbox"> Require a token to connect to the proxy</label>
-            <label for="proxy-token">Proxy access token</label>
-            <input id="proxy-token" type="password" autocomplete="off">
-          </fieldset>
-          <fieldset>
-            <legend>Audio</legend>
-            <label><input id="body-cap-enabled" type="checkbox"> Cap the size of a proxied request body</label>
-            <label for="max-body-mb">Maximum upload size (MB)</label>
-            <input id="max-body-mb" type="number" min="0" step="1">
-            <label for="max-audio">Max concurrent audio jobs</label>
-            <input id="max-audio" type="number" min="1" step="1">
-          </fieldset>
-          <fieldset>
-            <legend>Web UI</legend>
-            <label><input id="web-token-required" type="checkbox"> Require a web token</label>
-            <label for="web-token">Web token</label>
-            <input id="web-token" type="password" autocomplete="off">
-            <label><input id="web-secure-cookie" type="checkbox"> Secure session cookie (use behind TLS)</label>
-            <small class="muted">Changing the web token invalidates existing browser sessions.</small>
-          </fieldset>
-          <button type="submit">Save settings</button>
-        </form>
-      </section>
+          <section class="panel">
+            <header class="panel-head">
+              <h2>Recent access</h2>
+            </header>
+            <div class="table-wrap">
+              <table id="dash-access-table">
+                <thead><tr><th>Time</th><th>Source</th><th>Requested</th><th>Served</th><th>Status</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
 
-      <section id="view-access" class="view" hidden>
-        <header class="section-head">
-          <h2>Access</h2>
-          <button id="access-refresh-btn" class="outline">Refresh</button>
-        </header>
-        <div class="table-wrap">
-          <table id="access-table">
-            <thead><tr><th>Time</th><th>Source</th><th>Requested</th><th>Served</th><th>Action</th><th>Status</th><th>Duration</th><th>Note</th><th></th></tr></thead>
-            <tbody></tbody>
-          </table>
-        </div>
-      </section>
+        <section id="view-endpoints" class="view" hidden>
+          <header class="page-head">
+            <div>
+              <h1>Endpoints</h1>
+              <p>Backends the proxy can route to. When load is equal, higher in the list wins.</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" id="refresh-btn" class="btn btn-ghost">Probe now</button>
+              <button type="button" id="add-endpoint-btn" class="btn btn-primary">Add endpoint</button>
+            </div>
+          </header>
+          <section class="panel">
+            <div class="table-wrap">
+              <table id="endpoints-table">
+                <thead><tr><th>Name</th><th>Address</th><th>Status</th><th class="num">Latency</th><th class="num">Models</th><th>Load</th><th>Actions</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
 
-      <section id="view-logs" class="view" hidden>
-        <header class="section-head">
-          <h2>Logs</h2>
-          <button id="logs-clear-btn" class="outline">Clear view</button>
-        </header>
-        <pre id="logs" class="logs" aria-live="polite"></pre>
-      </section>
+        <section id="view-models" class="view" hidden>
+          <header class="page-head">
+            <div>
+              <h1>Models</h1>
+              <p id="default-model-line">Discovered from endpoints. Order is the fallback sequence after the default.</p>
+            </div>
+          </header>
+          <section class="panel">
+            <div class="table-wrap">
+              <table id="models-table">
+                <thead><tr><th>Model</th><th>Service</th><th>Endpoints</th><th>Default</th><th>Actions</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
 
-      <section id="view-chat" class="view" hidden>
-        <h2>Chat</h2>
-        <div class="chat-controls">
-          <label for="chat-model">Model</label>
-          <select id="chat-model"></select>
-        </div>
-        <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
-        <form id="chat-form" class="chat-form">
-          <input id="chat-input" type="text" placeholder="Message…" autocomplete="off" required>
-          <button type="submit">Send</button>
-        </form>
-      </section>
-    </section>
-  </main>
+        <section id="view-settings" class="view" hidden>
+          <header class="page-head">
+            <div>
+              <h1>Settings</h1>
+              <p>Routing when a model is missing, listener security, audio limits, and this browser.</p>
+            </div>
+          </header>
+          <form id="settings-form">
+            <div class="settings-grid">
+              <fieldset class="panel">
+                <legend>Routing</legend>
+                <p class="hint">Used when the requested model is not served by any online endpoint.</p>
+                <label class="choice">
+                  <input type="radio" name="unavailable_model_policy" value="error">
+                  <span>
+                    <strong>Return 404</strong>
+                    <small>The client receives <span class="mono">model_not_found</span>.</small>
+                  </span>
+                </label>
+                <label class="choice">
+                  <input type="radio" name="unavailable_model_policy" value="fallback">
+                  <span>
+                    <strong>Fall back</strong>
+                    <small>Serve the default model, then the next reachable model in your order.</small>
+                  </span>
+                </label>
+              </fieldset>
+
+              <fieldset class="panel">
+                <legend>Proxy security</legend>
+                <label class="toggle" for="proxy-token-required">
+                  <input id="proxy-token-required" type="checkbox">
+                  <span>Require a token on <span class="mono">/v1</span></span>
+                </label>
+                <label class="field" for="proxy-token">
+                  <span>Proxy access token</span>
+                  <input id="proxy-token" type="password" autocomplete="off" placeholder="Bearer token clients must send">
+                </label>
+                <p class="hint">Off leaves the listener open. The token is kept when you turn enforcement off. <span class="mono">/health</span> is never gated.</p>
+              </fieldset>
+
+              <fieldset class="panel">
+                <legend>Audio</legend>
+                <label class="toggle" for="body-cap-enabled">
+                  <input id="body-cap-enabled" type="checkbox">
+                  <span>Limit proxied request body size</span>
+                </label>
+                <div class="field-row">
+                  <label class="field" for="max-body-mb">
+                    <span>Maximum upload (MB)</span>
+                    <input id="max-body-mb" type="number" min="0" step="1">
+                  </label>
+                  <label class="field" for="max-audio">
+                    <span>Concurrent audio jobs</span>
+                    <input id="max-audio" type="number" min="1" step="1">
+                  </label>
+                </div>
+                <p class="hint">Whisper uploads need a high cap. Extra audio jobs wait instead of piling onto the worker.</p>
+              </fieldset>
+
+              <fieldset class="panel">
+                <legend>Web UI</legend>
+                <label class="toggle" for="web-token-required">
+                  <input id="web-token-required" type="checkbox">
+                  <span>Require a web token</span>
+                </label>
+                <label class="field" for="web-token">
+                  <span>Web token</span>
+                  <input id="web-token" type="password" autocomplete="off">
+                </label>
+                <label class="toggle" for="web-secure-cookie">
+                  <input id="web-secure-cookie" type="checkbox">
+                  <span>Secure session cookie</span>
+                </label>
+                <p class="hint">Turn the secure cookie on when this UI is served over HTTPS. Changing the web token signs every browser out.</p>
+              </fieldset>
+            </div>
+            <div class="form-bar">
+              <button type="submit" class="btn btn-primary">Save settings</button>
+            </div>
+          </form>
+        </section>
+
+        <section id="view-access" class="view" hidden>
+          <header class="page-head">
+            <div>
+              <h1>Access</h1>
+              <p>Requests the proxy has handled. Open a row to read the prompt, reply, and routing note.</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" id="access-refresh-btn" class="btn btn-ghost">Refresh</button>
+            </div>
+          </header>
+          <section class="panel">
+            <div class="table-wrap">
+              <table id="access-table">
+                <thead><tr><th>Time</th><th>Source</th><th>Requested</th><th>Served</th><th>Action</th><th>Status</th><th class="num">Duration</th><th>Note</th><th></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
+        <section id="view-logs" class="view view-fill" hidden>
+          <header class="page-head">
+            <div>
+              <h1>Logs</h1>
+              <p>Daemon log as it arrives. Clearing here only empties this view.</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" id="logs-clear-btn" class="btn btn-ghost">Clear view</button>
+            </div>
+          </header>
+          <pre id="logs" class="logs" aria-live="polite"></pre>
+        </section>
+
+        <section id="view-chat" class="view view-fill" hidden>
+          <header class="page-head">
+            <div>
+              <h1>Chat</h1>
+              <p>Sent through the local proxy, so it is routed, recorded, and subject to fallback.</p>
+            </div>
+            <label class="field field-inline" for="chat-model">
+              <span>Model</span>
+              <select id="chat-model"></select>
+            </label>
+          </header>
+          <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+          <form id="chat-form" class="chat-form">
+            <input id="chat-input" type="text" placeholder="Write a message" autocomplete="off" required>
+            <button type="submit" class="btn btn-primary">Send</button>
+          </form>
+        </section>
+      </div>
+    </div>
+  </div>
 
   <dialog id="endpoint-dialog">
-    <article>
-      <header>
-        <h3 id="endpoint-dialog-title">Add endpoint</h3>
+    <form id="endpoint-form" class="dialog-body">
+      <header class="dialog-head">
+        <h2 id="endpoint-dialog-title">Add endpoint</h2>
+        <p>A host:port is enough. llmodem turns it into an OpenAI base URL.</p>
       </header>
-      <form id="endpoint-form">
-        <input type="hidden" id="endpoint-id">
-        <label for="endpoint-url">URL (host:port or URL)</label>
-        <input id="endpoint-url" required placeholder="192.168.1.10:8000">
-        <label for="endpoint-name">Name (optional; defaults to host:port)</label>
-        <input id="endpoint-name" placeholder="endpoint name">
-        <label for="endpoint-key">API key (optional)</label>
-        <input id="endpoint-key" type="password" autocomplete="off">
-        <label for="endpoint-service">Service</label>
+      <input type="hidden" id="endpoint-id">
+      <label class="field" for="endpoint-url">
+        <span>Address</span>
+        <input id="endpoint-url" required placeholder="192.168.1.10:8000" autocomplete="off">
+      </label>
+      <label class="field" for="endpoint-name">
+        <span>Name</span>
+        <input id="endpoint-name" placeholder="Defaults to host:port" autocomplete="off">
+      </label>
+      <label class="field" for="endpoint-key">
+        <span>API key</span>
+        <input id="endpoint-key" type="password" autocomplete="off" placeholder="Optional">
+      </label>
+      <label class="field" for="endpoint-service">
+        <span>Service</span>
         <select id="endpoint-service">
-          <option value="auto">auto (detect from name)</option>
-          <option value="chat">chat</option>
-          <option value="audio">audio (speech-to-text)</option>
-          <option value="embedding">embedding</option>
-          <option value="image">image</option>
+          <option value="auto">Auto — detect from the model name</option>
+          <option value="chat">Chat</option>
+          <option value="audio">Audio — speech to text</option>
+          <option value="embedding">Embedding</option>
+          <option value="image">Image</option>
         </select>
-        <label><input id="endpoint-scrape" type="checkbox" checked> Scrape Prometheus /metrics</label>
-        <footer>
-          <button type="button" class="secondary" id="endpoint-cancel">Cancel</button>
-          <button type="submit">Save</button>
-        </footer>
-      </form>
-    </article>
+      </label>
+      <label class="toggle" for="endpoint-scrape">
+        <input id="endpoint-scrape" type="checkbox" checked>
+        <span>Scrape Prometheus <span class="mono">/metrics</span></span>
+      </label>
+      <p class="hint">Set the service to audio when a whisper checkpoint has an unusual name. Otherwise chat traffic can miss it, or land on it.</p>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="endpoint-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save endpoint</button>
+      </footer>
+    </form>
   </dialog>
 
   <dialog id="confirm-dialog">
-    <article>
-      <h3 id="confirm-title">Confirm</h3>
+    <div class="dialog-body">
+      <header class="dialog-head">
+        <h2 id="confirm-title">Confirm</h2>
+      </header>
       <p id="confirm-message"></p>
-      <footer>
-        <button type="button" class="secondary" id="confirm-no">Cancel</button>
-        <button type="button" id="confirm-yes">Confirm</button>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="confirm-no">Cancel</button>
+        <button type="button" class="btn btn-primary" id="confirm-yes">Confirm</button>
       </footer>
-    </article>
+    </div>
   </dialog>
 
-  <dialog id="inspect-dialog">
-    <article class="inspect">
-      <header><h3>Access record</h3></header>
-      <dl id="inspect-meta"></dl>
-      <h4>Prompt</h4>
+  <dialog id="inspect-dialog" class="dialog-wide">
+    <div class="dialog-body">
+      <header class="dialog-head">
+        <h2>Access record</h2>
+      </header>
+      <dl id="inspect-meta" class="inspect-meta"></dl>
+      <h3>Prompt</h3>
       <pre id="inspect-prompt" class="inspect-text"></pre>
-      <h4>Answer</h4>
+      <h3>Answer</h3>
       <pre id="inspect-reply" class="inspect-text"></pre>
-      <footer><button type="button" id="inspect-close">Close</button></footer>
-    </article>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="inspect-close">Close</button>
+      </footer>
+    </div>
   </dialog>
 
   <script type="module" src="/static/app.js"></script>

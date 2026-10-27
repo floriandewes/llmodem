@@ -68,7 +68,7 @@ llmodem/
   backend.py    LocalBackend (embedded) and DaemonBackend (remote TUI)
   web.py        browser UI/BFF server (sessions, CSRF, chat relay)
   web_auth.py   signed session cookie + CSRF helpers
-  webui/        static HTML/CSS/JS (Pico CSS, vanilla ES modules)
+  webui/        static HTML/CSS/JS (vanilla ES modules, no build step)
   proxy.py      aiohttp OpenAI-compatible proxy (routing, rewriting, fallback)
   checker.py    asyncio background health/model/metrics engine (one task/endpoint)
   endpoints.py  Endpoint + Registry (config, persistence, URL normalisation,
@@ -140,7 +140,7 @@ TUI action (add/edit/delete/reorder/settings/probe/inspect)
 ### 4.2b Browser path (web UI -> daemon)
 
 ```
-Browser (Pico CSS + vanilla ES modules)
+Browser (vanilla HTML/CSS/JS)
   -> POST /ui/api/login (web token) -> signed HttpOnly session + CSRF token
   -> /ui/api/* with session cookie (+ X-CSRF-Token for mutations)
        -> WebServer in the daemon

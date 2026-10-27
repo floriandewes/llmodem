@@ -194,8 +194,8 @@ with `y`.
 
 With the daemon running, open `http://127.0.0.1:8080/`. The web UI is served by
 the daemon and covers endpoints, models, settings, live status/metrics, access
-inspection, logs, and chat. It uses Pico CSS (MIT) plus vanilla ES modules — no
-Node build step and no external CDN.
+inspection, logs, and chat. The interface is self-contained HTML, CSS, and
+vanilla ES modules — no Node build step and no external CDN.
 
 If `web.require_token` is enabled, sign in with the web token. The browser gets
 a signed HttpOnly session cookie and a CSRF token; the management API token is
@@ -269,7 +269,7 @@ llmodem/
     backend.py    local (embedded) and daemon TUI backends
     web.py        browser UI/BFF server (session + CSRF)
     web_auth.py   signed session cookie + CSRF helpers
-    webui/        static HTML/CSS/JS (Pico CSS, vanilla ES modules)
+    webui/        static HTML/CSS/JS (vanilla ES modules, no build step)
     proxy.py      transparent OpenAI proxy, routing + fallback
     checker.py    background availability / model / metrics engine
     endpoints.py  config + endpoint registry + URL normalisation
