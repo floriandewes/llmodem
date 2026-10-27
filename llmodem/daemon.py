@@ -18,11 +18,13 @@ from typing import Optional
 
 from . import __version__
 from .checker import Checker
+from .control_service import ControlService
 from .endpoints import APP_DIR, Registry
 from .logbuf import LogBuffer, LogBufferHandler
 from .management import ManagementServer
 from .proxy import Proxy
 from .stats import Stats
+from .web import WebServer
 
 log = logging.getLogger("llmodem.daemon")
 
@@ -41,7 +43,8 @@ def _atomic_write(path: Path, data: dict) -> None:
 
 
 def write_pid_file(reg: Registry, management_host: str,
-                   management_port: int) -> dict:
+                   management_port: int, web_host: str,
+                   web_port: int) -> dict:
     data = {
         "pid": os.getpid(),
         "version": __version__,
@@ -49,6 +52,7 @@ def write_pid_file(reg: Registry, management_host: str,
         "config_path": str(reg._path),
         "proxy": {"host": reg.proxy_host, "port": reg.proxy_port},
         "management": {"host": management_host, "port": management_port},
+        "web": {"host": web_host, "port": web_port},
     }
     _atomic_write(PID_PATH, data)
     return data
@@ -107,14 +111,19 @@ class Daemon:
         self.proxy: Optional[Proxy] = None
         self.checker: Optional[Checker] = None
         self.management: Optional[ManagementServer] = None
+        self.web: Optional[WebServer] = None
+        self.service: Optional[ControlService] = None
         self.shutdown_event = asyncio.Event()
 
     async def run(self) -> None:
         reg = self.registry
-        if int(reg.proxy_port) == int(reg.management_port):
+        ports = {"proxy": int(reg.proxy_port),
+                 "management": int(reg.management_port),
+                 "web": int(reg.web_port)}
+        if len(set(ports.values())) != len(ports):
             raise RuntimeError(
-                "proxy.port and management.port must differ "
-                f"(both are {reg.proxy_port})")
+                "proxy.port, management.port and web.port must all differ "
+                f"(got {ports})")
 
         log.info("starting llmodem daemon %s (config %s)",
                  __version__, reg._path)
@@ -123,15 +132,21 @@ class Daemon:
         try:
             self.checker = Checker(reg)
             await self.checker.start()
-            self.management = ManagementServer(
+            self.service = ControlService(
                 reg, self.stats, self.proxy, self.checker, self.log_buffer,
                 self.shutdown_event)
+            self.management = ManagementServer(self.service)
             await self.management.start()
+            self.web = WebServer(self.service)
+            await self.web.start()
 
-            write_pid_file(reg, self.management.host, self.management.port)
+            write_pid_file(reg, self.management.host, self.management.port,
+                           self.web.host, self.web.port)
             log.info("daemon ready: proxy http://%s:%s/v1, management "
-                     "http://%s:%s/api/v1", reg.proxy_host, reg.proxy_port,
-                     self.management.host, self.management.port)
+                     "http://%s:%s/api/v1, web http://%s:%s/",
+                     reg.proxy_host, reg.proxy_port,
+                     self.management.host, self.management.port,
+                     self.web.host, self.web.port)
 
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGTERM, signal.SIGINT):
@@ -143,6 +158,8 @@ class Daemon:
             await self.shutdown_event.wait()
         finally:
             log.info("stopping llmodem daemon")
+            if self.web is not None:
+                await self.web.stop()
             if self.management is not None:
                 await self.management.stop()
             if self.checker is not None:

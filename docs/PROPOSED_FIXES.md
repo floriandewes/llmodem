@@ -147,6 +147,9 @@ switcher:
 - **Docker-compatible distribution — DONE.** Multi-stage non-root image,
   `/data` volume, env overrides, healthcheck, compose example, CI smoke test;
   Textual is an optional extra. See `docs/DOCKER.md`.
+- **Browser UI — DONE.** Daemon-hosted session-protected web UI/BFF with
+  endpoints/models/settings/status/access/logs/chat, Pico CSS, CSRF and
+  security headers. See `docs/WEBUI.md`.
 - Session affinity / prefix-cache stickiness.
 - TLS on the local listener, keyring for API keys. (A simple listener
   access token is now implemented — see Settings `s` / `proxy.token`.)

@@ -140,6 +140,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     print(f"llmodem daemon running (pid {health.get('pid')})")
     print(f"proxy:      {health.get('proxy', {}).get('url')}")
     print(f"management: {health.get('management', {}).get('url')}")
+    print(f"web:        {health.get('web', {}).get('url')}")
     return 0
 
 

@@ -47,8 +47,10 @@ def _daemon(tmp_path: Path, *, management_token: str = "",
             management_require_token: bool = False):
     proxy_port = free_port()
     management_port = free_port()
-    while management_port == proxy_port:
+    web_port = free_port()
+    while len({proxy_port, management_port, web_port}) != 3:
         management_port = free_port()
+        web_port = free_port()
     cfg = {
         "endpoints": [],
         "default_model": None,
@@ -59,6 +61,7 @@ def _daemon(tmp_path: Path, *, management_token: str = "",
             "token": management_token,
             "require_token": management_require_token,
         },
+        "web": {"host": "127.0.0.1", "port": web_port},
     }
     (tmp_path / "config.json").write_text(json.dumps(cfg))
     log_path = tmp_path / "daemon.log"
@@ -93,7 +96,18 @@ def test_daemon_health_state_settings_logs_shutdown(tmp_path):
         assert health["status"] == "ok"
         assert health["proxy"]["port"] == proxy_port
         assert health["management"]["port"] == mgmt_port
+        assert health["web"]["port"] > 0
         assert (tmp_path / "llmodem-daemon.json").exists()
+        pid = json.loads((tmp_path / "llmodem-daemon.json").read_text())
+        assert pid["web"]["port"] == health["web"]["port"]
+
+        # The browser UI is served by the daemon and its health is ungated.
+        web = health["web"]
+        r = httpx.get(f"http://127.0.0.1:{web['port']}/ui/health",
+                      timeout=5.0)
+        assert r.status_code == 200 and r.json()["status"] == "ok"
+        r = httpx.get(f"http://127.0.0.1:{web['port']}/", timeout=5.0)
+        assert r.status_code == 200 and "llmodem" in r.text
 
         state = client.state()
         assert state["registry"]["endpoints"] == []
@@ -225,12 +239,15 @@ def test_daemon_endpoint_crud_probe_and_access(tmp_path):
 def test_cli_start_status_stop(tmp_path):
     proxy_port = free_port()
     management_port = free_port()
-    while management_port == proxy_port:
+    web_port = free_port()
+    while len({proxy_port, management_port, web_port}) != 3:
         management_port = free_port()
+        web_port = free_port()
     (tmp_path / "config.json").write_text(json.dumps({
         "endpoints": [],
         "proxy": {"host": "127.0.0.1", "port": proxy_port},
         "management": {"host": "127.0.0.1", "port": management_port},
+        "web": {"host": "127.0.0.1", "port": web_port},
     }))
     env = os.environ.copy()
     env["LLMODEM_DIR"] = str(tmp_path)

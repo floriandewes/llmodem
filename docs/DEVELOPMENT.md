@@ -31,8 +31,12 @@ Daemon/headless development:
 .venv/bin/python -m llmodem stop
 ```
 
-See `docs/DAEMON.md` for the management API and security notes, and
-`docs/DOCKER.md` for the container image/env overrides/smoke test.
+See `docs/DAEMON.md` for the management API and security notes,
+`docs/WEBUI.md` for the browser UI/BFF/auth, and `docs/DOCKER.md` for the
+container image/env overrides/smoke test.
+
+The web UI is plain static HTML/CSS/JS under `llmodem/webui/`; there is no Node
+build step. Pico CSS is vendored (MIT). Edit the files and refresh the browser.
 
 Docker smoke test (requires docker + curl + python3):
 
@@ -52,6 +56,7 @@ in parallel:
 .venv/bin/python -m pytest tests/test_checker.py     # probing / metrics / rate
 .venv/bin/python -m pytest tests/test_app.py         # embedded Textual TUI
 .venv/bin/python -m pytest tests/test_daemon.py      # daemon API + remote TUI
+.venv/bin/python -m pytest tests/test_web.py         # web UI/BFF/auth/chat
 .venv/bin/python -m pytest tests/ -n 3               # parallel (pytest-xdist)
 ```
 
@@ -101,10 +106,12 @@ an unknown schema is silently ignored on load).
 
 ### Adding a management command
 
-Add a route in `management.py`, a method in `control.py`, and a backend method
-in `backend.py` (both `LocalBackend` and `DaemonBackend`). The TUI must call the
-backend, never mutate `Registry` directly. Add coverage in
-`tests/test_daemon.py` (and `tests/test_app.py` for embedded behaviour).
+Add the operation to `control_service.py`, then expose it through
+`management.py` and (if the browser should use it) `web.py` under `/ui/api`.
+Add a method to `control.py` and `backend.py` (both `LocalBackend` and
+`DaemonBackend`) for TUI use. The TUI must call the backend, never mutate
+`Registry` directly. Add coverage in `tests/test_daemon.py`,
+`tests/test_web.py` (and `tests/test_app.py` for embedded behaviour).
 
 ## Conventions
 

@@ -1,24 +1,19 @@
 """Local management/control API for the llmodem daemon.
 
-This is the control plane used by the Textual TUI (and later the web UI). It
-must not be exposed to untrusted networks without a token: it can read API
-keys, access logs, and mutate the whole configuration.
+This is the control plane used by the Textual TUI (and the web BFF). It must
+not be exposed to untrusted networks without a token: it can read API keys,
+access logs, and mutate the whole configuration.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Optional
 
 from aiohttp import web
 
-from .checker import Checker
-from .endpoints import (ENDPOINT_SERVICES, UNAVAILABLE_MODEL_POLICIES,
-                        Registry, normalize_url, suggest_name)
-from .logbuf import LogBuffer
-from .proxy import Proxy
-from .stats import Stats
+from .control import ControlError
+from .control_service import ControlService
 
 log = logging.getLogger("llmodem.management")
 
@@ -40,19 +35,14 @@ def _token_ok(request: web.Request, token: str) -> bool:
 
 
 class ManagementServer:
-    def __init__(self, registry: Registry, stats: Stats, proxy: Proxy,
-                 checker: Checker, log_buffer: LogBuffer,
-                 shutdown_event: asyncio.Event,
+    def __init__(self, service: ControlService,
                  host: Optional[str] = None,
                  port: Optional[int] = None) -> None:
-        self.registry = registry
-        self.stats = stats
-        self.proxy = proxy
-        self.checker = checker
-        self.log_buffer = log_buffer
-        self.shutdown_event = shutdown_event
-        self.host = host if host is not None else registry.management_host
-        self.port = int(port if port is not None else registry.management_port)
+        self.service = service
+        self.registry = service.registry
+        self.host = host if host is not None else self.registry.management_host
+        self.port = int(port if port is not None
+                        else self.registry.management_port)
         self._runner: Optional[web.AppRunner] = None
         self._app = self._build_app()
 
@@ -122,32 +112,13 @@ class ManagementServer:
             raise ValueError("JSON body must be an object")
         return data
 
-    def _health_payload(self) -> dict:
-        import os
-        import time
-        from . import __version__
-        return {
-            "status": "ok",
-            "version": __version__,
-            "pid": os.getpid(),
-            "uptime_s": int(self.stats.uptime),
-            "proxy": {
-                "host": self.registry.proxy_host,
-                "port": self.registry.proxy_port,
-                "url": f"http://{self.registry.proxy_host}:{self.registry.proxy_port}/v1",
-            },
-            "management": {
-                "host": self.host,
-                "port": self.port,
-                "url": f"http://{self.host}:{self.port}/api/v1",
-            },
-            "config_path": str(self.registry._path),
-            "time": time.time(),
-        }
+    def _service_error(self, e: ControlError) -> web.Response:
+        return _error(str(e), status=e.status or 400,
+                      code=e.code or "bad_request")
 
     # ---- handlers ----
     async def _health(self, request: web.Request) -> web.Response:
-        return web.json_response(self._health_payload())
+        return web.json_response(self.service.health())
 
     async def _state(self, request: web.Request) -> web.Response:
         try:
@@ -156,170 +127,80 @@ class ManagementServer:
             limit = 200
         include_detail = request.query.get("include_detail", "0") in (
             "1", "true", "yes")
-        return web.json_response({
-            "health": self._health_payload(),
-            "registry": self.registry.snapshot(),
-            "stats": self.stats.snapshot(limit, include_detail=include_detail),
-        })
+        return web.json_response(self.service.state(limit, include_detail))
 
     async def _endpoints(self, request: web.Request) -> web.Response:
-        return web.json_response({
-            "endpoints": [e.to_snapshot() for e in self.registry.ordered()],
-        })
+        return web.json_response(self.service.list_endpoints())
 
     async def _add_endpoint(self, request: web.Request) -> web.Response:
         try:
             data = await self._json(request)
-            url = normalize_url(str(data.get("url", "")))
-            name = str(data.get("name", "")).strip() or suggest_name(url)
-            api_key = str(data.get("api_key", "") or "")
-            service = str(data.get("service", "auto") or "auto")
-            if service not in ENDPOINT_SERVICES:
-                raise ValueError(f"invalid service: {service!r}")
-            scrape = bool(data.get("scrape_metrics", True))
-            ep = self.registry.add(name, url, api_key)
-            ep.extra["scrape_metrics"] = scrape
-            ep.service = service
-            self.registry.save()
-            self.checker.on_endpoints_changed()
-            return web.json_response(ep.to_snapshot(), status=201)
+            return web.json_response(self.service.add_endpoint(data),
+                                     status=201)
         except ValueError as e:
             return _error(str(e), status=400, code="invalid_endpoint")
+        except ControlError as e:
+            return self._service_error(e)
 
     async def _update_endpoint(self, request: web.Request) -> web.Response:
-        ep = self.registry.get(request.match_info["ep_id"])
-        if ep is None:
-            return _error("endpoint not found", status=404, code="not_found")
         try:
             data = await self._json(request)
-            if "name" in data:
-                name = str(data["name"]).strip()
-                if name:
-                    ep.name = name
-            if "url" in data:
-                ep.base_url = normalize_url(str(data["url"]))
-            if "base_url" in data:
-                ep.base_url = normalize_url(str(data["base_url"]))
-            if "api_key" in data:
-                ep.api_key = str(data["api_key"] or "")
-            if "enabled" in data:
-                ep.enabled = bool(data["enabled"])
-            if "service" in data:
-                service = str(data["service"] or "auto")
-                if service not in ENDPOINT_SERVICES:
-                    raise ValueError(f"invalid service: {service!r}")
-                ep.service = service
-            if "scrape_metrics" in data:
-                ep.extra["scrape_metrics"] = bool(data["scrape_metrics"])
-            self.registry.save()
-            self.checker.on_endpoints_changed()
-            return web.json_response(ep.to_snapshot())
+            return web.json_response(self.service.update_endpoint(
+                request.match_info["ep_id"], data))
         except ValueError as e:
             return _error(str(e), status=400, code="invalid_endpoint")
+        except ControlError as e:
+            return self._service_error(e)
 
     async def _delete_endpoint(self, request: web.Request) -> web.Response:
-        ep_id = request.match_info["ep_id"]
-        if not self.registry.remove(ep_id):
-            return _error("endpoint not found", status=404, code="not_found")
-        self.checker.on_endpoints_changed()
-        return web.json_response({"removed": ep_id})
+        try:
+            return web.json_response(self.service.delete_endpoint(
+                request.match_info["ep_id"]))
+        except ControlError as e:
+            return self._service_error(e)
 
     async def _move_endpoint(self, request: web.Request) -> web.Response:
-        ep_id = request.match_info["ep_id"]
         try:
             data = await self._json(request)
             delta = int(data.get("delta", 0))
+            return web.json_response(self.service.move_endpoint(
+                request.match_info["ep_id"], delta))
         except (ValueError, TypeError) as e:
             return _error(str(e), status=400, code="invalid_delta")
-        if self.registry.get(ep_id) is None:
-            return _error("endpoint not found", status=404, code="not_found")
-        self.registry.move(ep_id, delta)
-        return web.json_response({
-            "endpoints": [e.to_snapshot() for e in self.registry.ordered()],
-        })
+        except ControlError as e:
+            return self._service_error(e)
 
     async def _move_model(self, request: web.Request) -> web.Response:
         try:
             data = await self._json(request)
-            model = str(data.get("model", ""))
-            delta = int(data.get("delta", 0))
-            if not model:
-                raise ValueError("model is required")
+            return web.json_response(self.service.move_model(
+                str(data.get("model", "")), int(data.get("delta", 0))))
         except (ValueError, TypeError) as e:
             return _error(str(e), status=400, code="invalid_model")
-        self.registry.move_model(model, delta)
-        return web.json_response({
-            "model_order": list(self.registry.model_order),
-            "ordered_models": self.registry.ordered_models(),
-        })
+        except ControlError as e:
+            return self._service_error(e)
 
     async def _default_model(self, request: web.Request) -> web.Response:
         try:
             data = await self._json(request)
-            model = str(data.get("model", "")).strip()
-            if not model:
-                raise ValueError("model is required")
+            return web.json_response(self.service.set_default_model(
+                str(data.get("model", ""))))
         except ValueError as e:
             return _error(str(e), status=400, code="invalid_model")
-        self.registry.default_model = model
-        self.registry.save()
-        return web.json_response({"default_model": model})
+        except ControlError as e:
+            return self._service_error(e)
 
     async def _settings(self, request: web.Request) -> web.Response:
         try:
             data = await self._json(request)
+            return web.json_response(self.service.update_settings(data))
         except ValueError as e:
             return _error(str(e), status=400, code="invalid_settings")
-        reg = self.registry
-        try:
-            if "unavailable_model_policy" in data:
-                policy = str(data["unavailable_model_policy"])
-                if policy not in UNAVAILABLE_MODEL_POLICIES:
-                    raise ValueError(f"invalid unavailable_model_policy: {policy!r}")
-                reg.unavailable_model_policy = policy
-            if "proxy_token" in data:
-                reg.proxy_token = str(data["proxy_token"] or "")
-            if "proxy_token_required" in data:
-                reg.proxy_token_required = bool(data["proxy_token_required"])
-            if "body_cap_enabled" in data:
-                reg.body_cap_enabled = bool(data["body_cap_enabled"])
-            if "max_body_mb" in data:
-                mb = float(data["max_body_mb"])
-                if mb < 0:
-                    raise ValueError("max_body_mb must be >= 0")
-                reg.max_body_mb = mb
-            if "max_concurrent_audio" in data:
-                n = int(data["max_concurrent_audio"])
-                if n < 1:
-                    raise ValueError("max_concurrent_audio must be >= 1")
-                reg.max_concurrent_audio = n
-            if "management_token" in data:
-                reg.management_token = str(data["management_token"] or "")
-            if "management_token_required" in data:
-                reg.management_token_required = bool(
-                    data["management_token_required"])
-            reg.save()
-            # Apply body-cap / audio-concurrency changes to the live listener.
-            self.proxy.update_limits()
-            return web.json_response(reg.snapshot())
-        except (ValueError, TypeError) as e:
-            return _error(str(e), status=400, code="invalid_settings")
+        except ControlError as e:
+            return self._service_error(e)
 
     async def _check(self, request: web.Request) -> web.Response:
-        eps = [e for e in self.registry.ordered() if e.enabled]
-        results = await asyncio.gather(
-            *(self.checker._check(e) for e in eps), return_exceptions=True)
-        out = []
-        for ep, res in zip(eps, results):
-            out.append({
-                "id": ep.id,
-                "name": ep.name,
-                "online": ep.online,
-                "last_error": ep.last_error,
-                "models": list(ep.models),
-                "error": None if not isinstance(res, Exception) else str(res),
-            })
-        return web.json_response({"checked": out})
+        return web.json_response(await self.service.check_now())
 
     async def _access(self, request: web.Request) -> web.Response:
         try:
@@ -328,18 +209,14 @@ class ManagementServer:
             limit = 200
         include_detail = request.query.get("detail", "0") in (
             "1", "true", "yes")
-        records = self.stats.recent(limit)
-        return web.json_response({
-            "access": [r.to_dict(include_detail=include_detail)
-                       for r in records],
-        })
+        return web.json_response(self.service.access(limit, include_detail))
 
     async def _access_detail(self, request: web.Request) -> web.Response:
-        rec = self.stats.get_record(request.match_info["record_id"])
-        if rec is None:
-            return _error("access record not found", status=404,
-                          code="not_found")
-        return web.json_response(rec.to_dict(include_detail=True))
+        try:
+            return web.json_response(self.service.access_detail(
+                request.match_info["record_id"]))
+        except ControlError as e:
+            return self._service_error(e)
 
     async def _logs(self, request: web.Request) -> web.Response:
         try:
@@ -347,8 +224,7 @@ class ManagementServer:
             limit = max(0, int(request.query.get("limit", "500")))
         except ValueError:
             after, limit = 0, 500
-        return web.json_response(self.log_buffer.since(after, limit))
+        return web.json_response(self.service.logs(after, limit))
 
     async def _shutdown(self, request: web.Request) -> web.Response:
-        self.shutdown_event.set()
-        return web.json_response({"status": "shutting_down"})
+        return web.json_response(self.service.shutdown())

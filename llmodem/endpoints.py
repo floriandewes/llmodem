@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import socket
 import threading
 import uuid
@@ -28,6 +29,11 @@ DEFAULT_CHECK_INTERVAL = 30  # seconds
 # In Docker it can be bound to 0.0.0.0 and protected with a bearer token.
 DEFAULT_MANAGEMENT_HOST = "127.0.0.1"
 DEFAULT_MANAGEMENT_PORT = 8765
+
+# Browser UI listener. It is separate from the management API so the browser
+# can use a session/CSRF-protected BFF while the management API stays internal.
+DEFAULT_WEB_HOST = "127.0.0.1"
+DEFAULT_WEB_PORT = 8080
 
 # Cap on one proxied request body. aiohttp defaults to 1 MiB, far too small
 # for audio transcription uploads (a 25 MB episode is routine), so raise it.
@@ -351,6 +357,13 @@ class Registry:
         self.management_port: int = DEFAULT_MANAGEMENT_PORT
         self.management_token: str = ""
         self.management_token_required: bool = False
+        # Browser UI listener + auth/session settings.
+        self.web_host: str = DEFAULT_WEB_HOST
+        self.web_port: int = DEFAULT_WEB_PORT
+        self.web_token: str = ""
+        self.web_token_required: bool = False
+        self.web_session_secret: str = ""
+        self.web_secure_cookie: bool = False
         if autoload:
             self.load()
 
@@ -418,6 +431,21 @@ class Registry:
         mreq = mgmt.get("require_token")
         self.management_token_required = (
             bool(mreq) if mreq is not None else bool(self.management_token))
+        web = data.get("web", {}) or {}
+        self.web_host = web.get("host", DEFAULT_WEB_HOST)
+        try:
+            self.web_port = int(web.get("port", DEFAULT_WEB_PORT))
+        except (TypeError, ValueError):
+            self.web_port = DEFAULT_WEB_PORT
+        wtok = web.get("token", "")
+        self.web_token = wtok if isinstance(wtok, str) else ""
+        wreq = web.get("require_token")
+        self.web_token_required = (
+            bool(wreq) if wreq is not None else bool(self.web_token))
+        wsec = web.get("session_secret", "")
+        self.web_session_secret = wsec if isinstance(wsec, str) else ""
+        self.web_secure_cookie = _coerce_bool(
+            web.get("secure_cookie"), False)
 
     def _apply_env_overrides(self) -> None:
         """Apply LLMODEM_* environment overrides (Docker/deployments).
@@ -453,6 +481,25 @@ class Registry:
         if mreq is not None:
             self.management_token_required = mreq
 
+        whost = env.get("LLMODEM_WEB_HOST")
+        if whost is not None:
+            self.web_host = whost
+        wport = _env_int("LLMODEM_WEB_PORT")
+        if wport is not None:
+            self.web_port = wport
+        wtoken = env.get("LLMODEM_WEB_TOKEN")
+        if wtoken is not None:
+            self.web_token = wtoken
+        wreq = _env_bool("LLMODEM_WEB_REQUIRE_TOKEN")
+        if wreq is not None:
+            self.web_token_required = wreq
+        wsecret = env.get("LLMODEM_WEB_SESSION_SECRET")
+        if wsecret is not None:
+            self.web_session_secret = wsecret
+        wsecure = _env_bool("LLMODEM_WEB_SECURE_COOKIE")
+        if wsecure is not None:
+            self.web_secure_cookie = wsecure
+
     def save(self) -> None:
         with self._lock:
             data = {
@@ -470,6 +517,12 @@ class Registry:
                                "port": self.management_port,
                                "token": self.management_token,
                                "require_token": self.management_token_required},
+                "web": {"host": self.web_host,
+                        "port": self.web_port,
+                        "token": self.web_token,
+                        "require_token": self.web_token_required,
+                        "session_secret": self.web_session_secret,
+                        "secure_cookie": self.web_secure_cookie},
             }
             self._path.parent.mkdir(parents=True, exist_ok=True)
             # Write atomically (tmp + os.replace) so a crash mid-save can never
@@ -510,6 +563,12 @@ class Registry:
                                "port": self.management_port,
                                "token": self.management_token,
                                "require_token": self.management_token_required},
+                "web": {"host": self.web_host,
+                        "port": self.web_port,
+                        "token": self.web_token,
+                        "require_token": self.web_token_required,
+                        "session_secret": self.web_session_secret,
+                        "secure_cookie": self.web_secure_cookie},
             }
 
     def apply_snapshot(self, data: dict[str, Any]) -> None:
@@ -565,6 +624,32 @@ class Registry:
             mreq = mgmt.get("require_token")
             self.management_token_required = (
                 bool(mreq) if mreq is not None else bool(self.management_token))
+            web = data.get("web", {}) or {}
+            self.web_host = web.get("host", DEFAULT_WEB_HOST)
+            try:
+                self.web_port = int(web.get("port", DEFAULT_WEB_PORT))
+            except (TypeError, ValueError):
+                self.web_port = DEFAULT_WEB_PORT
+            wtok = web.get("token", "")
+            self.web_token = wtok if isinstance(wtok, str) else ""
+            wreq = web.get("require_token")
+            self.web_token_required = (
+                bool(wreq) if wreq is not None else bool(self.web_token))
+            wsec = web.get("session_secret", "")
+            self.web_session_secret = wsec if isinstance(wsec, str) else ""
+            self.web_secure_cookie = _coerce_bool(
+                web.get("secure_cookie"), False)
+
+    def ensure_web_session_secret(self) -> str:
+        """Return a persistent session-signing secret, generating one if needed."""
+        with self._lock:
+            if not self.web_session_secret:
+                self.web_session_secret = secrets.token_urlsafe(32)
+                try:
+                    self.save()
+                except OSError:  # pragma: no cover - read-only deployments
+                    pass
+            return self.web_session_secret
 
     @classmethod
     def from_snapshot(cls, data: dict[str, Any],

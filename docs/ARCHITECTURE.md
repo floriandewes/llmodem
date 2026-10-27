@@ -22,24 +22,26 @@ It has two parallel planes:
 
 The two planes share an in-memory `Registry` (config + live state) and a
 `Stats` object (counters + access log) **inside the daemon**. The TUI is a
-client of the daemon's management API and no longer owns the proxy/checker.
+client of the daemon's management API; the browser UI is a session-protected
+BFF served by the daemon. Neither frontend owns the proxy/checker.
 
 ## 2. Process model & threading
 
 llmodem runs as two processes by default:
 
 - **`llmodem daemon`** (`llmodem.daemon`) — owns `Registry`, `Checker`, `Proxy`,
-  `Stats`, config writes, the PID/liveness file, the log buffer, and the local
-  management API. It can run headless (Docker/systemd); the container image
-  runs this process as UID 10001 with `LLMODEM_DIR=/data` and a healthcheck.
+  `Stats`, config writes, the PID/liveness file, the log buffer, the local
+  management API, and the browser UI/BFF. It can run headless
+  (Docker/systemd); the container image runs this process as UID 10001 with
+  `LLMODEM_DIR=/data` and a healthcheck.
 - **`llmodem tui`** (`llmodem.cli` + `llmodem.app`) — Textual UI that attaches
   to a running daemon through `ControlClient`/`DaemonBackend`. Quitting it does
   not stop the proxy.
 
 Inside the daemon:
 
-- The daemon's main asyncio loop owns the checker tasks and the management API
-  server.
+- The daemon's main asyncio loop owns the checker tasks, the management API
+  server, and the browser BFF server.
 - The **proxy** (`Proxy`) is an aiohttp `web.Application` served on a dedicated
   background thread + its own event loop, isolating SSE relay I/O from the
   checker/management loop.
@@ -61,8 +63,12 @@ llmodem/
   cli.py        CLI: tui / daemon / start / stop / status
   daemon.py     headless daemon lifecycle, PID/log handling, signals
   management.py local control-plane HTTP API (state, CRUD, settings, logs)
-  control.py    ControlClient used by the TUI (and future web UI)
+  control_service.py shared control operations (management + web BFF)
+  control.py    ControlClient used by the TUI
   backend.py    LocalBackend (embedded) and DaemonBackend (remote TUI)
+  web.py        browser UI/BFF server (sessions, CSRF, chat relay)
+  web_auth.py   signed session cookie + CSRF helpers
+  webui/        static HTML/CSS/JS (Pico CSS, vanilla ES modules)
   proxy.py      aiohttp OpenAI-compatible proxy (routing, rewriting, fallback)
   checker.py    asyncio background health/model/metrics engine (one task/endpoint)
   endpoints.py  Endpoint + Registry (config, persistence, URL normalisation,
@@ -124,15 +130,30 @@ Checker task (per enabled endpoint, every check_interval_s)
 TUI action (add/edit/delete/reorder/settings/probe/inspect)
   -> ControlClient (HTTP /api/v1, optional bearer token)
        -> ManagementServer in the daemon
+            -> ControlService
             - validates + mutates Registry (single writer)
             - reconciles checker tasks / applies live limits
             - returns a snapshot or command result
   -> TUI refreshes its read-only Registry view from /state
 ```
 
-Access records are summarised in `/state`; the full prompt/reply is fetched by
-id only when the inspect dialog opens. Daemon logs are exposed via `/logs` so
-the TUI debug panel has parity with the old single-process mode.
+### 4.2b Browser path (web UI -> daemon)
+
+```
+Browser (Pico CSS + vanilla ES modules)
+  -> POST /ui/api/login (web token) -> signed HttpOnly session + CSRF token
+  -> /ui/api/* with session cookie (+ X-CSRF-Token for mutations)
+       -> WebServer in the daemon
+            -> ControlService (same validation/mutations as management API)
+            - state snapshots, endpoint/model/settings commands
+            - access detail and daemon logs
+            - /ui/api/chat relays SSE to the local proxy
+```
+
+The browser never receives the management token. Access records are summarised
+in state; full prompt/reply is fetched by id only when inspected. Daemon logs
+are exposed via `/logs` so the TUI/web log panels have parity with the old
+single-process mode.
 
 ### 4.3 Configuration persistence
 
@@ -196,6 +217,9 @@ the client sees a stable, consistent model id.
 | `proxy.host` / `proxy.port` | str/int | local listener address |
 | `management.host` / `management.port` | str/int | local control-plane listener (loopback by default) |
 | `management.token` / `management.require_token` | str/bool | optional bearer token for the control plane |
+| `web.host` / `web.port` | str/int | browser UI listener (loopback by default) |
+| `web.token` / `web.require_token` | str/bool | browser login token + enforcement |
+| `web.session_secret` / `web.secure_cookie` | str/bool | session signing secret and HTTPS cookie flag |
 
 Runtime files under `LLMODEM_DIR`: `llmodem-daemon.json` (pid, URLs, config
 path) and `llmodem-daemon.log` (detached daemon output).
@@ -233,7 +257,10 @@ indices to `0..n-1` before writing, so order is always contiguous.
 - The management API can read API keys and mutate the whole config. It binds
   loopback by default; if exposed, enable `management.require_token` with a
   token. `/api/v1/health` is intentionally ungated for liveness/auto-start.
-  Proxy-token and management-token enforcement are independent.
+- The web UI binds loopback by default. It uses a separate `web.token`, signed
+  HttpOnly session cookies, and CSRF headers for mutations. The browser never
+  sees the management token. `/ui/health` is ungated. Proxy, management, and
+  web token enforcement are independent.
 
 ## 8. Known limitations
 
@@ -277,6 +304,8 @@ configs, so they can be run in parallel:
   quitting the TUI leaves the daemon/proxy running.
 - `tests/test_docker.py` — environment-override precedence, optional Textual
   dependency, and Docker asset wiring (Dockerfile/compose/smoke script).
+- `tests/test_web.py` — web static assets/security headers, login/session/CSRF,
+  endpoint CRUD/settings/probing, open-mode sessions, and streaming chat.
 
 Run with `.venv/bin/python -m pytest tests/ [-n N]`.
 

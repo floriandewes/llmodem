@@ -1,7 +1,7 @@
 # llmodem roadmap — daemon split, Docker, web UI
 
-**Status:** Step 1 (daemon/TUI split) and Step 2 (Docker distribution) are
-implemented in this tree. Step 3 (web UI) is planned but not yet started.
+**Status:** Steps 1–3 are implemented in this tree: daemon/TUI split, Docker
+distribution, and the browser UI/BFF.
 
 This is the working plan for turning llmodem from a single-process TUI+proxy
 into a service that can run headless, in Docker, and be configured from a web
@@ -55,22 +55,24 @@ and a clean shutdown/liveness story.
 - Decide whether Textual is an optional dependency for the runtime image; the
   daemon must not need a terminal.
 
-### Step 3 — Web interface
+### Step 3 — Web interface — DONE
 
 **Goal:** configure and monitor llmodem from a browser with the same capability
 as the TUI.
 
-- Serve the web UI from the daemon (or a companion web process in the same
-  container) using the Step 1 management API.
-- Views: endpoints (add/edit/delete/enable/reorder), models/default/order,
-  settings (routing, security, audio), live endpoint status/metrics, access log
-  and record inspection, probe-now, logs, and a chat panel.
-- Authentication: management token, secure cookie/session for the browser,
-  CSRF protection for mutating requests, and no token leakage in URLs.
-- Responsive/accessible layout; explicit confirmation for destructive actions.
-- Tests: API contract tests, browser smoke tests (headless), auth/CSRF tests.
-- Docker image serves the web UI on the management port; document TLS
-  termination/reverse-proxy deployment.
+Implemented:
+
+- Browser UI served by the daemon on a separate web listener, with a
+  session-protected BFF (`/ui/api`) over the shared `ControlService`.
+- Views: dashboard, endpoints, models, settings, access inspection, logs, and
+  streaming chat. Pico CSS (MIT) + vanilla ES modules; no Node build step.
+- Separate web token, signed HttpOnly session cookies, CSRF enforcement,
+  login rate limiting, security headers, and no management-token exposure to
+  the browser.
+- Docker exposes the web UI on 8080; docs cover token enforcement, secure
+  cookies behind TLS, and the smoke test.
+- Tests: `tests/test_web.py` covers assets/auth/CSRF/CRUD/chat; daemon and
+  Docker smoke tests verify the web listener.
 
 ---
 
@@ -206,5 +208,5 @@ Acceptance criteria for Step 1:
   timeout; the TUI uses a longer timeout and reports failures.
 - Snapshot polling every 2 s must not become expensive with large access
   records; state returns summaries and detail is fetched on demand.
-- Management API auth for Docker/web is intentionally minimal in Step 1; Step 3
-  adds browser sessions/CSRF and TLS guidance.
+- Management API auth was intentionally minimal in Step 1; Step 3 added
+  browser sessions/CSRF and TLS guidance.
