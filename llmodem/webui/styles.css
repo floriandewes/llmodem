@@ -1,25 +1,25 @@
 /* llmodem web UI. Self-contained; no framework and no external assets. */
 
 :root {
-  color-scheme: dark;
-  --bg: #0e0f0c;
-  --sidebar: #0a0b09;
-  --surface: #161814;
-  --raised: #1e211b;
-  --hover: rgba(243, 240, 232, 0.045);
-  --line: rgba(243, 240, 232, 0.08);
-  --line-strong: rgba(243, 240, 232, 0.16);
-  --text: #f3f0e8;
-  --muted: #9c988d;
-  --faint: #6e6b61;
-  --paper: #f3f0e8;
-  --ink: #14150f;
-  --brass: #c6a15b;
-  --ok: #8fceab;
-  --ok-bg: rgba(143, 206, 171, 0.12);
-  --bad: #e08b84;
-  --bad-bg: rgba(224, 139, 132, 0.12);
-  --shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  color-scheme: light;
+  --bg: #f7f7f8;
+  --sidebar: #ffffff;
+  --surface: #ffffff;
+  --raised: #f0f0f2;
+  --hover: rgba(0, 0, 0, 0.04);
+  --line: rgba(0, 0, 0, 0.08);
+  --line-strong: rgba(0, 0, 0, 0.14);
+  --text: #1c1c1e;
+  --muted: #5f5f66;
+  --faint: #8a8a92;
+  --paper: #1c1c1e;
+  --ink: #ffffff;
+  --accent: #3c6ee0;
+  --ok: #1b7f4a;
+  --ok-bg: rgba(27, 127, 74, 0.1);
+  --bad: #c43832;
+  --bad-bg: rgba(196, 56, 50, 0.08);
+  --shadow: 0 16px 48px rgba(20, 20, 24, 0.12);
   --radius: 12px;
   --sans: "SF Pro Text", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
@@ -67,7 +67,7 @@ h1, h2, h3, p {
 }
 
 :focus-visible {
-  outline: 2px solid var(--brass);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
@@ -107,7 +107,7 @@ h1, h2, h3, p {
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: #fff;
+  background: #000;
 }
 
 .btn-ghost {
@@ -151,13 +151,13 @@ h1, h2, h3, p {
   height: 34px;
   padding: 0 12px;
   background: var(--bad);
-  color: #1a100f;
+  color: #fff;
   font-size: 13px;
   font-weight: 550;
 }
 
 #confirm-yes.btn-danger:hover:not(:disabled) {
-  background: #e7a29c;
+  background: #a82e29;
 }
 
 .btn-block {
@@ -178,7 +178,7 @@ h1, h2, h3, p {
   width: 28px;
   height: 28px;
   flex: none;
-  color: var(--brass);
+  color: var(--text);
 }
 
 .brand-text {
@@ -299,6 +299,7 @@ h1, h2, h3, p {
 .view-btn.active {
   background: var(--raised);
   color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--line);
 }
 
 .nav-rule {
@@ -603,8 +604,8 @@ tbody tr:hover td {
 }
 
 .status-accent {
-  color: var(--brass);
-  background: rgba(198, 161, 91, 0.14);
+  color: var(--accent);
+  background: rgba(60, 110, 224, 0.1);
 }
 
 .tag {
@@ -683,14 +684,14 @@ input::placeholder {
 
 input:focus,
 select:focus {
-  border-color: var(--brass);
+  border-color: var(--accent);
   outline: none;
 }
 
 select {
   appearance: none;
   padding-right: 32px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%239c988d' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%235f5f66' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 10px center;
 }
@@ -813,8 +814,8 @@ input[type="radio"]:checked::after {
   padding: 14px 16px;
   border-radius: var(--radius);
   border: 1px solid var(--line);
-  background: #090a08;
-  color: #d8d3c6;
+  background: var(--bg);
+  color: #2a2a2e;
   font-family: var(--mono);
   font-size: 12px;
   line-height: 1.55;
@@ -877,8 +878,8 @@ input[type="radio"]:checked::after {
 }
 
 .chat-message.user .text {
-  background: var(--paper);
-  color: var(--ink);
+  background: #ececef;
+  color: var(--text);
   border-color: transparent;
 }
 
@@ -923,7 +924,7 @@ dialog.dialog-wide {
 }
 
 dialog::backdrop {
-  background: rgba(6, 7, 5, 0.72);
+  background: rgba(28, 28, 30, 0.32);
 }
 
 .dialog-body {
@@ -996,7 +997,7 @@ dialog::backdrop {
   padding: 12px 14px;
   border-radius: 10px;
   border: 1px solid var(--line-strong);
-  background: var(--raised);
+  background: #fff;
   color: var(--text);
   box-shadow: var(--shadow);
   font-size: 13px;
