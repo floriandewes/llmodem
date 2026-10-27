@@ -19,6 +19,7 @@ normalisation, and capability-name heuristics.
 | `DEFAULT_PROXY_HOST` | `"127.0.0.1"` | |
 | `DEFAULT_PROXY_PORT` | `8000` | |
 | `DEFAULT_CHECK_INTERVAL` | `30` | seconds |
+| `DEFAULT_MANAGEMENT_HOST` / `DEFAULT_MANAGEMENT_PORT` | `127.0.0.1` / `8765` | local control-plane listener |
 | `DEFAULT_MAX_BODY_MB` / `DEFAULT_BODY_CAP_ENABLED` | `512.0` / `True` | proxy request-body cap (Settings → Audio) |
 | `DEFAULT_MAX_CONCURRENT_AUDIO` | `1` | serialize whisper audio jobs |
 | `ENDPOINT_SERVICES` / `DEFAULT_ENDPOINT_SERVICE` | `auto/chat/audio/embedding/image` / `auto` | per-endpoint declared service |
@@ -94,6 +95,14 @@ CRUD / queries:
 - `model_order` / `move_model(model, delta)` — the user's model ordering, which
   also drives the fallback chain (`model_fallback_chain()` /
   `fallback_model_order()`).
+- `snapshot()` — serialisable full state (persisted config + endpoint runtime
+  state) for the daemon control plane.
+- `apply_snapshot(data)` — replace the in-memory view from a daemon snapshot
+  without writing config (used by the TUI's remote backend).
+- `from_snapshot(data, path=None)` — construct a read-only Registry view.
+- `management_host` / `management_port` / `management_token` /
+  `management_token_required` — local control-plane settings (persisted under
+  `management`).
 - `proxy_token` — optional access token for the local listener (persisted as
   `proxy.token`).
 - `proxy_token_required` — on/off switch (persisted as `proxy.require_token`)
@@ -247,8 +256,9 @@ Thread-safe request statistics.
 Immutable-ish record of one proxied request: `ts` (epoch float), `endpoint_name`,
 `requested_model`, `served_model`, `action`, `status`, `duration_ms`,
 `tokens_in`/`tokens_out` (default 0), `note`, `source_ip` (client address),
-`prompt`/`reply`. `as_row()` renders the ACCESS display row; the inspect modal
-leads with `source_ip`.
+`prompt`/`reply`, and a stable `id` (used by the control plane to fetch detail
+on demand). `as_row()` renders the ACCESS display row; the inspect modal leads
+with `source_ip`. `to_dict()`/`from_dict()` serialise summaries or full detail.
 
 ### `@dataclass EndpointStats`
 Per-endpoint aggregates: `requests`, `errors`, `total_duration_ms`,
@@ -262,9 +272,12 @@ Per-endpoint aggregates: `requests`, `errors`, `total_duration_ms`,
 - `record(rec)` — matches the `EndpointStats` by endpoint *name* (with a
   fallback that keys by the raw name if unknown), increments counters, treats
   `status >= 400` or `0` as an error, appends to the bounded deque log.
-- `all_stats()`, `stats_for(ep_id)`, `recent(n=20)`, `uptime`.
+- `all_stats()`, `stats_for(ep_id)`, `recent(n=20)`, `get_record(id)`,
+  `snapshot(n, include_detail=False)`, `from_records(records)`, `uptime`.
 
-Internally a bounded deque (`maxlen=500`) keeps memory bounded.
+Internally a bounded deque (`maxlen=500`) keeps memory bounded. The daemon
+serves summaries via the management API; full prompt/reply detail is fetched
+by record id only when requested.
 
 ---
 
@@ -388,8 +401,15 @@ All modals use the shared `.modal` size (80% of the screen) and are centred.
   `display: none` — the panel is **fully removed** from the layout, not shrunk
   to a thin handle. History is retained while collapsed and re-shown on
   re-open.
-- Lifecycle: `on_mount` starts proxy + checker and sets the subtitle to the
-  proxy URL; `on_unmount` stops refresh, checker, proxy.
+- Lifecycle: `on_mount` starts the configured backend. In daemon mode
+  (`LlmodemApp(client=...)`) this only attaches/refreshes; quitting the TUI
+  does **not** stop the daemon. In embedded mode (`LlmodemApp(registry)`) it
+  starts/stops the in-process proxy + checker for tests/`--embedded`.
+- All endpoint/settings/probe mutations go through `LocalBackend` or
+  `DaemonBackend`; the TUI no longer writes the Registry directly.
+- `_refresh_all` pulls a snapshot from the daemon in remote mode, updates the
+  read-only Registry/Stats views, and also appends daemon log records to the
+  debug panel.
 - Status rendering: disabled / checking… / UP (with metrics) / online / DOWN.
 - Load column renders tokens/s, queue, running, GPU util from scraped metrics.
 - Models table is capped at 300 rows for display.
@@ -398,6 +418,68 @@ All modals use the shared `.modal` size (80% of the screen) and are centred.
 Installs a `TuiLogHandler` on the root logger (capturing application log output
 into the in-TUI debug panel instead of stderr, so the terminal top stays clean),
 builds a `Registry` (from default `CONFIG_PATH`), and runs `LlmodemApp(reg).run()`.
+This is the embedded entrypoint; the CLI/daemon-backed path is `cli.py`.
+
+---
+
+## `llmodem/cli.py`
+
+Primary console entrypoint (`llmodem = "llmodem.cli:main"`). Subcommands:
+
+- `tui` (default, `--no-start`, `--embedded`) — ensure a daemon is healthy,
+  then attach `LlmodemApp(client=...)`; `--embedded` uses the historical
+  single-process `LlmodemApp(registry)` mode.
+- `daemon` — run `daemon.main()` in the foreground.
+- `start` — spawn a detached daemon with `LLMODEM_DIR`/`PYTHONPATH` set, wait
+  for `/api/v1/health`, print URLs.
+- `stop` — request `/api/v1/shutdown`, fall back to SIGTERM via the PID file.
+- `status` — print daemon health.
+
+---
+
+## `llmodem/daemon.py`
+
+Headless daemon lifecycle: validates that proxy/management ports differ, starts
+`Proxy` + `Checker` + `ManagementServer`, writes/removes
+`llmodem-daemon.json`, installs SIGTERM/SIGINT handlers, and stops all
+components cleanly. `setup_logging()` installs stdout + `LogBufferHandler` so
+logs are both visible and available to the control plane.
+
+---
+
+## `llmodem/management.py`
+
+Local control-plane aiohttp API under `/api/v1` (see `docs/DAEMON.md` for the
+route table). Includes optional bearer-token auth (`/health` ungated), state
+snapshots, endpoint CRUD/reorder, settings (applied live), immediate probes,
+access summaries/detail, log polling, and graceful shutdown. The management
+runner disables per-request access logs so the TUI debug panel is not flooded
+by its own 2 s polling.
+
+---
+
+## `llmodem/control.py`
+
+`ControlClient` — synchronous httpx client for the management API, used by the
+TUI and available to the future web UI. `connect_host()` maps `0.0.0.0`/empty
+binds to loopback for local clients. `ControlError` carries HTTP status/code.
+
+---
+
+## `llmodem/backend.py`
+
+- `LocalBackend` — historical in-process TUI+proxy/checker mode (tests,
+  `--embedded`).
+- `DaemonBackend` — remote mode: refreshes read-only Registry/Stats snapshots,
+  sends mutations through `ControlClient`, fetches access detail/logs, and
+  deliberately does not stop the daemon on TUI unmount.
+
+---
+
+## `llmodem/logbuf.py`
+
+Bounded sequence-numbered log buffer + logging handler used by the daemon; the
+management API exposes entries via `/logs` for the TUI/web log panel.
 
 ---
 
@@ -414,4 +496,4 @@ directly: `.venv/bin/python seed_config.py`.
 ## `run.sh`
 
 `exec .venv/bin/python -m llmodem` from the project directory. Convenience
-launcher only.
+launcher only; this now auto-starts the daemon and opens the TUI.

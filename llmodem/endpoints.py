@@ -23,6 +23,12 @@ DEFAULT_PROXY_HOST = "0.0.0.0"  # bind all interfaces: reachable from outside
 DEFAULT_PROXY_PORT = 8000
 DEFAULT_CHECK_INTERVAL = 30  # seconds
 
+# Local management/control API used by the TUI (and later the web UI). It is
+# loopback-only by default because it can mutate config and read access logs.
+# In Docker it can be bound to 0.0.0.0 and protected with a bearer token.
+DEFAULT_MANAGEMENT_HOST = "127.0.0.1"
+DEFAULT_MANAGEMENT_PORT = 8765
+
 # Cap on one proxied request body. aiohttp defaults to 1 MiB, far too small
 # for audio transcription uploads (a 25 MB episode is routine), so raise it.
 # Both the on/off switch and the size are tunable from Settings -> Audio and
@@ -250,6 +256,45 @@ class Endpoint:
             scrape_metrics=d.get("scrape_metrics", True),
         )
 
+    def to_snapshot(self) -> dict[str, Any]:
+        """Persisted config + live runtime state for the control plane."""
+        d = self.to_dict()
+        d["runtime"] = {
+            "online": self.online,
+            "latency_ms": self.latency_ms,
+            "last_error": self.last_error,
+            "last_checked": self.last_checked,
+            "models": list(self.models),
+            "capabilities": {k: list(v) for k, v in self.capabilities.items()},
+            "metrics": dict(self.metrics),
+            "metrics_error": self.metrics_error,
+        }
+        return d
+
+    def apply_runtime(self, runtime: Optional[dict[str, Any]]) -> None:
+        """Restore live probe state from a daemon snapshot (TUI view)."""
+        runtime = runtime or {}
+        self.online = runtime.get("online")
+        self.latency_ms = runtime.get("latency_ms")
+        self.last_error = runtime.get("last_error")
+        self.last_checked = runtime.get("last_checked")
+        models = runtime.get("models")
+        self.models = [m for m in models if isinstance(m, str)] if isinstance(models, list) else []
+        caps = runtime.get("capabilities")
+        self.capabilities = ({
+            str(k): [m for m in v if isinstance(m, str)]
+            for k, v in caps.items() if isinstance(v, list)
+        } if isinstance(caps, dict) else {})
+        metrics = runtime.get("metrics")
+        self.metrics = dict(metrics) if isinstance(metrics, dict) else {}
+        self.metrics_error = runtime.get("metrics_error")
+
+    @classmethod
+    def from_snapshot(cls, d: dict[str, Any]) -> "Endpoint":
+        ep = cls.from_dict(d)
+        ep.apply_runtime(d.get("runtime"))
+        return ep
+
     def __repr__(self) -> str:
         return f"<Endpoint {self.name} {self.base_url} online={self.online}>"
 
@@ -257,7 +302,7 @@ class Endpoint:
 class Registry:
     """Owning store for endpoints. Thread-safe-ish (callers hold _lock)."""
 
-    def __init__(self, path: Path = CONFIG_PATH) -> None:
+    def __init__(self, path: Path = CONFIG_PATH, *, autoload: bool = True) -> None:
         self._path = path
         self._lock = threading.RLock()
         self.endpoints: list[Endpoint] = []
@@ -276,7 +321,13 @@ class Registry:
         self.body_cap_enabled: bool = DEFAULT_BODY_CAP_ENABLED
         self.max_body_mb: float = DEFAULT_MAX_BODY_MB
         self.max_concurrent_audio: int = DEFAULT_MAX_CONCURRENT_AUDIO
-        self.load()
+        # Local management/control API (TUI -> daemon, web UI later).
+        self.management_host: str = DEFAULT_MANAGEMENT_HOST
+        self.management_port: int = DEFAULT_MANAGEMENT_PORT
+        self.management_token: str = ""
+        self.management_token_required: bool = False
+        if autoload:
+            self.load()
 
     # ---- persistence ----
     def load(self) -> None:
@@ -288,39 +339,57 @@ class Registry:
             except Exception as e:
                 print(f"[llmodem] config parse error: {e}")
                 return
-            self.endpoints = [Endpoint.from_dict(e) for e in data.get("endpoints", [])]
-            self.endpoints.sort(key=lambda e: e.order)
-            self.default_model = data.get("default_model")
-            self.unavailable_model_policy = _coerce_choice(
-                data.get("unavailable_model_policy"), UNAVAILABLE_MODEL_POLICIES,
-                DEFAULT_UNAVAILABLE_MODEL_POLICY)
-            self.model_order = [m for m in data.get("model_order", [])
-                                if isinstance(m, str)]
-            proxy = data.get("proxy", {})
-            self.proxy_host = proxy.get("host", DEFAULT_PROXY_HOST)
+            self._apply_config(data)
+
+    def _apply_config(self, data: dict[str, Any]) -> None:
+        """Populate settings from a config-shaped dict (load/snapshot)."""
+        self.endpoints = [Endpoint.from_dict(e) for e in data.get("endpoints", [])]
+        self.endpoints.sort(key=lambda e: e.order)
+        self.default_model = data.get("default_model")
+        self.unavailable_model_policy = _coerce_choice(
+            data.get("unavailable_model_policy"), UNAVAILABLE_MODEL_POLICIES,
+            DEFAULT_UNAVAILABLE_MODEL_POLICY)
+        self.model_order = [m for m in data.get("model_order", [])
+                            if isinstance(m, str)]
+        proxy = data.get("proxy", {}) or {}
+        self.proxy_host = proxy.get("host", DEFAULT_PROXY_HOST)
+        try:
             self.proxy_port = int(proxy.get("port", DEFAULT_PROXY_PORT))
-            token = proxy.get("token", "")
-            self.proxy_token = token if isinstance(token, str) else ""
-            # Legacy configs had no switch: a configured token implied
-            # enforcement, so default to that when the key is absent.
-            req = proxy.get("require_token")
-            self.proxy_token_required = (
-                bool(req) if req is not None else bool(self.proxy_token))
-            # Body-size cap + audio concurrency (Settings -> Audio tab). Invalid
-            # values fall back to the defaults rather than crashing startup.
-            self.body_cap_enabled = _coerce_bool(
-                proxy.get("body_cap_enabled"), DEFAULT_BODY_CAP_ENABLED)
-            try:
-                self.max_body_mb = float(
-                    proxy.get("max_body_mb", DEFAULT_MAX_BODY_MB))
-            except (TypeError, ValueError):
-                self.max_body_mb = DEFAULT_MAX_BODY_MB
-            try:
-                self.max_concurrent_audio = max(
-                    1, int(proxy.get("max_concurrent_audio",
-                                     DEFAULT_MAX_CONCURRENT_AUDIO)))
-            except (TypeError, ValueError):
-                self.max_concurrent_audio = DEFAULT_MAX_CONCURRENT_AUDIO
+        except (TypeError, ValueError):
+            self.proxy_port = DEFAULT_PROXY_PORT
+        token = proxy.get("token", "")
+        self.proxy_token = token if isinstance(token, str) else ""
+        # Legacy configs had no switch: a configured token implied
+        # enforcement, so default to that when the key is absent.
+        req = proxy.get("require_token")
+        self.proxy_token_required = (
+            bool(req) if req is not None else bool(self.proxy_token))
+        # Body-size cap + audio concurrency (Settings -> Audio tab). Invalid
+        # values fall back to the defaults rather than crashing startup.
+        self.body_cap_enabled = _coerce_bool(
+            proxy.get("body_cap_enabled"), DEFAULT_BODY_CAP_ENABLED)
+        try:
+            self.max_body_mb = float(
+                proxy.get("max_body_mb", DEFAULT_MAX_BODY_MB))
+        except (TypeError, ValueError):
+            self.max_body_mb = DEFAULT_MAX_BODY_MB
+        try:
+            self.max_concurrent_audio = max(
+                1, int(proxy.get("max_concurrent_audio",
+                                 DEFAULT_MAX_CONCURRENT_AUDIO)))
+        except (TypeError, ValueError):
+            self.max_concurrent_audio = DEFAULT_MAX_CONCURRENT_AUDIO
+        mgmt = data.get("management", {}) or {}
+        self.management_host = mgmt.get("host", DEFAULT_MANAGEMENT_HOST)
+        try:
+            self.management_port = int(mgmt.get("port", DEFAULT_MANAGEMENT_PORT))
+        except (TypeError, ValueError):
+            self.management_port = DEFAULT_MANAGEMENT_PORT
+        mtok = mgmt.get("token", "")
+        self.management_token = mtok if isinstance(mtok, str) else ""
+        mreq = mgmt.get("require_token")
+        self.management_token_required = (
+            bool(mreq) if mreq is not None else bool(self.management_token))
 
     def save(self) -> None:
         with self._lock:
@@ -335,6 +404,10 @@ class Registry:
                           "body_cap_enabled": self.body_cap_enabled,
                           "max_body_mb": self.max_body_mb,
                           "max_concurrent_audio": self.max_concurrent_audio},
+                "management": {"host": self.management_host,
+                               "port": self.management_port,
+                               "token": self.management_token,
+                               "require_token": self.management_token_required},
             }
             self._path.parent.mkdir(parents=True, exist_ok=True)
             # Write atomically (tmp + os.replace) so a crash mid-save can never
@@ -355,6 +428,88 @@ class Registry:
         # re-sorting on stale order values — is what makes move() effective.
         for i, e in enumerate(self.endpoints):
             e.order = i
+
+    # ---- control-plane snapshots ----
+    def snapshot(self) -> dict[str, Any]:
+        """Full daemon state for the TUI/web control plane."""
+        with self._lock:
+            return {
+                "endpoints": [e.to_snapshot() for e in self.ordered()],
+                "default_model": self.default_model,
+                "unavailable_model_policy": self.unavailable_model_policy,
+                "model_order": list(self.model_order),
+                "proxy": {"host": self.proxy_host, "port": self.proxy_port,
+                          "token": self.proxy_token,
+                          "require_token": self.proxy_token_required,
+                          "body_cap_enabled": self.body_cap_enabled,
+                          "max_body_mb": self.max_body_mb,
+                          "max_concurrent_audio": self.max_concurrent_audio},
+                "management": {"host": self.management_host,
+                               "port": self.management_port,
+                               "token": self.management_token,
+                               "require_token": self.management_token_required},
+            }
+
+    def apply_snapshot(self, data: dict[str, Any]) -> None:
+        """Replace this Registry's in-memory view with a daemon snapshot.
+
+        Does **not** write config: the daemon is the single writer. Used by the
+        TUI's remote backend to render live state.
+        """
+        with self._lock:
+            self.endpoints = [Endpoint.from_snapshot(e)
+                              for e in data.get("endpoints", [])]
+            self.endpoints.sort(key=lambda e: e.order)
+            self.default_model = data.get("default_model")
+            self.unavailable_model_policy = _coerce_choice(
+                data.get("unavailable_model_policy"),
+                UNAVAILABLE_MODEL_POLICIES,
+                DEFAULT_UNAVAILABLE_MODEL_POLICY)
+            self.model_order = [m for m in data.get("model_order", [])
+                                if isinstance(m, str)]
+            proxy = data.get("proxy", {}) or {}
+            self.proxy_host = proxy.get("host", DEFAULT_PROXY_HOST)
+            try:
+                self.proxy_port = int(proxy.get("port", DEFAULT_PROXY_PORT))
+            except (TypeError, ValueError):
+                self.proxy_port = DEFAULT_PROXY_PORT
+            token = proxy.get("token", "")
+            self.proxy_token = token if isinstance(token, str) else ""
+            req = proxy.get("require_token")
+            self.proxy_token_required = (
+                bool(req) if req is not None else bool(self.proxy_token))
+            self.body_cap_enabled = _coerce_bool(
+                proxy.get("body_cap_enabled"), DEFAULT_BODY_CAP_ENABLED)
+            try:
+                self.max_body_mb = float(
+                    proxy.get("max_body_mb", DEFAULT_MAX_BODY_MB))
+            except (TypeError, ValueError):
+                self.max_body_mb = DEFAULT_MAX_BODY_MB
+            try:
+                self.max_concurrent_audio = max(
+                    1, int(proxy.get("max_concurrent_audio",
+                                     DEFAULT_MAX_CONCURRENT_AUDIO)))
+            except (TypeError, ValueError):
+                self.max_concurrent_audio = DEFAULT_MAX_CONCURRENT_AUDIO
+            mgmt = data.get("management", {}) or {}
+            self.management_host = mgmt.get("host", DEFAULT_MANAGEMENT_HOST)
+            try:
+                self.management_port = int(
+                    mgmt.get("port", DEFAULT_MANAGEMENT_PORT))
+            except (TypeError, ValueError):
+                self.management_port = DEFAULT_MANAGEMENT_PORT
+            mtok = mgmt.get("token", "")
+            self.management_token = mtok if isinstance(mtok, str) else ""
+            mreq = mgmt.get("require_token")
+            self.management_token_required = (
+                bool(mreq) if mreq is not None else bool(self.management_token))
+
+    @classmethod
+    def from_snapshot(cls, data: dict[str, Any],
+                      path: Optional[Path] = None) -> "Registry":
+        reg = cls(path=path or CONFIG_PATH, autoload=False)
+        reg.apply_snapshot(data)
+        return reg
 
     # ---- CRUD ----
     def add(self, name: str, base_url: str, api_key: str = "") -> Endpoint:
@@ -428,6 +583,10 @@ class Registry:
     def get(self, ep_id: str) -> Optional[Endpoint]:
         with self._lock:
             return next((e for e in self.endpoints if e.id == ep_id), None)
+
+    def get_by_name(self, name: str) -> Optional[Endpoint]:
+        with self._lock:
+            return next((e for e in self.endpoints if e.name == name), None)
 
     def ordered(self) -> list[Endpoint]:
         with self._lock:

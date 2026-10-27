@@ -14,3 +14,5 @@ venv/
 # Local environment / runtime config (regenerable via seed_config.py)
 config.json
 llmodem.log
+llmodem-daemon.json
+llmodem-daemon.log

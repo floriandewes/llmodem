@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
@@ -26,10 +27,52 @@ class AccessRecord:
     prompt: str = ""
     reply: str = ""
     usage_raw: dict = field(default_factory=dict)
+    # Stable id so the TUI/web can fetch full prompt/reply detail on demand.
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def as_row(self) -> tuple:
         return (self.source_ip or "-", self.requested_model or "-",
                 self.served_model or "-")
+
+    def to_dict(self, *, include_detail: bool = False) -> dict:
+        d = {
+            "id": self.id,
+            "ts": self.ts,
+            "endpoint_name": self.endpoint_name,
+            "requested_model": self.requested_model,
+            "served_model": self.served_model,
+            "action": self.action,
+            "status": self.status,
+            "duration_ms": self.duration_ms,
+            "tokens_in": self.tokens_in,
+            "tokens_out": self.tokens_out,
+            "note": self.note,
+            "source_ip": self.source_ip,
+        }
+        if include_detail:
+            d.update({"prompt": self.prompt, "reply": self.reply,
+                      "usage_raw": self.usage_raw})
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "AccessRecord":
+        return cls(
+            ts=float(d.get("ts", 0.0)),
+            endpoint_name=d.get("endpoint_name", "") or "",
+            requested_model=d.get("requested_model", "") or "",
+            served_model=d.get("served_model", "") or "",
+            action=d.get("action", "") or "",
+            status=int(d.get("status", 0) or 0),
+            duration_ms=float(d.get("duration_ms", 0.0) or 0.0),
+            tokens_in=int(d.get("tokens_in", 0) or 0),
+            tokens_out=int(d.get("tokens_out", 0) or 0),
+            note=d.get("note", "") or "",
+            source_ip=d.get("source_ip", "") or "",
+            prompt=d.get("prompt", "") or "",
+            reply=d.get("reply", "") or "",
+            usage_raw=d.get("usage_raw") or {},
+            id=d.get("id") or uuid.uuid4().hex,
+        )
 
 
 @dataclass
@@ -104,6 +147,35 @@ class Stats:
     def recent(self, n: int = 20) -> list[AccessRecord]:
         with self._lock:
             return list(self._log)[-n:]
+
+    def get_record(self, record_id: str) -> Optional[AccessRecord]:
+        with self._lock:
+            return next((r for r in self._log if r.id == record_id), None)
+
+    def snapshot(self, n: int = 200, *, include_detail: bool = False) -> dict:
+        """Serialisable stats + recent access records for the control plane."""
+        with self._lock:
+            return {
+                "uptime": time.time() - self._start,
+                "endpoints": [
+                    {"endpoint_id": s.endpoint_id, "name": s.name,
+                     "requests": s.requests, "errors": s.errors,
+                     "avg_latency_ms": s.avg_latency_ms,
+                     "tokens_in": s.tokens_in, "tokens_out": s.tokens_out}
+                    for s in self._endpoints.values()
+                ],
+                "access": [r.to_dict(include_detail=include_detail)
+                           for r in list(self._log)[-n:]],
+            }
+
+    @classmethod
+    def from_records(cls, records: list[dict], max_log: int = 500) -> "Stats":
+        """Build a read-only Stats view from daemon access records."""
+        s = cls(max_log=max_log)
+        with s._lock:
+            for d in records:
+                s._log.append(AccessRecord.from_dict(d))
+        return s
 
     @property
     def uptime(self) -> float:

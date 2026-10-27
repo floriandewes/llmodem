@@ -20,39 +20,59 @@ It has two parallel planes:
   endpoints for availability, model lists, capabilities and Prometheus metrics,
   and persists configuration to disk. This is the "control path".
 
-The two planes share an in-memory `Registry` (config + live state) and a `Stats`
-object (counters + access log). The TUI and proxy run in the **same process**.
+The two planes share an in-memory `Registry` (config + live state) and a
+`Stats` object (counters + access log) **inside the daemon**. The TUI is a
+client of the daemon's management API and no longer owns the proxy/checker.
 
 ## 2. Process model & threading
 
-- Everything runs in a single Python process (entry point `llmodem.app:main`).
-- The **Textual app** (`LlmodemApp`) owns the asyncio event loop.
-- The **proxy** (`Proxy`) is an aiohttp `web.Application` started on the same
-  loop.
+llmodem runs as two processes by default:
+
+- **`llmodem daemon`** (`llmodem.daemon`) — owns `Registry`, `Checker`, `Proxy`,
+  `Stats`, config writes, the PID/liveness file, the log buffer, and the local
+  management API. It can run headless (Docker/systemd).
+- **`llmodem tui`** (`llmodem.cli` + `llmodem.app`) — Textual UI that attaches
+  to a running daemon through `ControlClient`/`DaemonBackend`. Quitting it does
+  not stop the proxy.
+
+Inside the daemon:
+
+- The daemon's main asyncio loop owns the checker tasks and the management API
+  server.
+- The **proxy** (`Proxy`) is an aiohttp `web.Application` served on a dedicated
+  background thread + its own event loop, isolating SSE relay I/O from the
+  checker/management loop.
 - The **checker** (`Checker`) runs one asyncio *task* per enabled endpoint,
   launched via `asyncio.create_task`.
 - The **Registry** guards its data structures with a `threading.RLock` (it can
-  be touched from aiohttp handler threads as well as TUI actions), and `Stats`
-  similarly protects its counters with an `RLock`.
+  be touched from aiohttp handler threads as well as the daemon loop), and
+  `Stats` similarly protects its counters with an `RLock`.
 
-There are no background OS thread pools of note; concurrency is asyncio
-cooperative, with locks used defensively around shared mutable state.
+The legacy single-process mode (`LlmodemApp(registry)` / `LocalBackend`) is
+kept for the pytest suite and `--embedded` debugging, but it is not the default
+user path.
 
 ## 3. Components
 
 ```
 llmodem/
   app.py        Textual TUI + modal screens + app lifecycle
+  cli.py        CLI: tui / daemon / start / stop / status
+  daemon.py     headless daemon lifecycle, PID/log handling, signals
+  management.py local control-plane HTTP API (state, CRUD, settings, logs)
+  control.py    ControlClient used by the TUI (and future web UI)
+  backend.py    LocalBackend (embedded) and DaemonBackend (remote TUI)
   proxy.py      aiohttp OpenAI-compatible proxy (routing, rewriting, fallback)
   checker.py    asyncio background health/model/metrics engine (one task/endpoint)
   endpoints.py  Endpoint + Registry (config, persistence, URL normalisation,
-                capability heuristics)
+                capability heuristics, control-plane snapshots)
   stats.py      AccessRecord / EndpointStats / Stats (counters + access log)
   metrics.py    Prometheus /metrics scraper + text parser
-__main__.py     `python -m llmodem` -> app.main()
+  logbuf.py     bounded daemon log buffer for the control plane
+__main__.py     `python -m llmodem` -> cli.main()
 seed_config.py  one-shot config generator with known endpoints
 run.sh          launcher for the venv
-tests/          test_proxy.py, test_checker.py, test_app.py (headless)
+tests/          test_proxy.py, test_checker.py, test_app.py, test_daemon.py
 ```
 
 Dependencies (from `pyproject.toml`): `textual>=0.86` (TUI), `aiohttp>=3.9`
@@ -90,8 +110,24 @@ Checker task (per enabled endpoint, every check_interval_s)
        - on 200: mark online, latency, model list, capability guesses,
          and (optionally) scrape Prometheus /metrics
        - on failure: mark offline + last_error
-  -> invoke on_update callback -> TUI refresh
+  -> daemon snapshot served over the management API -> TUI refresh
 ```
+
+### 4.2a Control path (TUI -> daemon)
+
+```
+TUI action (add/edit/delete/reorder/settings/probe/inspect)
+  -> ControlClient (HTTP /api/v1, optional bearer token)
+       -> ManagementServer in the daemon
+            - validates + mutates Registry (single writer)
+            - reconciles checker tasks / applies live limits
+            - returns a snapshot or command result
+  -> TUI refreshes its read-only Registry view from /state
+```
+
+Access records are summarised in `/state`; the full prompt/reply is fetched by
+id only when the inspect dialog opens. Daemon logs are exposed via `/logs` so
+the TUI debug panel has parity with the old single-process mode.
 
 ### 4.3 Configuration persistence
 
@@ -153,6 +189,11 @@ the client sees a stable, consistent model id.
 | `unavailable_model_policy` | `"error"`\|`"fallback"` | behaviour when the requested model is not available (404, or fallback to default → next reachable) |
 | `model_order` | array | user's model preference order; drives the fallback chain |
 | `proxy.host` / `proxy.port` | str/int | local listener address |
+| `management.host` / `management.port` | str/int | local control-plane listener (loopback by default) |
+| `management.token` / `management.require_token` | str/bool | optional bearer token for the control plane |
+
+Runtime files under `LLMODEM_DIR`: `llmodem-daemon.json` (pid, URLs, config
+path) and `llmodem-daemon.log` (detached daemon output).
 
 `save()` writes atomically (tmp + `os.replace`) and `chmod 600`s the file
 because API keys are stored in plaintext.
@@ -179,6 +220,10 @@ indices to `0..n-1` before writing, so order is always contiguous.
   passed through.
 - The web listener binds `0.0.0.0` per the shipped `config.json`, while the
   documented default in code is `127.0.0.1`. Review which you actually want.
+- The management API can read API keys and mutate the whole config. It binds
+  loopback by default; if exposed, enable `management.require_token` with a
+  token. `/api/v1/health` is intentionally ungated for liveness/auto-start.
+  Proxy-token and management-token enforcement are independent.
 
 ## 8. Known limitations
 
@@ -216,7 +261,10 @@ configs, so they can be run in parallel:
 - `tests/test_checker.py` — probing, capability detection, metrics parsing,
   tokens/s rate derivation.
 - `tests/test_app.py` — Textual Pilot-driven TUI smoke test, `r` probing,
-  ChatModal bind + genuine-reply assertion.
+  ChatModal bind + genuine-reply assertion (embedded backend).
+- `tests/test_daemon.py` — real daemon subprocess: management API, auth,
+  endpoint CRUD/probe/access, remote TUI attach, and the split guarantee that
+  quitting the TUI leaves the daemon/proxy running.
 
 Run with `.venv/bin/python -m pytest tests/ [-n N]`.
 

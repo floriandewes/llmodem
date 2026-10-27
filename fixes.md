@@ -138,10 +138,19 @@ the next work.
   30 s, and audio jobs are serialised via a semaphore (`max_concurrent_audio`,
   default 1) so the worker is not overloaded.
 
+## Daemon split — DONE
+
+- **TUI and proxy are now separate processes.** `llmodem daemon` owns the
+  proxy, checker, config writes, stats and a loopback management API;
+  `llmodem tui` attaches as a client and no longer stops the listener on quit.
+  Added `llmodem start|stop|status`, PID/liveness files, daemon log buffering,
+  management-token auth, remote access-record/log retrieval, and a real
+  daemon subprocess test suite. The historical in-process mode remains only as
+  the embedded test/`--embedded` backend. See `docs/ROADMAP.md` and
+  `docs/DAEMON.md`.
+
 ## Later (not this app yet)
 
-- Split TUI and proxy into two processes. Quitting the TUI currently kills
-  the listener.
 - Session affinity / prefix-cache stickiness.
 - TLS on the local listener, listener auth, keyring for API keys.
 - Capability-confirmed routing (do not trust vision/audio from a name regex).
@@ -150,3 +159,5 @@ the next work.
   redirectable via `LLMODEM_DIR`; `~/.config/llmodem` remains a future option.
 - Settings tabs for **Proxy** (bind host/port) and **Checker** (interval,
   global scrape on/off). Only **General** is populated.
+- Docker distribution and browser UI (planned Steps 2–3 in
+  `docs/ROADMAP.md`).
