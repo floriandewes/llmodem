@@ -65,7 +65,7 @@ Implemented:
 - Browser UI served by the daemon on a separate web listener, with a
   session-protected BFF (`/ui/api`) over the shared `ControlService`.
 - Views: dashboard, endpoints, models, settings, access inspection, logs, and
-  streaming chat. Pico CSS (MIT) + vanilla ES modules; no Node build step.
+  streaming chat. Self-contained HTML/CSS and vanilla ES modules; no Node build step.
 - Separate web token, signed HttpOnly session cookies, CSRF enforcement,
   login rate limiting, security headers, and no management-token exposure to
   the browser.

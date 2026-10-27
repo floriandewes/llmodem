@@ -36,7 +36,7 @@ See `docs/DAEMON.md` for the management API and security notes,
 container image/env overrides/smoke test.
 
 The web UI is plain static HTML/CSS/JS under `llmodem/webui/`; there is no Node
-build step. Pico CSS is vendored (MIT). Edit the files and refresh the browser.
+build step and no CSS framework. Edit the files and refresh the browser.
 
 Docker smoke test (requires docker + curl + python3):
 

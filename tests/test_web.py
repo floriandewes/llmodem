@@ -65,13 +65,16 @@ def test_web_static_assets_and_security_headers(tmp_path):
                 assert r.status_code == 200
                 assert "text/html" in r.headers["content-type"]
                 assert "llmodem" in r.text
-                assert "pico.min.css" in r.text
+                assert "/static/styles.css" in r.text
+                assert "pico.min.css" not in r.text
                 assert "Content-Security-Policy" in r.headers
                 assert r.headers["X-Content-Type-Options"] == "nosniff"
 
-                r = await c.get("/static/pico.min.css")
+                r = await c.get("/static/styles.css")
                 assert r.status_code == 200
-                assert "Pico CSS" in r.text
+                assert "--bg:" in r.text
+                r = await c.get("/static/pico.min.css")
+                assert r.status_code == 404
 
                 r = await c.get("/ui/health")
                 assert r.status_code == 200

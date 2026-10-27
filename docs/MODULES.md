@@ -486,8 +486,8 @@ Browser UI served by the daemon on a separate listener:
   CSRF enforcement, security headers, and SSE chat relay to the local proxy.
 - `web_auth.py` — HMAC-signed session cookies, token fingerprinting, CSRF
   helpers, and a per-client login rate limiter.
-- `webui/` — `index.html`, `app.js` (vanilla ES modules), `styles.css`, and
-  vendored Pico CSS (MIT). No build step or CDN.
+- `webui/` — `index.html`, `app.js` (vanilla ES modules), and `styles.css`.
+  No build step, framework, or CDN.
 - The browser never receives the management token; the BFF calls
   `ControlService` directly. See `docs/WEBUI.md`.
 

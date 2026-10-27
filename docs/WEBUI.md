@@ -1,8 +1,8 @@
 # llmodem web UI
 
 The daemon serves a browser UI on a separate listener (default
-`http://127.0.0.1:8080/`). It uses **Pico CSS** (MIT) and vanilla ES modules;
-there is no Node build step, no CDN, and no external asset dependency.
+`http://127.0.0.1:8080/`). It is self-contained HTML, CSS, and vanilla ES
+modules: no Node build step, no CDN, and no external asset dependency.
 
 ## What it can do
 
