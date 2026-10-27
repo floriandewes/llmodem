@@ -28,8 +28,8 @@ from rich.text import Text
 
 from .endpoints import Registry, Endpoint, normalize_url, suggest_name, get_host_ip
 from .stats import Stats, AccessRecord
-from .checker import Checker
-from .proxy import Proxy
+from .backend import DaemonBackend, LocalBackend
+from .control import ControlClient
 
 log = logging.getLogger("llmodem.tui")
 
@@ -71,6 +71,19 @@ class TuiLogHandler(logging.Handler):
 def _drain_log_buffer() -> "list[str]":
     with _log_lock:
         return list(_log_buffer)
+
+
+def install_tui_logging() -> None:
+    """Route application logs into the in-TUI debug panel (idempotent)."""
+    root = logging.getLogger()
+    if any(isinstance(h, TuiLogHandler) for h in root.handlers):
+        return
+    handler = TuiLogHandler()
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler.setLevel(logging.INFO)
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
 
 
 def _cell_text(cell) -> "Text":
@@ -714,7 +727,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.11"
+    TITLE = "llmodem v0.1.12"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -778,12 +791,22 @@ class LlmodemApp(App):
         Binding("q", "quit", "quit"),
     ]
 
-    def __init__(self, registry: Registry, **kw) -> None:
+    def __init__(self, registry: Optional[Registry] = None, *,
+                 client: Optional[ControlClient] = None, **kw) -> None:
         super().__init__(**kw)
-        self.reg = registry
-        self.stats = Stats()
-        self.proxy = Proxy(registry, self.stats, registry.proxy_host, registry.proxy_port)
-        self.checker = Checker(registry)
+        # Production path: the TUI is a client of a separate daemon. Passing a
+        # Registry keeps the historical in-process mode for tests/--embedded.
+        if client is not None:
+            self.backend = DaemonBackend(client)
+        elif registry is not None:
+            self.backend = LocalBackend(registry)
+        else:
+            raise ValueError("LlmodemApp requires a registry or a control client")
+        self.reg = self.backend.reg
+        self.stats = self.backend.stats
+        self.proxy = self.backend.proxy
+        self.checker = self.backend.checker
+        self._daemon_log_seq = 0
         self._refresh_task = None
         self._log_expanded = True
         self._log_shown = 0
@@ -832,6 +855,7 @@ class LlmodemApp(App):
 
     # ---- lifecycle ----
     async def on_mount(self) -> None:
+        install_tui_logging()
         # The ScrollableContainer wrappers are layout boxes, not windows.
         # Keep them out of the focus order so Tab advances directly to the
         # next real window in one press instead of landing on a wrapper first.
@@ -851,16 +875,16 @@ class LlmodemApp(App):
         self._log_widget.clear()
         self._log_shown = 0
         self._refresh_task = self.set_interval(2.0, self._refresh_all)
-        await self.proxy.start()
-        await self.checker.start()
+        await self.backend.start()
         self._refresh_all()
         self._update_subtitle()
 
     async def on_unmount(self) -> None:
         if self._refresh_task:
             self._refresh_task.stop()
-        await self.checker.stop()
-        await self.proxy.stop()
+        # In daemon mode this is a no-op: quitting the TUI must not stop the
+        # proxy. In embedded/local mode it stops the in-process listeners.
+        await self.backend.stop()
 
     def _setup_table(self, selector: str, columns: list[str]) -> None:
         tbl = self.query_one(selector, DataTable)
@@ -919,6 +943,11 @@ class LlmodemApp(App):
             f"proxy http://{self._proxy_display_host()}:{self.reg.proxy_port}/v1")
 
     def _refresh_all(self) -> None:
+        # Pull a fresh snapshot first in daemon mode; local mode is a no-op.
+        self.backend.refresh()
+        self.reg = self.backend.reg
+        self.stats = self.backend.stats
+        self._update_subtitle()
         self._refresh_endpoints()
         self._refresh_models()
         self._refresh_access()
@@ -936,6 +965,18 @@ class LlmodemApp(App):
             # Terminate each entry so it lands on its own line.
             self._log_widget.write(m + "\n")
         self._log_shown = len(buf)
+        # In daemon mode, also show the daemon's own log stream (proxy/checker
+        # errors) so the debug panel has parity with the old single process.
+        if getattr(self.backend, "is_remote", False):
+            entries, last_seq = self.backend.daemon_logs_since(
+                self._daemon_log_seq)
+            self._daemon_log_seq = last_seq
+            for e in entries:
+                when = time.strftime("%Y-%m-%d %H:%M:%S",
+                                     time.localtime(e.get("ts", time.time())))
+                self._log_widget.write(
+                    f"{when} {e.get('level', 'INFO')} "
+                    f"{e.get('logger', 'daemon')}: {e.get('message', '')}\n")
 
     def _cursor_key(self, tbl: DataTable) -> Optional[str]:
         try:
@@ -1067,13 +1108,12 @@ class LlmodemApp(App):
         def done(res: Optional[dict]) -> None:
             if not res:
                 return
-            ep = self.reg.add(res["name"], res["url"], res["api_key"])
-            ep.extra["scrape_metrics"] = res["scrape_metrics"]
-            ep.service = res.get("service", "auto")
-            self.reg.save()
-            self.checker.on_endpoints_changed()
+            ep = self.backend.add_endpoint(
+                name=res["name"], url=res["url"], api_key=res["api_key"],
+                scrape_metrics=res["scrape_metrics"],
+                service=res.get("service", "auto"))
             self._refresh_all()
-            self.notify(f"added {ep.name}")
+            self.notify(f"added {ep.name if ep else res['name']}")
         self.push_screen(AddEditModal(self.reg, "add"), done)
 
     def action_edit(self) -> None:
@@ -1084,13 +1124,11 @@ class LlmodemApp(App):
         def done(res: Optional[dict]) -> None:
             if not res:
                 return
-            self.reg.rename(ep.id, res["name"])
-            ep.base_url = res["url"]
-            ep.api_key = res["api_key"]
-            ep.extra["scrape_metrics"] = res["scrape_metrics"]
-            ep.service = res.get("service", ep.service)
-            self.reg.save()
-            self.checker.on_endpoints_changed()
+            self.backend.update_endpoint(
+                ep.id, name=res["name"], url=res["url"],
+                api_key=res["api_key"],
+                scrape_metrics=res["scrape_metrics"],
+                service=res.get("service", ep.service))
             self._refresh_all()
         self.push_screen(AddEditModal(self.reg, "edit", ep), done)
 
@@ -1101,8 +1139,7 @@ class LlmodemApp(App):
             return
         def done(ok: Optional[bool]) -> None:
             if ok:
-                self.reg.remove(ep.id)
-                self.checker.on_endpoints_changed()
+                self.backend.delete_endpoint(ep.id)
                 self._refresh_all()
                 self.notify(f"removed {ep.name}")
         self.push_screen(ConfirmModal(f"Delete endpoint '{ep.name}'?\n"
@@ -1119,8 +1156,7 @@ class LlmodemApp(App):
         if not m:
             self.notify("select a model first", severity="warning")
             return
-        self.reg.default_model = m
-        self.reg.save()
+        self.backend.set_default_model(m)
         self._update_subtitle()
         self._refresh_all()
         self.notify(f"default model set to {m}")
@@ -1129,18 +1165,8 @@ class LlmodemApp(App):
         def done(res: Optional[dict]) -> None:
             if not res:
                 return
-            self.reg.unavailable_model_policy = res["unavailable_model_policy"]
-            self.reg.proxy_token = res.get("proxy_token", self.reg.proxy_token)
-            self.reg.proxy_token_required = res.get(
-                "proxy_token_required", self.reg.proxy_token_required)
-            self.reg.body_cap_enabled = res.get(
-                "body_cap_enabled", self.reg.body_cap_enabled)
-            self.reg.max_body_mb = res.get("max_body_mb", self.reg.max_body_mb)
-            self.reg.max_concurrent_audio = res.get(
-                "max_concurrent_audio", self.reg.max_concurrent_audio)
-            self.reg.save()
-            # Apply the body cap / audio concurrency to the running listener.
-            self.proxy.update_limits()
+            self.backend.update_settings(res)
+            self._refresh_all()
             if self.reg.proxy_token_required:
                 tok = "token required"
             else:
@@ -1171,15 +1197,21 @@ class LlmodemApp(App):
             self.notify("nothing to inspect on the selected row",
                         severity="warning")
             return
-        self.push_screen(InspectModal(rec))
+        # The state snapshot carries summaries; fetch the full prompt/reply on
+        # demand (works for both the daemon and local backends).
+        full = self.backend.access_detail(rec.id)
+        if full is None:
+            self.notify("access record is no longer available",
+                        severity="warning")
+            return
+        self.push_screen(InspectModal(full))
 
     def action_toggle(self) -> None:
         ep = self._selected()
         if not ep:
             self.notify("select an endpoint first", severity="warning")
             return
-        self.reg.set_enabled(ep.id, not ep.enabled)
-        self.checker.on_endpoints_changed()
+        self.backend.set_endpoint_enabled(ep.id, not ep.enabled)
         self._refresh_all()
 
     def action_move_up(self) -> None:
@@ -1216,31 +1248,29 @@ class LlmodemApp(App):
         ep = self._selected()
         if not ep:
             return
-        self.reg.move(ep.id, delta)
-        self._refresh_endpoints()
+        self.backend.move_endpoint(ep.id, delta)
+        self._refresh_all()
 
     def _move_model(self, delta: int) -> None:
         tbl = self.query_one("#models-table", DataTable)
         key = self._cursor_key(tbl)
         if not key:
             return
-        self.reg.move_model(key, delta)
-        self._refresh_models()
+        self.backend.move_model(key, delta)
+        self._refresh_all()
 
     def action_refresh(self) -> None:
-        # r must *probe* now, not just reconcile checker task bookkeeping. Run
-        # one immediate check on every enabled endpoint (the checker's shared
-        # client is reused); the per-endpoint background loops are left alone.
-        self.checker.on_endpoints_changed()
-
+        # r must *probe* now. In daemon mode this is an API call; in embedded
+        # mode it runs the checker directly. Either way the TUI only asks the
+        # backend, never the checker/proxy internals.
         async def _probe_now() -> None:
-            for ep in [e for e in self.reg.ordered() if e.enabled]:
-                try:
-                    await self.checker._check(ep)
-                except Exception:  # noqa: BLE001
-                    log.exception("manual check failed for %s", ep.name)
-            self._refresh_all()
-            self.notify("check cycle run")
+            try:
+                await self.backend.check_now()
+                self._refresh_all()
+                self.notify("check cycle run")
+            except Exception as e:  # noqa: BLE001
+                log.exception("manual check failed")
+                self.notify(f"check failed: {e}", severity="error")
 
         self.run_worker(_probe_now(), group="refresh", exclusive=True)
         self._refresh_all()
@@ -1280,13 +1310,7 @@ class LlmodemApp(App):
 def main() -> None:
     # Route captured log records to the in-TUI debug panel rather than to
     # stderr, so they don't overlay the top of the terminal screen.
-    handler = TuiLogHandler()
-    handler.setFormatter(logging.Formatter(
-        "%(asctime)s %(levelname)s %(name)s: %(message)s"))
-    handler.setLevel(logging.INFO)
-    root = logging.getLogger()
-    root.setLevel(logging.INFO)
-    root.addHandler(handler)
+    install_tui_logging()
     from .endpoints import Registry
     reg = Registry()
     LlmodemApp(reg).run()

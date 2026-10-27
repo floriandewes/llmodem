@@ -5,7 +5,9 @@ Alias: **buzzard**.
 Multi-endpoint management, routing and monitoring for your changing LLM
 infrastructure. Runs a **local OpenAI-compatible proxy** that your other tools
 point at (default `http://127.0.0.1:8000/v1`) and a **Textual TUI** to manage
-it.
+it. The proxy runs as a separate **daemon**, so closing the TUI does not stop
+the listener; a local management API is the control plane for the TUI and the
+planned web UI.
 
 ## What it does
 
@@ -104,10 +106,25 @@ two numbers) are never changed by routine commits. Version is kept in
 ## Install & run
 
 ```bash
-cd lmodem
+cd <your llmodem clone>
 uv venv --python 3.12 .venv        # Python >= 3.11 (requires-python >=3.11)
 uv pip install --python .venv/bin/python textual aiohttp httpx pytest
-.venv/bin/python -m llmodem            # start TUI + proxy
+.venv/bin/python -m llmodem            # auto-start daemon + open TUI
+```
+
+The TUI and proxy are **separate processes** now. `python -m llmodem` starts a
+headless daemon (proxy + checker + local management API) if one is not already
+running, then attaches the Textual UI to it. Quitting the TUI leaves the proxy
+running. See [docs/DAEMON.md](docs/DAEMON.md) for the CLI and control API.
+
+```bash
+.venv/bin/python -m llmodem start      # detached daemon only
+.venv/bin/python -m llmodem status     # daemon health / URLs
+.venv/bin/python -m llmodem tui        # attach a TUI
+.venv/bin/python -m llmodem tui --no-start
+.venv/bin/python -m llmodem tui --embedded  # old single-process mode
+.venv/bin/python -m llmodem daemon     # foreground (Docker/systemd)
+.venv/bin/python -m llmodem stop
 ```
 
 In another terminal, test the proxy:
@@ -179,7 +196,8 @@ Configuration is stored as `config.json` **in the project root** (the directory
 you cloned into) — it is gitignored, so it is never committed and each checkout
 keeps its own settings. To point everything at a different location, export
 `LLMODEM_DIR=/some/other/dir` before starting llmodem; the config is then read
-and written under `$LLMODEM_DIR/config.json`.
+and written under `$LLMODEM_DIR/config.json`. The daemon is the only process
+that writes this file.
 
 You can edit `config.json` directly if you prefer. To change the proxy port,
 set `proxy.port`; to store a token set `proxy.token`, and `proxy.require_token`
@@ -189,17 +207,30 @@ configure here. The Settings → Audio controls persist as
 `proxy.body_cap_enabled` (`false` = no body cap), `proxy.max_body_mb`, and
 `proxy.max_concurrent_audio`.
 
+The local control plane (used by the TUI, and later the web UI/Docker) is
+configured under `management`: `host` (default `127.0.0.1`), `port` (default
+`8765`), `token`, and `require_token`. Keep it on loopback unless you set a
+token. The daemon also writes `llmodem-daemon.json` (PID/URLs) and
+`llmodem-daemon.log` under `LLMODEM_DIR`.
+
 ## Files
 
 ```
 llmodem/
   llmodem/
     app.py        TUI (Textual) + modal menus
+    cli.py        llmodem CLI: tui / daemon / start / stop / status
+    daemon.py     headless daemon lifecycle, PID/log handling
+    management.py local control-plane HTTP API
+    control.py    management API client used by the TUI
+    backend.py    local (embedded) and daemon TUI backends
     proxy.py      transparent OpenAI proxy, routing + fallback
     checker.py    background availability / model / metrics engine
     endpoints.py  config + endpoint registry + URL normalisation
     stats.py      access log + request counters
     metrics.py    prometheus /metrics scraper
+    logbuf.py     bounded daemon log buffer for the control plane
   seed_config.py  seed config with known endpoints
   config.json     (generated; gitignored, lives in the project root)
+  docs/DAEMON.md  daemon CLI, control API, security notes
 ```

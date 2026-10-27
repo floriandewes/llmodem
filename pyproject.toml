@@ -1,6 +1,6 @@
 [project]
 name = "llmodem"
-version = "0.1.11"
+version = "0.1.12"
 description = "Transparent OpenAI-compatible endpoint switch/router with a Textual TUI"
 requires-python = ">=3.11"
 dependencies = [
@@ -10,7 +10,7 @@ dependencies = [
 ]
 
 [project.scripts]
-llmodem = "llmodem.app:main"
+llmodem = "llmodem.cli:main"
 
 [build-system]
 requires = ["hatchling"]

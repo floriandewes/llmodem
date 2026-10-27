@@ -15,12 +15,23 @@ Setup, testing, and extension notes for contributors.
 ```bash
 cd <your llmodem clone>
 uv venv --python 3.14 .venv
-uv pip install --python .venv/bin/python textual aiohttp httpx
+uv pip install --python .venv/bin/python textual aiohttp httpx pytest
 .venv/bin/python seed_config.py   # optional, only first time
-.venv/bin/python -m llmodem       # start TUI + proxy
+.venv/bin/python -m llmodem       # auto-start daemon + TUI
 ```
 
 or just `./run.sh`.
+
+Daemon/headless development:
+
+```bash
+.venv/bin/python -m llmodem daemon       # foreground daemon
+.venv/bin/python -m llmodem start        # detached daemon
+.venv/bin/python -m llmodem status
+.venv/bin/python -m llmodem stop
+```
+
+See `docs/DAEMON.md` for the management API and security notes.
 
 ## Running the tests
 
@@ -32,7 +43,8 @@ in parallel:
 .venv/bin/python -m pytest tests/                    # full suite
 .venv/bin/python -m pytest tests/test_proxy.py       # routing / failover / load
 .venv/bin/python -m pytest tests/test_checker.py     # probing / metrics / rate
-.venv/bin/python -m pytest tests/test_app.py         # Textual Pilot TUI smoke
+.venv/bin/python -m pytest tests/test_app.py         # embedded Textual TUI
+.venv/bin/python -m pytest tests/test_daemon.py      # daemon API + remote TUI
 .venv/bin/python -m pytest tests/ -n 3               # parallel (pytest-xdist)
 ```
 
@@ -74,9 +86,18 @@ alphabetically-stable match is chosen.
 ### Persistence format changes
 
 If you change `config.json` schema, update **both** `Endpoint.to_dict` /
-`Endpoint.from_dict` **and** `Registry.save` / `Registry.load`, and bump version
+`Endpoint.from_dict` **and** `Registry.save` / `Registry.load` / `_apply_config`,
+plus `Endpoint.to_snapshot` / `from_snapshot` and the management API payloads.
+The daemon is the single writer; the TUI only sends commands. Bump version
 handling for backward compatibility (there is currently no migration layer —
 an unknown schema is silently ignored on load).
+
+### Adding a management command
+
+Add a route in `management.py`, a method in `control.py`, and a backend method
+in `backend.py` (both `LocalBackend` and `DaemonBackend`). The TUI must call the
+backend, never mutate `Registry` directly. Add coverage in
+`tests/test_daemon.py` (and `tests/test_app.py` for embedded behaviour).
 
 ## Conventions
 
@@ -89,9 +110,9 @@ an unknown schema is silently ignored on load).
 
 ## Health-checking your change
 
-After modifying the checker or proxy, run the pytest suite
+After modifying the checker/proxy/daemon, run the pytest suite
 (`.venv/bin/python -m pytest tests/`) and confirm all pass. Then start
-`llmodem` and smoke-test the proxy with:
+`llmodem` (daemon-backed) and smoke-test the proxy with:
 
 ```bash
 curl http://127.0.0.1:8000/v1/models | jq '.data[].id'

@@ -140,9 +140,10 @@ These were in the original review. They stay on the list so they are not
 forgotten, but they are **not** the next work for an experimental vLLM
 switcher:
 
-- Split TUI and proxy into two processes / a daemon. Quitting the TUI
-  currently kills the listener — acceptable while you are sitting in the
-  TUI on purpose.
+- **Split TUI and proxy into two processes / a daemon — DONE.** `llmodem
+  daemon` owns the proxy/checker/config/stats and a loopback management API;
+  `llmodem tui` is a client and quitting it leaves the proxy running. See
+  `docs/DAEMON.md` and `docs/ROADMAP.md`.
 - Session affinity / prefix-cache stickiness.
 - TLS on the local listener, keyring for API keys. (A simple listener
   access token is now implemented — see Settings `s` / `proxy.token`.)
