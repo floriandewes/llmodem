@@ -1,8 +1,9 @@
 # llmodem — HTTP API Reference
 
 This document covers the **proxy data plane**. The separate daemon
-**management/control plane** (`/api/v1`, used by the TUI and the future web UI)
-is documented in [DAEMON.md](DAEMON.md).
+**management/control plane** (`/api/v1`, used by the TUI) is documented in
+[DAEMON.md](DAEMON.md), and the browser-facing **web BFF** (`/ui/api`) is
+documented in [WEBUI.md](WEBUI.md).
 
 The proxy exposes a subset of the OpenAI HTTP API locally. Unless otherwise
 noted the listener is `http://127.0.0.1:8000` (per shipped `config.json`) and

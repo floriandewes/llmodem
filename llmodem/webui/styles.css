@@ -1,0 +1,275 @@
+/* llmodem web UI — layered on Pico CSS (MIT) for accessible defaults. */
+
+:root {
+  --llmodem-gap: 1rem;
+  --llmodem-radius: 0.6rem;
+}
+
+body > header {
+  padding-block: 0.75rem;
+}
+
+nav .brand {
+  text-decoration: none;
+}
+
+nav .brand small {
+  color: var(--pico-muted-color);
+}
+
+.status-pill {
+  display: inline-block;
+  padding: 0.2rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  background: var(--pico-secondary-background);
+  color: var(--pico-secondary-inverse);
+  white-space: nowrap;
+}
+
+.status-pill.ok {
+  background: #1f7a3a;
+  color: #fff;
+}
+
+.status-pill.bad {
+  background: #9b2226;
+  color: #fff;
+}
+
+.login-card {
+  max-width: 32rem;
+  margin: 4rem auto;
+}
+
+.view-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: var(--llmodem-gap);
+}
+
+.view-nav .view-btn {
+  margin: 0;
+  padding: 0.45rem 0.8rem;
+  width: auto;
+}
+
+.view-nav .view-btn.active {
+  background: var(--pico-primary-background);
+  border-color: var(--pico-primary-border);
+  color: var(--pico-primary-inverse);
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--llmodem-gap);
+  flex-wrap: wrap;
+}
+
+.section-head h2 {
+  margin-bottom: 0.5rem;
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: var(--llmodem-gap);
+  margin-bottom: var(--llmodem-gap);
+}
+
+.card {
+  margin: 0;
+  padding: 1rem;
+}
+
+.card h3 {
+  margin-bottom: 0.35rem;
+  font-size: 1rem;
+}
+
+.card p {
+  margin-bottom: 0.25rem;
+  font-size: 1.25rem;
+}
+
+.mono {
+  font-family: var(--pico-font-family-monospace);
+  overflow-wrap: anywhere;
+}
+
+.muted {
+  color: var(--pico-muted-color);
+}
+
+.table-wrap {
+  overflow-x: auto;
+  margin-bottom: var(--llmodem-gap);
+}
+
+table {
+  font-size: 0.9rem;
+}
+
+table th,
+table td {
+  white-space: nowrap;
+}
+
+table td.wrap {
+  white-space: normal;
+  max-width: 28rem;
+  overflow-wrap: anywhere;
+}
+
+.status-up {
+  color: #2f9e44;
+  font-weight: 700;
+}
+
+.status-down {
+  color: #e03131;
+  font-weight: 700;
+}
+
+.status-disabled,
+.status-checking {
+  color: var(--pico-muted-color);
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.row-actions button {
+  margin: 0;
+  padding: 0.2rem 0.45rem;
+  width: auto;
+  font-size: 0.75rem;
+}
+
+.notice {
+  padding: 0.7rem 1rem;
+  border-radius: var(--llmodem-radius);
+  margin-bottom: var(--llmodem-gap);
+  background: #fff3bf;
+  color: #664d03;
+}
+
+.notice.error {
+  background: #ffe3e3;
+  color: #8a1c1c;
+}
+
+.error-text {
+  color: #e03131;
+}
+
+.logs {
+  min-height: 20rem;
+  max-height: 70vh;
+  overflow: auto;
+  padding: 1rem;
+  border-radius: var(--llmodem-radius);
+  background: #111;
+  color: #d8dee9;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+}
+
+.chat-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: var(--llmodem-gap);
+}
+
+.chat-controls select {
+  max-width: 30rem;
+}
+
+.chat-messages {
+  min-height: 18rem;
+  max-height: 55vh;
+  overflow: auto;
+  padding: 1rem;
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: var(--llmodem-radius);
+  margin-bottom: var(--llmodem-gap);
+}
+
+.chat-message {
+  margin-bottom: 0.9rem;
+}
+
+.chat-message .who {
+  font-weight: 700;
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  color: var(--pico-muted-color);
+}
+
+.chat-message .text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-form {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.chat-form input {
+  flex: 1;
+}
+
+dialog article {
+  max-height: 85vh;
+  overflow: auto;
+}
+
+dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.inspect-meta {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.2rem 1rem;
+}
+
+.inspect-meta dt {
+  font-weight: 700;
+}
+
+.inspect-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.inspect-text {
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--pico-code-background-color);
+  padding: 0.75rem;
+  border-radius: var(--llmodem-radius);
+}
+
+@media (max-width: 700px) {
+  .view-nav {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .view-nav .view-btn {
+    width: 100%;
+  }
+}

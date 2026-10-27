@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>llmodem</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/pico.min.css">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="container">
+    <nav>
+      <a href="/" class="brand"><strong>llmodem</strong> <small>buzzard</small></a>
+      <span id="conn-status" class="status-pill" role="status">connecting…</span>
+      <button id="logout-btn" class="outline secondary" hidden>Log out</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section id="login-view" hidden>
+      <article class="login-card">
+        <h2>Sign in</h2>
+        <p>Enter the llmodem web token to manage the proxy.</p>
+        <form id="login-form">
+          <label for="login-token">Web token</label>
+          <input id="login-token" type="password" autocomplete="current-password"
+                 placeholder="web token" required>
+          <button type="submit">Sign in</button>
+        </form>
+        <p id="login-error" class="error-text" role="alert" hidden></p>
+      </article>
+    </section>
+
+    <section id="app-view" hidden>
+      <nav class="view-nav" aria-label="Sections">
+        <button data-view="dashboard" class="view-btn">Dashboard</button>
+        <button data-view="endpoints" class="view-btn">Endpoints</button>
+        <button data-view="models" class="view-btn">Models</button>
+        <button data-view="settings" class="view-btn">Settings</button>
+        <button data-view="access" class="view-btn">Access</button>
+        <button data-view="logs" class="view-btn">Logs</button>
+        <button data-view="chat" class="view-btn">Chat</button>
+      </nav>
+
+      <div id="notice" class="notice" role="alert" hidden></div>
+
+      <section id="view-dashboard" class="view" hidden>
+        <h2>Dashboard</h2>
+        <div class="cards">
+          <article class="card">
+            <h3>Proxy</h3>
+            <p id="dash-proxy" class="mono">—</p>
+            <small id="dash-uptime">uptime —</small>
+          </article>
+          <article class="card">
+            <h3>Endpoints</h3>
+            <p id="dash-endpoints">—</p>
+            <small>online / configured</small>
+          </article>
+          <article class="card">
+            <h3>Models</h3>
+            <p id="dash-models">—</p>
+            <small>discovered</small>
+          </article>
+          <article class="card">
+            <h3>Requests</h3>
+            <p id="dash-requests">—</p>
+            <small>recorded</small>
+          </article>
+        </div>
+        <h3>Endpoint status</h3>
+        <div class="table-wrap">
+          <table id="dash-endpoints-table">
+            <thead><tr><th>Name</th><th>Address</th><th>Status</th><th>Latency</th><th>Models</th><th>Load</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <h3>Recent access</h3>
+        <div class="table-wrap">
+          <table id="dash-access-table">
+            <thead><tr><th>Time</th><th>Source</th><th>Requested</th><th>Served</th><th>Status</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="view-endpoints" class="view" hidden>
+        <header class="section-head">
+          <h2>Endpoints</h2>
+          <div>
+            <button id="refresh-btn" class="outline">Probe now</button>
+            <button id="add-endpoint-btn">Add endpoint</button>
+          </div>
+        </header>
+        <div class="table-wrap">
+          <table id="endpoints-table">
+            <thead><tr><th>Name</th><th>Address</th><th>Status</th><th>Latency</th><th>Models</th><th>Load</th><th>Actions</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="view-models" class="view" hidden>
+        <header class="section-head">
+          <h2>Models</h2>
+          <p id="default-model-line" class="muted"></p>
+        </header>
+        <div class="table-wrap">
+          <table id="models-table">
+            <thead><tr><th>Model</th><th>Service</th><th>Endpoints</th><th>Default</th><th>Actions</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="view-settings" class="view" hidden>
+        <h2>Settings</h2>
+        <form id="settings-form">
+          <fieldset>
+            <legend>Routing</legend>
+            <label>When the requested model is not available</label>
+            <label><input type="radio" name="unavailable_model_policy" value="error"> HTTP 404: model not found</label>
+            <label><input type="radio" name="unavailable_model_policy" value="fallback"> Fall back to default model (then next in order)</label>
+          </fieldset>
+          <fieldset>
+            <legend>Proxy security</legend>
+            <label><input id="proxy-token-required" type="checkbox"> Require a token to connect to the proxy</label>
+            <label for="proxy-token">Proxy access token</label>
+            <input id="proxy-token" type="password" autocomplete="off">
+          </fieldset>
+          <fieldset>
+            <legend>Audio</legend>
+            <label><input id="body-cap-enabled" type="checkbox"> Cap the size of a proxied request body</label>
+            <label for="max-body-mb">Maximum upload size (MB)</label>
+            <input id="max-body-mb" type="number" min="0" step="1">
+            <label for="max-audio">Max concurrent audio jobs</label>
+            <input id="max-audio" type="number" min="1" step="1">
+          </fieldset>
+          <fieldset>
+            <legend>Web UI</legend>
+            <label><input id="web-token-required" type="checkbox"> Require a web token</label>
+            <label for="web-token">Web token</label>
+            <input id="web-token" type="password" autocomplete="off">
+            <label><input id="web-secure-cookie" type="checkbox"> Secure session cookie (use behind TLS)</label>
+            <small class="muted">Changing the web token invalidates existing browser sessions.</small>
+          </fieldset>
+          <button type="submit">Save settings</button>
+        </form>
+      </section>
+
+      <section id="view-access" class="view" hidden>
+        <header class="section-head">
+          <h2>Access</h2>
+          <button id="access-refresh-btn" class="outline">Refresh</button>
+        </header>
+        <div class="table-wrap">
+          <table id="access-table">
+            <thead><tr><th>Time</th><th>Source</th><th>Requested</th><th>Served</th><th>Action</th><th>Status</th><th>Duration</th><th>Note</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="view-logs" class="view" hidden>
+        <header class="section-head">
+          <h2>Logs</h2>
+          <button id="logs-clear-btn" class="outline">Clear view</button>
+        </header>
+        <pre id="logs" class="logs" aria-live="polite"></pre>
+      </section>
+
+      <section id="view-chat" class="view" hidden>
+        <h2>Chat</h2>
+        <div class="chat-controls">
+          <label for="chat-model">Model</label>
+          <select id="chat-model"></select>
+        </div>
+        <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+        <form id="chat-form" class="chat-form">
+          <input id="chat-input" type="text" placeholder="Message…" autocomplete="off" required>
+          <button type="submit">Send</button>
+        </form>
+      </section>
+    </section>
+  </main>
+
+  <dialog id="endpoint-dialog">
+    <article>
+      <header>
+        <h3 id="endpoint-dialog-title">Add endpoint</h3>
+      </header>
+      <form id="endpoint-form">
+        <input type="hidden" id="endpoint-id">
+        <label for="endpoint-url">URL (host:port or URL)</label>
+        <input id="endpoint-url" required placeholder="192.168.1.10:8000">
+        <label for="endpoint-name">Name (optional; defaults to host:port)</label>
+        <input id="endpoint-name" placeholder="endpoint name">
+        <label for="endpoint-key">API key (optional)</label>
+        <input id="endpoint-key" type="password" autocomplete="off">
+        <label for="endpoint-service">Service</label>
+        <select id="endpoint-service">
+          <option value="auto">auto (detect from name)</option>
+          <option value="chat">chat</option>
+          <option value="audio">audio (speech-to-text)</option>
+          <option value="embedding">embedding</option>
+          <option value="image">image</option>
+        </select>
+        <label><input id="endpoint-scrape" type="checkbox" checked> Scrape Prometheus /metrics</label>
+        <footer>
+          <button type="button" class="secondary" id="endpoint-cancel">Cancel</button>
+          <button type="submit">Save</button>
+        </footer>
+      </form>
+    </article>
+  </dialog>
+
+  <dialog id="confirm-dialog">
+    <article>
+      <h3 id="confirm-title">Confirm</h3>
+      <p id="confirm-message"></p>
+      <footer>
+        <button type="button" class="secondary" id="confirm-no">Cancel</button>
+        <button type="button" id="confirm-yes">Confirm</button>
+      </footer>
+    </article>
+  </dialog>
+
+  <dialog id="inspect-dialog">
+    <article class="inspect">
+      <header><h3>Access record</h3></header>
+      <dl id="inspect-meta"></dl>
+      <h4>Prompt</h4>
+      <pre id="inspect-prompt" class="inspect-text"></pre>
+      <h4>Answer</h4>
+      <pre id="inspect-reply" class="inspect-text"></pre>
+      <footer><button type="button" id="inspect-close">Close</button></footer>
+    </article>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

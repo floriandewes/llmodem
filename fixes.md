@@ -160,6 +160,17 @@ the next work.
   precedence over config; Textual is now an optional `tui` extra so the daemon
   image has no terminal dependency. See `docs/ROADMAP.md` Step 2.
 
+## Web UI — DONE
+
+- **Browser interface.** The daemon serves a session-protected web UI/BFF on a
+  separate listener (default `127.0.0.1:8080`). It covers endpoints, models,
+  settings, live status/metrics, access inspection, logs, and streaming chat.
+  Uses Pico CSS (MIT) + vanilla ES modules, with a separate web token, signed
+  HttpOnly sessions, CSRF enforcement, rate limiting, and security headers.
+  The browser never receives the management token. Docker exposes 8080;
+  docs in `docs/WEBUI.md`, tests in `tests/test_web.py`. See
+  `docs/ROADMAP.md` Step 3.
+
 ## Later (not this app yet)
 
 - Session affinity / prefix-cache stickiness.
@@ -170,4 +181,5 @@ the next work.
   redirectable via `LLMODEM_DIR`; `~/.config/llmodem` remains a future option.
 - Settings tabs for **Proxy** (bind host/port) and **Checker** (interval,
   global scrape on/off). Only **General** is populated.
-- Browser UI (planned Step 3 in `docs/ROADMAP.md`).
+- Optional browser UI enhancements (server-side sessions, WebSocket live
+  updates, TLS listener) — the current BFF/UI is implemented.

@@ -26,7 +26,9 @@ ENV PYTHONUNBUFFERED=1 \
     LLMODEM_PROXY_HOST=0.0.0.0 \
     LLMODEM_PROXY_PORT=8000 \
     LLMODEM_MANAGEMENT_HOST=0.0.0.0 \
-    LLMODEM_MANAGEMENT_PORT=8765
+    LLMODEM_MANAGEMENT_PORT=8765 \
+    LLMODEM_WEB_HOST=0.0.0.0 \
+    LLMODEM_WEB_PORT=8080
 
 # Run as an unprivileged user; /data is the only writable location (config,
 # pid/liveness file, daemon log). Named volumes inherit this ownership.
@@ -47,7 +49,7 @@ ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /data
 USER 10001:10001
 VOLUME ["/data"]
-EXPOSE 8000 8765
+EXPOSE 8000 8765 8080
 STOPSIGNAL SIGTERM
 
 # The daemon health endpoint is ungated; `llmodem status` uses the same

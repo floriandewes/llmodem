@@ -3,12 +3,12 @@
 llmodem now runs as two processes:
 
 - **`llmodem daemon`** — headless service owning the proxy listener, checker,
-  stats, config writes, logs and the local management API.
+  stats, config writes, logs, the local management API, and the browser UI/BFF.
 - **`llmodem tui`** — Textual UI that attaches to the daemon over the
   management API. Quitting the TUI does **not** stop the proxy.
 
-The same management API is the foundation for the planned web UI and Docker
-deployment.
+The web UI is served by the same daemon on a separate listener and uses a
+session-protected BFF. See `docs/WEBUI.md`.
 
 ## CLI
 
@@ -46,7 +46,7 @@ uses; the default user path is daemon-backed.
 Under `LLMODEM_DIR` (default: the project root, override for Docker/containers):
 
 - `config.json` — endpoints and settings; written only by the daemon.
-- `llmodem-daemon.json` — PID/liveness file with proxy and management URLs.
+- `llmodem-daemon.json` — PID/liveness file with proxy, management, and web URLs.
 - `llmodem-daemon.log` — detached-daemon stdout/stderr.
 
 The daemon log buffer is also exposed over the management API so the TUI's
@@ -62,17 +62,26 @@ debug panel can show daemon-side errors without tailing the file.
     "port": 8765,
     "token": "",
     "require_token": false
+  },
+  "web": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "token": "",
+    "require_token": false,
+    "session_secret": "",
+    "secure_cookie": false
   }
 }
 ```
 
 - The management listener defaults to **loopback**. Bind it to `0.0.0.0` only
-  when a token is configured (the future web UI/Docker setup will do this).
+  when a token is configured (the Docker setup does this; the web UI uses its
+  own separate listener/token).
 - If `require_token` is true and `token` is empty, management requests fail
   closed with `401`.
 - `/api/v1/health` is never token-gated so liveness checks and auto-start
   probes work.
-- `proxy.port` and `management.port` must differ.
+- `proxy.port`, `management.port`, and `web.port` must all differ.
 
 Environment overrides (applied after config, including when no config exists):
 `LLMODEM_PROXY_HOST/PORT/TOKEN/REQUIRE_TOKEN` and
@@ -83,11 +92,12 @@ sets `/data`, `0.0.0.0` binds and token enforcement. See `docs/DOCKER.md`.
 
 All routes are under `/api/v1`. Requests/responses are JSON. Authentication is
 `Authorization: Bearer <management token>` (or `X-Api-Token`) when enforcement
-is enabled.
+is enabled. The browser UI does not use this API directly; it uses the
+`/ui/api` BFF documented in `docs/WEBUI.md`.
 
 | method | path | purpose |
 |---|---|---|
-| GET | `/health` | liveness, version, pid, proxy/management URLs (ungated) |
+| GET | `/health` | liveness, version, pid, proxy/management/web URLs (ungated) |
 | GET | `/state` | registry snapshot (config + runtime), stats, recent access summaries |
 | GET | `/endpoints` | endpoint list with runtime state |
 | POST | `/endpoints` | add endpoint (`name`, `url`, `api_key`, `scrape_metrics`, `service`) |
@@ -111,7 +121,8 @@ dialog. This keeps the 2 s polling loop cheap even with large prompts.
 
 - The management API can read API keys and mutate the whole configuration.
   Keep it on loopback unless you have a token and a trusted network.
-- Proxy access-token enforcement and management-token enforcement are
-  independent settings.
+- Proxy, management, and web token enforcement are independent settings.
+- The web UI uses signed session cookies + CSRF and never exposes the
+  management token to the browser.
 - TLS is not implemented on either listener yet; terminate TLS in a reverse
   proxy for remote access.

@@ -4,10 +4,10 @@ Alias: **buzzard**.
 
 Multi-endpoint management, routing and monitoring for your changing LLM
 infrastructure. Runs a **local OpenAI-compatible proxy** that your other tools
-point at (default `http://127.0.0.1:8000/v1`) and a **Textual TUI** to manage
-it. The proxy runs as a separate **daemon**, so closing the TUI does not stop
-the listener; a local management API is the control plane for the TUI and the
-planned web UI.
+point at (default `http://127.0.0.1:8000/v1`), a **Textual TUI**, and a
+browser UI to manage it. The proxy runs as a separate **daemon**, so closing
+the TUI or browser does not stop the listener; a local management API and a
+session-protected web BFF are the control planes.
 
 ## What it does
 
@@ -190,16 +190,34 @@ it); move to the picker with `Tab`/`Space` to change it. The `q` quit key asks
 "Quit llmodem?" and a stray `q` (or `enter`) won't tear the app down; confirm
 with `y`.
 
+## Web UI
+
+With the daemon running, open `http://127.0.0.1:8080/`. The web UI is served by
+the daemon and covers endpoints, models, settings, live status/metrics, access
+inspection, logs, and chat. It uses Pico CSS (MIT) plus vanilla ES modules — no
+Node build step and no external CDN.
+
+If `web.require_token` is enabled, sign in with the web token. The browser gets
+a signed HttpOnly session cookie and a CSRF token; the management API token is
+never sent to the browser. See [docs/WEBUI.md](docs/WEBUI.md).
+
+```bash
+.venv/bin/python -m llmodem start
+# then browse to http://127.0.0.1:8080/
+```
+
 ## Docker
 
 ```bash
 docker build -t llmodem .
-docker run --rm -p 8000:8000 -p 8765:8765 -v llmodem-data:/data llmodem
+docker run --rm \
+  -p 8000:8000 -p 8080:8080 -p 8765:8765 \
+  -v llmodem-data:/data llmodem
 ```
 
 Or `docker compose up --build`. The image runs the headless daemon as UID
-10001, keeps config in `/data`, and exposes the proxy plus the management API.
-See [docs/DOCKER.md](docs/DOCKER.md) for env overrides, token enforcement,
+10001, keeps config in `/data`, and exposes the proxy, web UI, and management
+API. See [docs/DOCKER.md](docs/DOCKER.md) for env overrides, token enforcement,
 volume permissions, and the CI smoke test.
 
 ## Config
@@ -219,15 +237,23 @@ configure here. The Settings → Audio controls persist as
 `proxy.body_cap_enabled` (`false` = no body cap), `proxy.max_body_mb`, and
 `proxy.max_concurrent_audio`.
 
-The local control plane (used by the TUI, and later the web UI/Docker) is
-configured under `management`: `host` (default `127.0.0.1`), `port` (default
-`8765`), `token`, and `require_token`. Keep it on loopback unless you set a
-token. The daemon also writes `llmodem-daemon.json` (PID/URLs) and
-`llmodem-daemon.log` under `LLMODEM_DIR`.
+The local control plane (used by the TUI) is configured under `management`:
+`host` (default `127.0.0.1`), `port` (default `8765`), `token`, and
+`require_token`. Keep it on loopback unless you set a token. The daemon also
+writes `llmodem-daemon.json` (PID/URLs) and `llmodem-daemon.log` under
+`LLMODEM_DIR`.
+
+The browser UI listener is configured under `web`: `host` (default
+`127.0.0.1`), `port` (default `8080`), `token`, `require_token`,
+`session_secret`, and `secure_cookie`. `web.token` is separate from the
+management/proxy tokens. If `require_token` is on and the token is empty, web
+login fails closed.
 
 Environment variables override config for container deployments:
-`LLMODEM_PROXY_HOST/PORT/TOKEN/REQUIRE_TOKEN` and
-`LLMODEM_MANAGEMENT_HOST/PORT/TOKEN/REQUIRE_TOKEN`. See `docs/DOCKER.md`.
+`LLMODEM_PROXY_HOST/PORT/TOKEN/REQUIRE_TOKEN`,
+`LLMODEM_MANAGEMENT_HOST/PORT/TOKEN/REQUIRE_TOKEN`, and
+`LLMODEM_WEB_HOST/PORT/TOKEN/REQUIRE_TOKEN/SESSION_SECRET/SECURE_COOKIE`.
+See `docs/DOCKER.md`.
 
 ## Files
 
@@ -237,9 +263,13 @@ llmodem/
     app.py        TUI (Textual) + modal menus
     cli.py        llmodem CLI: tui / daemon / start / stop / status
     daemon.py     headless daemon lifecycle, PID/log handling
+    control_service.py shared control operations (management API + web BFF)
     management.py local control-plane HTTP API
     control.py    management API client used by the TUI
     backend.py    local (embedded) and daemon TUI backends
+    web.py        browser UI/BFF server (session + CSRF)
+    web_auth.py   signed session cookie + CSRF helpers
+    webui/        static HTML/CSS/JS (Pico CSS, vanilla ES modules)
     proxy.py      transparent OpenAI proxy, routing + fallback
     checker.py    background availability / model / metrics engine
     endpoints.py  config + endpoint registry + URL normalisation
@@ -249,6 +279,7 @@ llmodem/
   seed_config.py  seed config with known endpoints
   config.json     (generated; gitignored, lives in the project root)
   docs/DAEMON.md  daemon CLI, control API, security notes
+  docs/WEBUI.md   browser UI, auth/session/CSRF, BFF API
   docs/DOCKER.md  container image, /data volume, env overrides, smoke test
   Dockerfile      headless non-root daemon image (multi-stage)
   docker-compose.yml

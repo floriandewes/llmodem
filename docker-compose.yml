@@ -19,6 +19,9 @@ services:
     container_name: llmodem
     ports:
       - "${LLMODEM_PROXY_PORT:-8000}:${LLMODEM_PROXY_PORT:-8000}"
+      - "${LLMODEM_WEB_PORT:-8080}:${LLMODEM_WEB_PORT:-8080}"
+      # The TUI can attach from the host if this is published; the web UI does
+      # not need the management port.
       - "${LLMODEM_MANAGEMENT_PORT:-8765}:${LLMODEM_MANAGEMENT_PORT:-8765}"
     environment:
       LLMODEM_DIR: /data
@@ -30,6 +33,10 @@ services:
       LLMODEM_MANAGEMENT_PORT: "${LLMODEM_MANAGEMENT_PORT:-8765}"
       LLMODEM_MANAGEMENT_TOKEN: "${LLMODEM_MANAGEMENT_TOKEN:-}"
       LLMODEM_MANAGEMENT_REQUIRE_TOKEN: "${LLMODEM_MANAGEMENT_REQUIRE_TOKEN:-0}"
+      LLMODEM_WEB_HOST: 0.0.0.0
+      LLMODEM_WEB_PORT: "${LLMODEM_WEB_PORT:-8080}"
+      LLMODEM_WEB_TOKEN: "${LLMODEM_WEB_TOKEN:-}"
+      LLMODEM_WEB_REQUIRE_TOKEN: "${LLMODEM_WEB_REQUIRE_TOKEN:-0}"
     volumes:
       - llmodem-data:/data
     restart: unless-stopped

@@ -15,12 +15,13 @@ normalisation, and capability-name heuristics.
 | symbol | value | note |
 |---|---|---|
 | `APP_DIR` | `$LLMODEM_DIR` or the project root | base dir override via env var; default = the directory containing the `llmodem/` package (no fixed path) |
-| `LLMODEM_PROXY_*` / `LLMODEM_MANAGEMENT_*` | env | bind/port/token overrides applied after config load (Docker/deployments) |
+| `LLMODEM_PROXY_*` / `LLMODEM_MANAGEMENT_*` / `LLMODEM_WEB_*` | env | bind/port/token overrides applied after config load (Docker/deployments) |
 | `CONFIG_PATH` | `APP_DIR/config.json` | |
-| `DEFAULT_PROXY_HOST` | `"127.0.0.1"` | |
+| `DEFAULT_PROXY_HOST` | `"0.0.0.0"` | |
 | `DEFAULT_PROXY_PORT` | `8000` | |
 | `DEFAULT_CHECK_INTERVAL` | `30` | seconds |
 | `DEFAULT_MANAGEMENT_HOST` / `DEFAULT_MANAGEMENT_PORT` | `127.0.0.1` / `8765` | local control-plane listener |
+| `DEFAULT_WEB_HOST` / `DEFAULT_WEB_PORT` | `127.0.0.1` / `8080` | browser UI listener |
 | `DEFAULT_MAX_BODY_MB` / `DEFAULT_BODY_CAP_ENABLED` | `512.0` / `True` | proxy request-body cap (Settings → Audio) |
 | `DEFAULT_MAX_CONCURRENT_AUDIO` | `1` | serialize whisper audio jobs |
 | `ENDPOINT_SERVICES` / `DEFAULT_ENDPOINT_SERVICE` | `auto/chat/audio/embedding/image` / `auto` | per-endpoint declared service |
@@ -104,10 +105,15 @@ CRUD / queries:
 - `management_host` / `management_port` / `management_token` /
   `management_token_required` — local control-plane settings (persisted under
   `management`).
-- `_apply_env_overrides()` — applies `LLMODEM_PROXY_HOST/PORT/TOKEN/
-  REQUIRE_TOKEN` and `LLMODEM_MANAGEMENT_HOST/PORT/TOKEN/REQUIRE_TOKEN` after
-  config load; environment wins over config. `load()` applies these even when
-  no config file exists (fresh Docker volume).
+- `web_host` / `web_port` / `web_token` / `web_token_required` /
+  `web_session_secret` / `web_secure_cookie` — browser UI listener and
+  session/login settings (persisted under `web`).
+- `_apply_env_overrides()` — applies `LLMODEM_PROXY_*`, `LLMODEM_MANAGEMENT_*`,
+  and `LLMODEM_WEB_*` overrides after config load; environment wins over
+  config. `load()` applies these even when no config file exists (fresh Docker
+  volume).
+- `ensure_web_session_secret()` — returns the persistent web session signing
+  secret, generating and saving one when absent.
 - `proxy_token` — optional access token for the local listener (persisted as
   `proxy.token`).
 - `proxy_token_required` — on/off switch (persisted as `proxy.require_token`)
@@ -444,11 +450,20 @@ Primary console entrypoint (`llmodem = "llmodem.cli:main"`). Subcommands:
 
 ## `llmodem/daemon.py`
 
-Headless daemon lifecycle: validates that proxy/management ports differ, starts
-`Proxy` + `Checker` + `ManagementServer`, writes/removes
-`llmodem-daemon.json`, installs SIGTERM/SIGINT handlers, and stops all
-components cleanly. `setup_logging()` installs stdout + `LogBufferHandler` so
-logs are both visible and available to the control plane.
+Headless daemon lifecycle: validates that proxy/management/web ports all differ,
+starts `Proxy` + `Checker` + `ControlService` + `ManagementServer` +
+`WebServer`, writes/removes `llmodem-daemon.json`, installs SIGTERM/SIGINT
+handlers, and stops all components cleanly. `setup_logging()` installs stdout +
+`LogBufferHandler` so logs are both visible and available to the control plane.
+
+---
+
+## `llmodem/control_service.py`
+
+Shared control-plane operations used by both `management.py` and `web.py`.
+Validates and applies endpoint CRUD/reorder, model/default ordering, settings,
+probes, access/log retrieval, health/state snapshots, and shutdown. Raises
+`ControlError` with HTTP status/code so each frontend can map errors.
 
 ---
 
@@ -457,17 +472,32 @@ logs are both visible and available to the control plane.
 Local control-plane aiohttp API under `/api/v1` (see `docs/DAEMON.md` for the
 route table). Includes optional bearer-token auth (`/health` ungated), state
 snapshots, endpoint CRUD/reorder, settings (applied live), immediate probes,
-access summaries/detail, log polling, and graceful shutdown. The management
-runner disables per-request access logs so the TUI debug panel is not flooded
-by its own 2 s polling.
+access summaries/detail, log polling, and graceful shutdown. It delegates to
+`ControlService`. The management runner disables per-request access logs so the
+TUI debug panel is not flooded by its own 2 s polling.
+
+---
+
+## `llmodem/web.py` / `llmodem/web_auth.py` / `llmodem/webui/`
+
+Browser UI served by the daemon on a separate listener:
+
+- `web.py` — aiohttp BFF under `/ui/api`, static asset serving, session auth,
+  CSRF enforcement, security headers, and SSE chat relay to the local proxy.
+- `web_auth.py` — HMAC-signed session cookies, token fingerprinting, CSRF
+  helpers, and a per-client login rate limiter.
+- `webui/` — `index.html`, `app.js` (vanilla ES modules), `styles.css`, and
+  vendored Pico CSS (MIT). No build step or CDN.
+- The browser never receives the management token; the BFF calls
+  `ControlService` directly. See `docs/WEBUI.md`.
 
 ---
 
 ## `llmodem/control.py`
 
 `ControlClient` — synchronous httpx client for the management API, used by the
-TUI and available to the future web UI. `connect_host()` maps `0.0.0.0`/empty
-binds to loopback for local clients. `ControlError` carries HTTP status/code.
+TUI. `connect_host()` maps `0.0.0.0`/empty binds to loopback for local clients.
+`ControlError` carries HTTP status/code and is also used by `ControlService`.
 
 ---
 
@@ -484,7 +514,8 @@ binds to loopback for local clients. `ControlError` carries HTTP status/code.
 ## `llmodem/logbuf.py`
 
 Bounded sequence-numbered log buffer + logging handler used by the daemon; the
-management API exposes entries via `/logs` for the TUI/web log panel.
+management API and web BFF expose entries via `/logs` for the TUI/web log
+panel.
 
 ---
 
@@ -508,12 +539,13 @@ launcher only; this now auto-starts the daemon and opens the TUI.
 ## Docker assets
 
 - `Dockerfile` — multi-stage build; runtime image has no build tooling, runs
-  as UID/GID 10001, uses `/data`, exposes 8000/8765, and runs
+  as UID/GID 10001, uses `/data`, exposes 8000/8080/8765, and runs
   `llmodem daemon` under a healthcheck/SIGTERM.
 - `docker-compose.yml` — local example with a named `/data` volume and env
-  overrides.
+  overrides for proxy, management, and web listeners.
 - `.dockerignore` — keeps tests/docs/runtime files out of the build context.
-- `scripts/docker-smoke.sh` — build + run + health/model checks for CI.
+- `scripts/docker-smoke.sh` — build + run + proxy/management/web health checks
+  for CI.
 - `.github/workflows/ci.yml` — pytest + Docker smoke job.
 - Textual is an optional extra (`llmodem[tui]`); the daemon image installs only
   the base `aiohttp`/`httpx` dependencies.
