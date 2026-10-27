@@ -1,0 +1,25 @@
+# Version control / local environments
+.git
+.github
+.venv
+venv
+__pycache__
+*.py[cod]
+*.egg-info
+
+# Tests / scratch
+.pytest_cache
+tests
+smoke.py
+config.json
+.test-config.json
+.test-*.json
+
+# Runtime files that belong in the /data volume
+llmodem-daemon.json
+llmodem-daemon.log
+llmodem.log
+
+# Docs and local helpers (Dockerfile copies only what it needs)
+docs
+run.sh

@@ -108,7 +108,7 @@ two numbers) are never changed by routine commits. Version is kept in
 ```bash
 cd <your llmodem clone>
 uv venv --python 3.12 .venv        # Python >= 3.11 (requires-python >=3.11)
-uv pip install --python .venv/bin/python textual aiohttp httpx pytest
+uv pip install --python .venv/bin/python -e '.[tui,test]'
 .venv/bin/python -m llmodem            # auto-start daemon + open TUI
 ```
 
@@ -190,6 +190,18 @@ it); move to the picker with `Tab`/`Space` to change it. The `q` quit key asks
 "Quit llmodem?" and a stray `q` (or `enter`) won't tear the app down; confirm
 with `y`.
 
+## Docker
+
+```bash
+docker build -t llmodem .
+docker run --rm -p 8000:8000 -p 8765:8765 -v llmodem-data:/data llmodem
+```
+
+Or `docker compose up --build`. The image runs the headless daemon as UID
+10001, keeps config in `/data`, and exposes the proxy plus the management API.
+See [docs/DOCKER.md](docs/DOCKER.md) for env overrides, token enforcement,
+volume permissions, and the CI smoke test.
+
 ## Config
 
 Configuration is stored as `config.json` **in the project root** (the directory
@@ -213,6 +225,10 @@ configured under `management`: `host` (default `127.0.0.1`), `port` (default
 token. The daemon also writes `llmodem-daemon.json` (PID/URLs) and
 `llmodem-daemon.log` under `LLMODEM_DIR`.
 
+Environment variables override config for container deployments:
+`LLMODEM_PROXY_HOST/PORT/TOKEN/REQUIRE_TOKEN` and
+`LLMODEM_MANAGEMENT_HOST/PORT/TOKEN/REQUIRE_TOKEN`. See `docs/DOCKER.md`.
+
 ## Files
 
 ```
@@ -233,4 +249,8 @@ llmodem/
   seed_config.py  seed config with known endpoints
   config.json     (generated; gitignored, lives in the project root)
   docs/DAEMON.md  daemon CLI, control API, security notes
+  docs/DOCKER.md  container image, /data volume, env overrides, smoke test
+  Dockerfile      headless non-root daemon image (multi-stage)
+  docker-compose.yml
+  scripts/docker-smoke.sh
 ```

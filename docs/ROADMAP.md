@@ -1,7 +1,7 @@
 # llmodem roadmap — daemon split, Docker, web UI
 
-**Status:** Step 1 (daemon/TUI split) is implemented in this tree. Steps 2
-(Docker) and 3 (web UI) are planned but not yet started.
+**Status:** Step 1 (daemon/TUI split) and Step 2 (Docker distribution) are
+implemented in this tree. Step 3 (web UI) is planned but not yet started.
 
 This is the working plan for turning llmodem from a single-process TUI+proxy
 into a service that can run headless, in Docker, and be configured from a web

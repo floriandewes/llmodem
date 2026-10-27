@@ -149,6 +149,17 @@ the next work.
   the embedded test/`--embedded` backend. See `docs/ROADMAP.md` and
   `docs/DAEMON.md`.
 
+## Docker distribution — DONE
+
+- **Docker-compatible image.** Multi-stage `Dockerfile` builds wheels then runs
+  the headless daemon as non-root UID/GID 10001 with `LLMODEM_DIR=/data`, a
+  named/bind volume, healthcheck, SIGTERM handling, and exposed proxy/control
+  ports. Added `docker-compose.yml`, `.dockerignore`, `docs/DOCKER.md`, a
+  CI smoke script (`scripts/docker-smoke.sh`), and a GitHub Actions workflow.
+  Environment overrides (`LLMODEM_PROXY_*`, `LLMODEM_MANAGEMENT_*`) take
+  precedence over config; Textual is now an optional `tui` extra so the daemon
+  image has no terminal dependency. See `docs/ROADMAP.md` Step 2.
+
 ## Later (not this app yet)
 
 - Session affinity / prefix-cache stickiness.
@@ -159,5 +170,4 @@ the next work.
   redirectable via `LLMODEM_DIR`; `~/.config/llmodem` remains a future option.
 - Settings tabs for **Proxy** (bind host/port) and **Checker** (interval,
   global scrape on/off). Only **General** is populated.
-- Docker distribution and browser UI (planned Steps 2–3 in
-  `docs/ROADMAP.md`).
+- Browser UI (planned Step 3 in `docs/ROADMAP.md`).

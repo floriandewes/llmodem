@@ -144,6 +144,9 @@ switcher:
   daemon` owns the proxy/checker/config/stats and a loopback management API;
   `llmodem tui` is a client and quitting it leaves the proxy running. See
   `docs/DAEMON.md` and `docs/ROADMAP.md`.
+- **Docker-compatible distribution — DONE.** Multi-stage non-root image,
+  `/data` volume, env overrides, healthcheck, compose example, CI smoke test;
+  Textual is an optional extra. See `docs/DOCKER.md`.
 - Session affinity / prefix-cache stickiness.
 - TLS on the local listener, keyring for API keys. (A simple listener
   access token is now implemented — see Settings `s` / `proxy.token`.)
