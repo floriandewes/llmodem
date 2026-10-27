@@ -111,4 +111,4 @@ def test_docker_assets_are_present_and_wired():
     script = ROOT / "scripts" / "docker-smoke.sh"
     assert script.exists()
     assert script.stat().st_mode & 0o111
-    assert (ROOT / "docs" / "DOCKER.md").exists()
+    assert (ROOT / "docs" / "docker.md").exists()
