@@ -438,26 +438,44 @@ _HELP_ROWS: "list[tuple[str, str]]" = [
     ("+ / -", "Move selected item up / down (endpoint or model)"),
     ("n", "Add endpoint"),
     ("e", "Edit / rename selected endpoint"),
+    ("space", "Enable / disable selected endpoint"),
     ("x", "Delete selected endpoint"),
-    ("m", "Set default model"),
+    ("m", "Set the highlighted model as default"),
     ("s", "Settings"),
     ("i", "Inspect the selected record in the ACCESS window"),
     ("c", "Open chat window"),
+    ("h", "Show this keyboard reference"),
     ("r", "Check all endpoints now (probe)"),
     ("l", "Collapse / expand the debug log"),
-    ("q", "Quit llmodem (asks for confirmation)"),
+    ("q", "Close the TUI (asks for confirmation)"),
     ("Ctrl+P", "Command palette (switch screens / run commands)"),
-    ("Enter", "Edit selected endpoint"),
+    ("Enter", "Edit selected endpoint (ENDPOINTS window)"),
     ("y", "Confirm in validation popups"),
     ("n / Esc", "Cancel in validation popups"),
 ]
+
+
+def _help_rows(remote: bool) -> "list[tuple[str, str]]":
+    """Return the key reference with a mode-aware `q` description.
+
+    In daemon mode closing the TUI is not the same as stopping llmodem; the
+    embedded mode is the historical single-process mode where it is.
+    """
+    rows = list(_HELP_ROWS)
+    if remote:
+        quit_desc = "Close this terminal UI only (daemon keeps running)"
+    else:
+        quit_desc = "Quit llmodem (embedded proxy stops too)"
+    return [(k, quit_desc if k == "q" else d) for k, d in rows]
 
 
 class HelpModal(ModalScreen[None]):
     """Keyboard-only help: every function key with a one-line description.
 
     Reached via `h`; closes with `h`, `Esc`, or `Enter`. Lists the full key
-    map including the command palette. No buttons and no mouse requirement.
+    map including the command palette, plus a mode-aware note explaining that
+    closing the TUI does not stop a daemon-backed llmodem. No buttons and no
+    mouse requirement.
     """
 
     BINDINGS = [
@@ -466,15 +484,32 @@ class HelpModal(ModalScreen[None]):
         Binding("enter", "close", "Close"),
     ]
 
+    def __init__(self, remote: bool = False, **kw) -> None:
+        super().__init__(**kw)
+        self.remote = remote
+
     def compose(self) -> ComposeResult:
-        width = max((len(k) for k, _ in _HELP_ROWS), default=0)
-        lines = "\n".join(f"{k:<{width}}   {d}" for k, d in _HELP_ROWS)
-        yield Container(
-            Label("KEYBOARD REFERENCE", classes="modal-title"),
-            Static(lines, classes="help-body"),
-            Static("[b]h[/b] / [b]Esc[/b] / [b]Enter[/b] close", classes="modal-foot"),
-            classes="modal help-modal",
-        )
+        rows = _help_rows(self.remote)
+        width = max((len(k) for k, _ in rows), default=0)
+        lines = "\n".join(f"{k:<{width}}   {d}" for k, d in rows)
+        if self.remote:
+            note = (
+                "This is only the terminal UI. Closing it does not stop "
+                "llmodem: the daemon, proxy, checker, and web UI keep "
+                "running. Use `llmodem stop` to shut the daemon down."
+            )
+        else:
+            note = (
+                "Embedded mode: the proxy and checker run in this process, "
+                "so quitting also stops them."
+            )
+        with Container(classes="modal help-modal"):
+            yield Label("KEYBOARD REFERENCE", classes="modal-title")
+            with ScrollableContainer(id="help-body"):
+                yield Static(lines, classes="help-body")
+                yield Static(note, classes="help-note")
+            yield Static("[b]h[/b] / [b]Esc[/b] / [b]Enter[/b] close",
+                         classes="modal-foot")
 
     def action_close(self) -> None:
         self.dismiss()
@@ -727,7 +762,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.16"
+    TITLE = "llmodem v0.1.17"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }
@@ -758,6 +793,8 @@ class LlmodemApp(App):
     .chat-model-label { content-align: left middle; margin-right: 1; }
     .chat-modal #chat-model { max-width: 60; }
     .help-body { color: $text; }
+    #help-body { height: 1fr; }
+    .help-note { color: $text-muted; margin-top: 1; }
     #inspect-body { height: 1fr; }
     .inspect-label { margin-top: 1; color: #9aa; }
     .inspect-content { width: 100%; color: $text; }
@@ -788,7 +825,7 @@ class LlmodemApp(App):
         Binding("+", "move_up", "move up"),
         Binding("-", "move_down", "move down"),
         Binding("l", "toggle_log", "log"),
-        Binding("q", "quit", "quit"),
+        Binding("q", "quit", "quit TUI"),
     ]
 
     def __init__(self, registry: Optional[Registry] = None, *,
@@ -1292,7 +1329,8 @@ class LlmodemApp(App):
         self.push_screen(ChatModal(self.reg, model=sel))
 
     def action_help(self) -> None:
-        self.push_screen(HelpModal())
+        self.push_screen(HelpModal(
+            remote=getattr(self.backend, "is_remote", False)))
 
     def action_noop(self) -> None:
         """No-op sink for legend-only bindings (never reached in practice)."""
@@ -1302,9 +1340,26 @@ class LlmodemApp(App):
             if ok:
                 self.exit()
 
+        # Be explicit about what `q` closes: in the production daemon-backed
+        # mode it only detaches this terminal UI; the proxy/checker/web UI are
+        # owned by the separate daemon process and keep running.
+        if getattr(self.backend, "is_remote", False):
+            message = (
+                "Close the llmodem terminal UI?\n\n"
+                "[dim]The llmodem daemon keeps running: proxy, checker, "
+                "and web UI stay available. Use `llmodem stop` to shut the "
+                "daemon down.[/dim]"
+            )
+        else:
+            message = (
+                "Quit llmodem?\n\n"
+                "[dim]Embedded mode: the in-process proxy and checker stop "
+                "as well.[/dim]"
+            )
+
         # Quit confirmation is keyboard-only and defaults to *No* (Enter = no),
         # so a stray q won't tear the app down; confirm with y.
-        self.push_screen(ConfirmModal("Quit llmodem?"), _done)
+        self.push_screen(ConfirmModal(message), _done)
 
 
 def main() -> None:
