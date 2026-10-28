@@ -143,6 +143,8 @@ def test_tui_smoke_and_r_probes_and_chat(tmp_path):
                 from llmodem.app import ConfirmModal
                 assert isinstance(app.screen, ConfirmModal)
                 assert not app.screen.query("Button")
+                # Embedded mode must not claim the daemon keeps running.
+                assert "Embedded mode" in app.screen.message
                 await pilot.press("enter")  # No -> stays alive
                 await pilot.pause(0.3)
                 assert getattr(app, "_exit", False) is False
@@ -742,6 +744,8 @@ def test_help_screen_lists_all_keys_incl_palette(tmp_path):
             for key, _desc in _HELP_ROWS:
                 assert key in body, f"{key!r} missing from help"
             assert "Ctrl+P" in body and "Command palette" in body
+            assert "space" in body and "Enable / disable" in body
+            assert "Embedded mode" in app.screen.query_one(".help-note").render().plain
             # close via h
             await pilot.press("h")
             await pilot.pause(0.2)

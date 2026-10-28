@@ -323,6 +323,8 @@ def test_remote_tui_quit_leaves_daemon_running(tmp_path):
                     # quit the TUI
                     await pilot.press("q")
                     await pilot.pause(0.2)
+                    # The confirmation must say only the TUI closes.
+                    assert "daemon keeps running" in app.screen.message
                     await pilot.press("y")
                     await pilot.pause(0.3)
             asyncio.run(go())
