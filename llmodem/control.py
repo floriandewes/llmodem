@@ -141,7 +141,9 @@ class ControlClient:
         return self._request("PATCH", "/settings", json_body=values)
 
     def check_now(self) -> dict:
-        return self._request("POST", "/check", timeout=90.0)
+        # A probe can legitimately wait behind a long prompt pass; keep this
+        # above the checker's own generous timeout.
+        return self._request("POST", "/check", timeout=330.0)
 
     def shutdown(self) -> dict:
         return self._request("POST", "/shutdown", timeout=5.0)

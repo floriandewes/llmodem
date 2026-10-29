@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 from .checker import Checker
 from .control import ControlClient
-from .endpoints import Registry
+from .endpoints import (MIN_PROXY_SOCK_READ_S, MIN_PROXY_TOTAL_S, Registry)
 from .proxy import Proxy
 from .stats import AccessRecord, Stats
 
@@ -129,6 +129,12 @@ class LocalBackend:
             reg.max_body_mb = values["max_body_mb"]
         if "max_concurrent_audio" in values:
             reg.max_concurrent_audio = values["max_concurrent_audio"]
+        if "proxy_sock_read_s" in values:
+            reg.proxy_sock_read_s = max(
+                float(values["proxy_sock_read_s"]), MIN_PROXY_SOCK_READ_S)
+        if "proxy_total_s" in values:
+            reg.proxy_total_s = max(
+                float(values["proxy_total_s"]), MIN_PROXY_TOTAL_S)
         if "management_token" in values:
             reg.management_token = values["management_token"]
         if "management_token_required" in values:

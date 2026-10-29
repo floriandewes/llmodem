@@ -163,8 +163,11 @@ class WebServer:
 
     async def start(self) -> None:
         self.registry.ensure_web_session_secret()
+        reg = self.registry
+        sock_read = max(0.1, float(reg.proxy_sock_read_s))
+        total = max(sock_read, float(reg.proxy_total_s))
         self._chat_client = ClientSession(timeout=ClientTimeout(
-            total=900, connect=10, sock_read=120))
+            total=total, connect=10, sock_read=sock_read))
         self._runner = web.AppRunner(self._app, access_log=None)
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, self.host, self.port)
@@ -374,9 +377,16 @@ class WebServer:
         if self._chat_client is None:
             return _error("web server not started", status=503,
                           code="unavailable")
+        # Keep the browser chat path on the same live timeout policy as the
+        # proxy, including changes saved after the server started.
+        sock_read = max(0.1, float(reg.proxy_sock_read_s))
+        total = max(sock_read, float(reg.proxy_total_s))
+        chat_timeout = ClientTimeout(total=total, connect=10,
+                                     sock_read=sock_read)
         try:
             async with self._chat_client.post(
-                    url, json=body, headers=headers) as up:
+                    url, json=body, headers=headers,
+                    timeout=chat_timeout) as up:
                 ctype = up.headers.get("content-type", "application/json")
                 if up.status != 200:
                     raw = await up.read()

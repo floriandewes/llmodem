@@ -30,6 +30,13 @@ log = logging.getLogger("llmodem.checker")
 # marks it down immediately.
 _PROBE_FAILURES_BEFORE_DOWN = 2
 
+# `/v1/models` can itself queue behind a long cold prefill on a local backend
+# (hundreds of thousands of prompt tokens). A 30 s probe timeout marked such a
+# healthy-but-busy endpoint offline after two checks, after which routing
+# skipped it entirely. Keep the probe timeout in the same order as realistic
+# prefills; hard connection failures still mark the host down immediately.
+_PROBE_TIMEOUT_S = 300.0
+
 
 class Checker:
     def __init__(self, registry: Registry, on_update: Optional[Callable[[], None]] = None) -> None:
@@ -42,10 +49,11 @@ class Checker:
         self._client: Optional[httpx.AsyncClient] = None
 
     def _http(self) -> httpx.AsyncClient:
-        # A generous read timeout: a busy audio worker can be slow to answer
-        # even /v1/models (see _PROBE_FAILURES_BEFORE_DOWN for the debounce).
+        # A generous read timeout: a busy audio worker or a host in a long
+        # prompt pass can be slow to answer even /v1/models (see
+        # _PROBE_FAILURES_BEFORE_DOWN for the debounce).
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(_PROBE_TIMEOUT_S))
         return self._client
 
     async def start(self) -> None:

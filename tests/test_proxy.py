@@ -25,7 +25,8 @@ from llmodem.proxy import Proxy, form_field, replace_form_field
 async def _scenario(tmp_path, endpoints: dict, *,
                     unavailable_model_policy="fallback", default_model=None,
                     max_body_mb=None, body_cap_enabled=None,
-                    max_concurrent_audio=None):
+                    max_concurrent_audio=None, sock_read_s=None,
+                    total_s=None, keepalive_s=None):
     """Serve upstreams, build a registry, mark all online, start a proxy.
 
     `endpoints` maps name -> dict of make_upstream kwargs (models etc.).
@@ -44,6 +45,10 @@ async def _scenario(tmp_path, endpoints: dict, *,
         reg.body_cap_enabled = body_cap_enabled
     if max_concurrent_audio is not None:
         reg.max_concurrent_audio = max_concurrent_audio
+    if sock_read_s is not None:
+        reg.proxy_sock_read_s = sock_read_s
+    if total_s is not None:
+        reg.proxy_total_s = total_s
     up_ctxs = []
     registers = {}
     try:
@@ -74,6 +79,8 @@ async def _scenario(tmp_path, endpoints: dict, *,
                 q, r = load
                 ep.metrics = {"metrics": {"queue": float(q), "running": float(r)}, "ok": True}
         proxy = Proxy(reg, Stats(), "127.0.0.1", reg.proxy_port)
+        if keepalive_s is not None:
+            proxy._keepalive_interval = keepalive_s
         await proxy.start()
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
@@ -380,6 +387,203 @@ def test_streaming_relay(tmp_path):
             assert "reply-gold-model-a-c0" in body, body
             assert "reply-gold-model-a-c1" in body, body
             assert "data: [DONE]" in body
+    _run(go())
+
+
+def _mk_delayed_stream_upstream(register: dict, *, delay: float = 0.25,
+                                content: str = "reply-after-delay"):
+    """Upstream that sends SSE headers, then stays quiet before content."""
+    app = web.Application()
+
+    async def chat(req: web.Request) -> web.StreamResponse:
+        register["n"] += 1
+        body = await req.json()
+        resp = web.StreamResponse(headers={"content-type": "text/event-stream"})
+        await resp.prepare(req)
+        await asyncio.sleep(delay)
+        chunk = {"id": "x", "object": "chat.completion.chunk",
+                 "model": body.get("model"),
+                 "choices": [{"index": 0, "delta": {"content": content},
+                              "finish_reason": None}]}
+        await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        await resp.write(b"data: [DONE]\n\n")
+        await resp.write_eof()
+        return resp
+
+    async def models(req: web.Request) -> web.Response:
+        return web.json_response({"object": "list",
+                                  "data": [{"id": "m-d", "object": "model"}]})
+
+    app.router.add_post("/v1/chat/completions", chat)
+    app.router.add_get("/v1/models", models)
+    return app
+
+
+def _mk_slow_first_upstream(register: dict, *, delay: float = 0.6,
+                            content: str = "reply-after-retry"):
+    """Upstream whose first request holds headers past `sock_read`."""
+    app = web.Application()
+
+    async def chat(req: web.Request) -> web.StreamResponse:
+        register["n"] += 1
+        if register["n"] == 1:
+            await asyncio.sleep(delay)
+        body = await req.json()
+        resp = web.StreamResponse(headers={"content-type": "text/event-stream"})
+        try:
+            await resp.prepare(req)
+            chunk = {"id": "x", "object": "chat.completion.chunk",
+                     "model": body.get("model"),
+                     "choices": [{"index": 0, "delta": {"content": content},
+                                  "finish_reason": None}]}
+            await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+        except Exception:  # noqa: BLE001 - first attempt was cancelled
+            pass
+        return resp
+
+    async def models(req: web.Request) -> web.Response:
+        return web.json_response({"object": "list",
+                                  "data": [{"id": "m-slow", "object": "model"}]})
+
+    app.router.add_post("/v1/chat/completions", chat)
+    app.router.add_get("/v1/models", models)
+    return app
+
+
+def test_stream_announces_liveness_before_upstream_content(tmp_path):
+    """A stream gets a synthetic role delta immediately, before the first real
+    upstream content, so the client is not left in absolute silence."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "gold": {"models": ["model-a"], "stream": True},
+        }) as (c, base, reg, regs):
+            r = await c.post(base + "/chat/completions",
+                             json=_chat("model-a", stream=True))
+            assert r.status_code == 200, r.text
+            body = r.text
+            assert "llmodem-stream-open" in body, body
+            assert '"role": "assistant"' in body, body
+            assert body.index("llmodem-stream-open") < body.index("reply-gold-model-a-c0")
+            assert "data: [DONE]" in body
+    _run(go())
+
+
+def test_stream_keepalive_while_upstream_is_quiet(tmp_path):
+    """While an admitted upstream is silent, SSE comments keep the connection
+    visibly alive until real content arrives."""
+    async def go():
+        register = {"n": 0}
+        app = _mk_delayed_stream_upstream(register, delay=0.25)
+        async with serve(app) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "c.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            reg.proxy_sock_read_s = 5.0
+            reg.proxy_total_s = 10.0
+            ep = reg.add("slow", base + "/v1")
+            ep.online = True
+            ep.models = ["m-d"]
+            proxy = Proxy(reg, Stats(), "127.0.0.1", reg.proxy_port)
+            proxy._keepalive_interval = 0.03
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as c:
+                    r = await c.post(
+                        f"http://127.0.0.1:{reg.proxy_port}/v1/chat/completions",
+                        json={"model": "m-d", "stream": True,
+                              "messages": [{"role": "user", "content": "go"}]})
+                assert r.status_code == 200, r.text
+                assert ": keepalive" in r.text, r.text
+                assert r.text.index("llmodem-stream-open") < r.text.index("reply-after-delay")
+                assert "data: [DONE]" in r.text
+            finally:
+                await proxy.stop()
+    _run(go())
+
+
+def test_silent_timeout_retries_same_endpoint_before_fallback(tmp_path):
+    """A byte-silent read timeout (queued behind a cold prefill) is replayed to
+    the same endpoint instead of immediately downgrading to another model."""
+    async def go():
+        register = {"n": 0}
+        app = _mk_slow_first_upstream(register, delay=0.6)
+        async with serve(app) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "c.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            reg.proxy_sock_read_s = 0.2
+            reg.proxy_total_s = 5.0
+            ep = reg.add("slow", base + "/v1")
+            ep.online = True
+            ep.models = ["m-slow"]
+            stats = Stats()
+            proxy = Proxy(reg, stats, "127.0.0.1", reg.proxy_port)
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as c:
+                    r = await c.post(
+                        f"http://127.0.0.1:{reg.proxy_port}/v1/chat/completions",
+                        json={"model": "m-slow", "stream": True,
+                              "messages": [{"role": "user", "content": "go"}]})
+                assert r.status_code == 200, r.text
+                assert register["n"] == 2, "first timeout must replay the same endpoint"
+                assert "reply-after-retry" in r.text
+                assert "data: [DONE]" in r.text
+                records = stats.recent(10)
+                assert any(rec.status == 0 for rec in records), records
+            finally:
+                await proxy.stop()
+    _run(go())
+
+
+def test_stream_downgrade_is_visible_to_client(tmp_path):
+    """A fallback is announced in the SSE stream and response headers, not just
+    the access log the client never reads."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "good": {"models": ["model-b"]},
+        }, default_model="model-b") as (c, base, reg, regs):
+            r = await c.post(base + "/chat/completions",
+                             json=_chat("model-zzz", stream=True))
+            assert r.status_code == 200, r.text
+            assert ": llmodem: fallback -> model-b" in r.text, r.text
+            assert "reply-good-model-b" in r.text
+            assert "data: [DONE]" in r.text
+            assert r.headers.get("x-llmodem-served-model") == "model-b"
+            assert r.headers.get("x-llmodem-fallback") == "fallback -> model-b"
+    _run(go())
+
+
+def test_runtime_stream_fallback_is_announced_mid_stream(tmp_path):
+    """When the requested model's endpoint fails after the stream is committed,
+    the switch to a fallback model is announced before its first content."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "gold": {"models": ["model-a"], "error_status": 500},
+            "good": {"models": ["model-b"], "stream": True},
+        }, default_model="model-b") as (c, base, reg, regs):
+            r = await c.post(base + "/chat/completions",
+                             json=_chat("model-a", stream=True))
+            assert r.status_code == 200, r.text
+            assert ": llmodem: fallback -> model-b" in r.text, r.text
+            assert "reply-good-model-b-c0" in r.text
+            assert "data: [DONE]" in r.text
+            assert regs["gold"]["n"] == 1
+            assert regs["good"]["n"] == 1
+    _run(go())
+
+
+def test_nonstream_downgrade_headers_are_visible(tmp_path):
+    async def go():
+        async with _scenario(tmp_path, {
+            "gold": {"models": ["model-a"]},
+        }, default_model="model-a") as (c, base, reg, regs):
+            r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
+            assert r.status_code == 200, r.text
+            assert r.headers.get("x-llmodem-served-model") == "model-a"
+            assert r.headers.get("x-llmodem-fallback") == "fallback -> model-a"
     _run(go())
 
 
@@ -941,6 +1145,28 @@ def test_audio_default_alias_uses_audio_service_not_default_chat_model(tmp_path)
             assert regs["whisper"]["last_form"]["model"] == "whisper-1"
             assert regs["chat"]["n"] == 0
     _run(go())
+
+
+# ---- upstream timeout settings -------------------------------------------
+
+def test_proxy_timeouts_default_persist_and_floor(tmp_path):
+    reg = Registry(path=Path(tmp_path) / "c.json")
+    assert reg.proxy_sock_read_s == 600.0
+    assert reg.proxy_total_s == 1800.0
+    reg.proxy_sock_read_s = 300.0
+    reg.proxy_total_s = 2400.0
+    reg.save()
+    reloaded = Registry(path=Path(tmp_path) / "c.json")
+    assert reloaded.proxy_sock_read_s == 300.0
+    assert reloaded.proxy_total_s == 2400.0
+
+    # Values below the documented floor are clamped on load, not accepted.
+    cfg = Path(tmp_path) / "floor.json"
+    cfg.write_text(json.dumps({"proxy": {"sock_read_s": 10,
+                                          "total_s": 10}}))
+    floored = Registry(path=cfg)
+    assert floored.proxy_sock_read_s == 120.0
+    assert floored.proxy_total_s == 120.0
 
 
 # ---- Fix 1: request-body cap (was aiohttp's 1 MiB default) ----------------

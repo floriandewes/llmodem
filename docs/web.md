@@ -18,7 +18,7 @@ If a web token is required, the first screen asks for it. That token is only for
 - **Access** — requests the proxy has handled. Open a row to read the prompt, the reply, latency, token counts, and how it was routed.
 - **Logs** — the service log as it arrives. Clearing the view only clears the page.
 - **Chat** — a short chat that goes through the proxy, so it is routed and recorded like any other client. Pick the model in the header.
-- **Settings** — missing-model behaviour, the proxy token, upload limits, and the web token.
+- **Settings** — missing-model behaviour, the proxy token, upload limits, upstream timeouts, and the web token.
 
 Closing the tab leaves the proxy running.
 
@@ -54,6 +54,8 @@ Models appear here once an endpoint is online. Each row is labelled with its ser
 **Proxy security.** Off, anything that can reach port 8000 can call `/v1`. On, clients send the token as `Authorization: Bearer <token>` or `X-Api-Key`. `/health` stays open either way. Turning the switch off keeps the saved token.
 
 **Audio.** Transcription uploads need a high size limit. It is on by default, at 512 MB. Concurrent audio jobs default to 1, so extra Whisper jobs wait instead of stacking on one worker. Saving applies immediately.
+
+**Upstream timeouts.** The read timeout defaults to 600 s and the whole-request cap to 1800 s; neither can be set below 120 s. A request queued behind a long cold prefill can be silent for minutes, so keep the read timeout above the patience of the clients you serve. While the upstream is quiet, llmodem sends SSE keepalive comments and a synthetic empty role chunk so the client can tell that the proxy is alive. A silent timeout is retried once on the same endpoint before any model fallback is considered.
 
 **Web UI.** Require a token before the browser can sign in. Turn on the secure cookie when the UI is served over HTTPS. Changing the web token signs every browser out.
 

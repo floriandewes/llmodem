@@ -130,9 +130,21 @@ def test_web_login_csrf_and_crud(tmp_path):
                     "X-CSRF-Token": csrf}, json={
                     "unavailable_model_policy": "error",
                     "max_body_mb": 64,
+                    "proxy_sock_read_s": 240,
+                    "proxy_total_s": 1200,
                 })
                 assert r.status_code == 200
                 assert r.json()["unavailable_model_policy"] == "error"
+                assert r.json()["proxy"]["sock_read_s"] == 240
+                assert r.json()["proxy"]["total_s"] == 1200
+
+                # Below the documented floor is rejected, not silently applied.
+                r = await c.patch("/ui/api/settings", headers={
+                    "X-CSRF-Token": csrf}, json={
+                    "proxy_sock_read_s": 5,
+                })
+                assert r.status_code == 400
+                assert r.json()["error"]["code"] == "invalid_settings"
 
                 r = await c.post("/ui/api/check", headers={
                     "X-CSRF-Token": csrf}, json={})
