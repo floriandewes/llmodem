@@ -43,6 +43,6 @@ Set the OpenAI base URL to `http://127.0.0.1:8000/v1`. Chat, embeddings, images,
 
 llmodem picks an online backend that lists the requested model. If several do, it prefers the least busy. If that backend fails, it tries one other. Backends that are down are left alone.
 
-In Settings you choose what happens when the model is not available: return a 404, or fall back to your default model and then the next model in your list. A client can also ask for the model name `default`.
+In Settings you choose what happens when the model is not available: return a 404, or fall back to your default model and then the next model in your list. A client can also ask for the model name `default`. The same screen sets the upstream read and whole-request timeouts; a slow prefill is retried on the same host before llmodem considers a different model.
 
 Settings live in `config.json` next to the checkout, or under `$LLMODEM_DIR` if you set it. The file is gitignored. Change it from the web UI or the terminal.

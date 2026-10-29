@@ -47,3 +47,5 @@ For HTTPS, terminate TLS in front of the container and set `LLMODEM_WEB_SECURE_C
 Publish **8765** only when a terminal on another machine must attach. Set `LLMODEM_MANAGEMENT_TOKEN` and `LLMODEM_MANAGEMENT_REQUIRE_TOKEN=1` when you do. The web UI does not need that port.
 
 `LLMODEM_PROXY_PORT` and `LLMODEM_WEB_PORT` change the ports inside the container. Publish the same numbers on the host. The image already listens on all interfaces.
+
+`LLMODEM_PROXY_SOCK_READ_S` and `LLMODEM_PROXY_TOTAL_S` override the upstream read and whole-request timeouts. Both have a 120 s floor; the defaults are 600 s and 1800 s.

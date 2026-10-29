@@ -117,9 +117,13 @@ def test_daemon_health_state_settings_logs_shutdown(tmp_path):
             "unavailable_model_policy": "error",
             "body_cap_enabled": False,
             "max_body_mb": 64,
+            "proxy_sock_read_s": 240,
+            "proxy_total_s": 1200,
         })
         assert snap["unavailable_model_policy"] == "error"
         assert snap["proxy"]["body_cap_enabled"] is False
+        assert snap["proxy"]["sock_read_s"] == 240
+        assert snap["proxy"]["total_s"] == 1200
 
         logs = client.logs_since(0, 20)
         assert logs["entries"], logs

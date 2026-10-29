@@ -26,7 +26,8 @@ from textual.widgets._footer import FooterKey
 from textual.screen import ModalScreen
 from rich.text import Text
 
-from .endpoints import Registry, Endpoint, normalize_url, suggest_name, get_host_ip
+from .endpoints import (Registry, Endpoint, normalize_url, suggest_name,
+                        get_host_ip, MIN_PROXY_SOCK_READ_S, MIN_PROXY_TOTAL_S)
 from .stats import Stats, AccessRecord
 from .backend import DaemonBackend, LocalBackend
 from .control import ControlClient
@@ -636,6 +637,19 @@ class SettingsModal(ModalScreen[Optional[dict]]):
                         "it off for multi-GB files. Audio jobs are serialised "
                         "so the worker is not overloaded.",
                         classes="settings-hint")
+                with TabPane("Upstream", id="upstream"):
+                    yield Label("Upstream read timeout (seconds)")
+                    yield Input(value=str(self.reg.proxy_sock_read_s),
+                                placeholder="600", id="f-sock-read")
+                    yield Label("Whole-request timeout (seconds)")
+                    yield Input(value=str(self.reg.proxy_total_s),
+                                placeholder="1800", id="f-total")
+                    yield Label(
+                        "A request queued behind a long cold prefill can be "
+                        "silent for minutes. Keep the read timeout above your "
+                        "client's patience; the minimum is "
+                        f"{MIN_PROXY_SOCK_READ_S:g}s.",
+                        classes="settings-hint")
             yield Static(
                 "[b]space[/b] select option    "
                 "[b]Enter[/b] save    [dim]Esc[/dim] cancel",
@@ -664,6 +678,11 @@ class SettingsModal(ModalScreen[Optional[dict]]):
             "max_body_mb": self._mb_value(),
             "max_concurrent_audio": self._int_value(
                 "#f-max-audio", self.reg.max_concurrent_audio),
+            "proxy_sock_read_s": self._seconds_value(
+                "#f-sock-read", self.reg.proxy_sock_read_s,
+                MIN_PROXY_SOCK_READ_S),
+            "proxy_total_s": self._seconds_value(
+                "#f-total", self.reg.proxy_total_s, MIN_PROXY_TOTAL_S),
         })
 
     def _mb_value(self) -> float:
@@ -677,6 +696,14 @@ class SettingsModal(ModalScreen[Optional[dict]]):
         raw = self.query_one(selector, Input).value.strip()
         try:
             return max(int(raw), 1)
+        except (TypeError, ValueError):
+            return default
+
+    def _seconds_value(self, selector: str, default: float,
+                       minimum: float) -> float:
+        raw = self.query_one(selector, Input).value.strip()
+        try:
+            return max(float(raw), minimum)
         except (TypeError, ValueError):
             return default
 

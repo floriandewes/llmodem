@@ -45,12 +45,15 @@ def _extract(parsed: dict[str, float]) -> dict[str, Any]:
     }
     for key, pat in {
         "tokens_total": r"(?i)vllm:iteration_tokens_total|vllm:generation_tokens_total|"
+                        r"tensorfold:generation_tokens_total|"
                         r"llm:.*tokens.*_s|vllm:(.*)tokens.*sum",
-        "queue": r"(?i)vllm:num_requests_waiting|vllm_num_requests_waiting",
+        "queue": r"(?i)vllm:num_requests_waiting|vllm_num_requests_waiting|"
+                 r"tensorfold:requests_waiting",
         "running": r"(?i)vllm:num_requests_running|vllm_num_requests_running|"
-                   r"vllm:num_requests_swapped",
+                   r"tensorfold:requests_running|vllm:num_requests_swapped",
         "gpu_util": r"(?i)nv_gpu_utilization|gpu_utilization|DCGM_FI_DEV_GPU_UTIL",
-        "cache_util": r"(?i)vllm:gpu_cache_usage_perc|vllm_gpu_cache_usage_perc",
+        "cache_util": r"(?i)vllm:gpu_cache_usage_perc|vllm_gpu_cache_usage_perc|"
+                      r"tensorfold:kv_cache_usage_ratio",
         "swapped": r"(?i)vllm:num_requests_swapped",
     }.items():
         rx = re.compile(pat)

@@ -14,7 +14,8 @@ import time
 from . import __version__
 from .checker import Checker
 from .control import ControlError
-from .endpoints import (ENDPOINT_SERVICES, UNAVAILABLE_MODEL_POLICIES,
+from .endpoints import (ENDPOINT_SERVICES, MIN_PROXY_SOCK_READ_S,
+                        MIN_PROXY_TOTAL_S, UNAVAILABLE_MODEL_POLICIES,
                         Registry, normalize_url, suggest_name)
 from .logbuf import LogBuffer
 from .proxy import Proxy
@@ -185,6 +186,18 @@ class ControlService:
                 if n < 1:
                     raise ValueError("max_concurrent_audio must be >= 1")
                 reg.max_concurrent_audio = n
+            if "proxy_sock_read_s" in data:
+                seconds = float(data["proxy_sock_read_s"])
+                if seconds < MIN_PROXY_SOCK_READ_S:
+                    raise ValueError(
+                        f"proxy_sock_read_s must be >= {MIN_PROXY_SOCK_READ_S:g}")
+                reg.proxy_sock_read_s = seconds
+            if "proxy_total_s" in data:
+                seconds = float(data["proxy_total_s"])
+                if seconds < MIN_PROXY_TOTAL_S:
+                    raise ValueError(
+                        f"proxy_total_s must be >= {MIN_PROXY_TOTAL_S:g}")
+                reg.proxy_total_s = seconds
             if "management_token" in data:
                 reg.management_token = str(data["management_token"] or "")
             if "management_token_required" in data:

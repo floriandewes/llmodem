@@ -24,6 +24,18 @@ DEFAULT_PROXY_HOST = "0.0.0.0"  # bind all interfaces: reachable from outside
 DEFAULT_PROXY_PORT = 8000
 DEFAULT_CHECK_INTERVAL = 30  # seconds
 
+# Upstream stall handling. A queued request behind a long cold prefill can be
+# byte-silent for minutes while the engine works through the prompt pass. The
+# old hard-coded 120 s `sock_read` abort made llmodem look flaky and triggered
+# a silent downgrade to another model. Keep the default well above the patience
+# of long-lived agent clients, and never allow the configured value below the
+# old 120 s floor. `total_s` is the whole-request cap; keep it generous enough
+# for reasoning streams, and configurable alongside the read timeout.
+DEFAULT_PROXY_SOCK_READ_S = 600.0
+MIN_PROXY_SOCK_READ_S = 120.0
+DEFAULT_PROXY_TOTAL_S = 1800.0
+MIN_PROXY_TOTAL_S = 120.0
+
 # Local management/control API used by the TUI (and later the web UI). It is
 # loopback-only by default because it can mutate config and read access logs.
 # In Docker it can be bound to 0.0.0.0 and protected with a bearer token.
@@ -137,6 +149,25 @@ def _env_int(name: str) -> Optional[int]:
         return int(raw)
     except ValueError:
         return None
+
+
+def _env_float(name: str) -> Optional[float]:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _coerce_seconds(value: Any, default: float, minimum: float) -> float:
+    """Coerce a timeout value, clamping it to the documented floor."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(seconds, minimum)
 
 # Heuristic markers that suggest a model has associated capabilities.
 _VISION_HINTS = re.compile(
@@ -352,6 +383,10 @@ class Registry:
         self.body_cap_enabled: bool = DEFAULT_BODY_CAP_ENABLED
         self.max_body_mb: float = DEFAULT_MAX_BODY_MB
         self.max_concurrent_audio: int = DEFAULT_MAX_CONCURRENT_AUDIO
+        # Upstream read/total timeouts (seconds). A stall timeout must not be
+        # shorter than the patience of the clients llmodem serves.
+        self.proxy_sock_read_s: float = DEFAULT_PROXY_SOCK_READ_S
+        self.proxy_total_s: float = DEFAULT_PROXY_TOTAL_S
         # Local management/control API (TUI -> daemon, web UI later).
         self.management_host: str = DEFAULT_MANAGEMENT_HOST
         self.management_port: int = DEFAULT_MANAGEMENT_PORT
@@ -420,6 +455,11 @@ class Registry:
                                  DEFAULT_MAX_CONCURRENT_AUDIO)))
         except (TypeError, ValueError):
             self.max_concurrent_audio = DEFAULT_MAX_CONCURRENT_AUDIO
+        self.proxy_sock_read_s = _coerce_seconds(
+            proxy.get("sock_read_s"), DEFAULT_PROXY_SOCK_READ_S,
+            MIN_PROXY_SOCK_READ_S)
+        self.proxy_total_s = _coerce_seconds(
+            proxy.get("total_s"), DEFAULT_PROXY_TOTAL_S, MIN_PROXY_TOTAL_S)
         mgmt = data.get("management", {}) or {}
         self.management_host = mgmt.get("host", DEFAULT_MANAGEMENT_HOST)
         try:
@@ -467,6 +507,12 @@ class Registry:
         req = _env_bool("LLMODEM_PROXY_REQUIRE_TOKEN")
         if req is not None:
             self.proxy_token_required = req
+        sock_read = _env_float("LLMODEM_PROXY_SOCK_READ_S")
+        if sock_read is not None:
+            self.proxy_sock_read_s = max(sock_read, MIN_PROXY_SOCK_READ_S)
+        total = _env_float("LLMODEM_PROXY_TOTAL_S")
+        if total is not None:
+            self.proxy_total_s = max(total, MIN_PROXY_TOTAL_S)
 
         mhost = env.get("LLMODEM_MANAGEMENT_HOST")
         if mhost is not None:
@@ -512,7 +558,9 @@ class Registry:
                           "require_token": self.proxy_token_required,
                           "body_cap_enabled": self.body_cap_enabled,
                           "max_body_mb": self.max_body_mb,
-                          "max_concurrent_audio": self.max_concurrent_audio},
+                          "max_concurrent_audio": self.max_concurrent_audio,
+                          "sock_read_s": self.proxy_sock_read_s,
+                          "total_s": self.proxy_total_s},
                 "management": {"host": self.management_host,
                                "port": self.management_port,
                                "token": self.management_token,
@@ -558,7 +606,9 @@ class Registry:
                           "require_token": self.proxy_token_required,
                           "body_cap_enabled": self.body_cap_enabled,
                           "max_body_mb": self.max_body_mb,
-                          "max_concurrent_audio": self.max_concurrent_audio},
+                          "max_concurrent_audio": self.max_concurrent_audio,
+                          "sock_read_s": self.proxy_sock_read_s,
+                          "total_s": self.proxy_total_s},
                 "management": {"host": self.management_host,
                                "port": self.management_port,
                                "token": self.management_token,
@@ -612,6 +662,12 @@ class Registry:
                                      DEFAULT_MAX_CONCURRENT_AUDIO)))
             except (TypeError, ValueError):
                 self.max_concurrent_audio = DEFAULT_MAX_CONCURRENT_AUDIO
+            self.proxy_sock_read_s = _coerce_seconds(
+                proxy.get("sock_read_s"), DEFAULT_PROXY_SOCK_READ_S,
+                MIN_PROXY_SOCK_READ_S)
+            self.proxy_total_s = _coerce_seconds(
+                proxy.get("total_s"), DEFAULT_PROXY_TOTAL_S,
+                MIN_PROXY_TOTAL_S)
             mgmt = data.get("management", {}) or {}
             self.management_host = mgmt.get("host", DEFAULT_MANAGEMENT_HOST)
             try:

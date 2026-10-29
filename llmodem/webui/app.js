@@ -486,17 +486,21 @@ function renderChatModels() {
 }
 
 function fillSettings(reg) {
+  const proxy = reg.proxy || {};
+  const web = reg.web || {};
   for (const radio of $$('input[name="unavailable_model_policy"]')) {
     radio.checked = radio.value === reg.unavailable_model_policy;
   }
-  $("#proxy-token-required").checked = !!reg.proxy_token_required;
-  $("#proxy-token").value = reg.proxy_token || "";
-  $("#body-cap-enabled").checked = !!reg.body_cap_enabled;
-  $("#max-body-mb").value = reg.max_body_mb ?? 512;
-  $("#max-audio").value = reg.max_concurrent_audio ?? 1;
-  $("#web-token-required").checked = !!reg.web_token_required;
-  $("#web-token").value = reg.web_token || "";
-  $("#web-secure-cookie").checked = !!reg.web_secure_cookie;
+  $("#proxy-token-required").checked = !!proxy.require_token;
+  $("#proxy-token").value = proxy.token || "";
+  $("#body-cap-enabled").checked = !!proxy.body_cap_enabled;
+  $("#max-body-mb").value = proxy.max_body_mb ?? 512;
+  $("#max-audio").value = proxy.max_concurrent_audio ?? 1;
+  $("#sock-read-s").value = proxy.sock_read_s ?? 600;
+  $("#total-s").value = proxy.total_s ?? 1800;
+  $("#web-token-required").checked = !!web.require_token;
+  $("#web-token").value = web.token || "";
+  $("#web-secure-cookie").checked = !!web.secure_cookie;
 }
 
 function settingsPayload() {
@@ -509,6 +513,8 @@ function settingsPayload() {
     body_cap_enabled: $("#body-cap-enabled").checked,
     max_body_mb: Number($("#max-body-mb").value || 0),
     max_concurrent_audio: Number($("#max-audio").value || 1),
+    proxy_sock_read_s: Number($("#sock-read-s").value || 600),
+    proxy_total_s: Number($("#total-s").value || 1800),
     web_token: $("#web-token").value,
     web_token_required: $("#web-token-required").checked,
     web_secure_cookie: $("#web-secure-cookie").checked,

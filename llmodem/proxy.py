@@ -25,13 +25,15 @@ import logging
 import re
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import parse_qs, parse_qsl, urlencode
 
-from aiohttp import web, ClientSession, ClientTimeout
+from aiohttp import (web, ClientSession, ClientTimeout, ServerTimeoutError)
 
-from .endpoints import Registry, Endpoint, DEFAULT_MODEL_ALIAS
+from .endpoints import (Registry, Endpoint, DEFAULT_MODEL_ALIAS,
+                        DEFAULT_PROXY_SOCK_READ_S, DEFAULT_PROXY_TOTAL_S)
 from .stats import Stats, AccessRecord
 
 log = logging.getLogger("llmodem.proxy")
@@ -39,9 +41,23 @@ log = logging.getLogger("llmodem.proxy")
 # Outcomes from _resolve. "ok" / "fallback" forward; the rest short-circuit.
 _FORWARD = {"ok", "fallback"}
 
-# Upper bound on forwarding attempts for one request. "One retry, same request
-# body, is enough" — so at most the first candidate plus one failover.
-_MAX_ATTEMPTS = 2
+# Upper bound on forwarding attempts for one request. A silent upstream (no
+# bytes within `sock_read`) may be retried on the *same* endpoint once before
+# we move on, because a queued request behind a cold prefill is transient while
+# a model downgrade is permanent. 5xx / transport failures still advance to the
+# next candidate without a same-host retry.
+_MAX_ATTEMPTS = 3
+_SAME_ENDPOINT_RETRIES = 1
+
+# Actions whose streaming responses are SSE chat/completion chunks. For these
+# we commit a liveness preamble immediately, before the upstream has even sent
+# headers, so a queued request does not look like a dead proxy.
+_SSE_ACTIONS = frozenset({"chat/completions", "completions"})
+
+# SSE comment heartbeat while an admitted upstream is still quiet. The upstream
+# itself sends a role preamble quickly; a queued request gets nothing, so this
+# is the only client-visible liveness signal until prefill finishes.
+_KEEPALIVE_INTERVAL_S = 15.0
 
 # Which capability a proxied *service* requires. Actions not listed are text
 # services (chat / completions / moderations / passthrough) that must not be
@@ -82,6 +98,31 @@ class _UpstreamFailed(Exception):
     """
 
 
+class _UpstreamSilentTimeout(_UpstreamFailed):
+    """No upstream bytes arrived within `sock_read`.
+
+    This is the queued-behind-a-long-prefill case. Nothing has been committed
+    to the client yet (or only empty synthetic SSE frames), so replaying the
+    same request to the same endpoint is safe and preferable to changing model.
+    """
+
+
+@dataclass
+class _StreamRelay:
+    """State for an SSE response that may be prepared before upstream data."""
+
+    resp: web.StreamResponse
+    prepared: bool = False
+    synthetic_sent: bool = False
+    content_sent: bool = False
+    saw_terminal: bool = False
+    served_model: str = ""
+    parts: list[str] = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    keepalive: Optional[asyncio.Task] = None
+
+
 @dataclass
 class RouteDecision:
     endpoint: Optional[Endpoint]
@@ -108,6 +149,8 @@ class Proxy:
         # Serialises heavy audio (whisper) jobs; created lazily on the server
         # loop. Rebuilt by update_limits() when the setting changes.
         self._audio_sem: Optional[asyncio.Semaphore] = None
+        # SSE heartbeat interval; tests may shorten this.
+        self._keepalive_interval = _KEEPALIVE_INTERVAL_S
         # The HTTP server runs on its OWN thread + event loop, isolated from the
         # caller's loop (the Textual TUI loop in app.py). See start().
         self._thread: Optional[threading.Thread] = None
@@ -134,9 +177,29 @@ class Proxy:
         `web.Application._client_max_size` is read per request, so updating it
         takes effect without restarting the listener. The audio semaphore is
         rebuilt so a new concurrency limit applies on the next audio request.
+        Upstream timeouts are applied per request from the live registry, so
+        changing them in Settings takes effect immediately too.
         """
         self._app._client_max_size = self.registry.max_body_bytes
         self._audio_sem = None
+
+    def _client_timeout(self) -> ClientTimeout:
+        """Upstream timeout policy from the live registry.
+
+        `sock_read` is deliberately generous: a request queued behind a cold
+        prompt pass can be byte-silent for minutes. `total` remains a whole-
+        request safety cap and is configurable so reasoning streams are not cut
+        off close to the client's own patience.
+        """
+        try:
+            sock_read = max(0.1, float(self.registry.proxy_sock_read_s))
+        except (TypeError, ValueError):
+            sock_read = DEFAULT_PROXY_SOCK_READ_S
+        try:
+            total = max(sock_read, float(self.registry.proxy_total_s))
+        except (TypeError, ValueError):
+            total = max(sock_read, DEFAULT_PROXY_TOTAL_S)
+        return ClientTimeout(total=total, connect=10, sock_read=sock_read)
 
     async def start(self) -> None:
         """Start the HTTP server on a dedicated background thread + event loop.
@@ -158,8 +221,7 @@ class Proxy:
             self._srv_loop = srv_loop
             try:
                 async def _bring_up() -> None:
-                    self._session = ClientSession(timeout=ClientTimeout(
-                        total=900, connect=10, sock_read=120))
+                    self._session = ClientSession(timeout=self._client_timeout())
                     self._runner = web.AppRunner(self._app)
                     await self._runner.setup()
                     site = web.TCPSite(self._runner, self.host, self.port)
@@ -431,22 +493,38 @@ class Proxy:
                    payload: Optional[dict], is_form: bool, stream: bool,
                    body_bytes: bytes,
                    _exclude: Optional[set[str]] = None,
-                   source_ip: str = "") -> web.StreamResponse:
+                   source_ip: str = "",
+                   _relay: Optional[_StreamRelay] = None) -> web.StreamResponse:
         """Execute a resolved decision: short-circuit or forward (with failover).
 
         `_exclude` tracks models already attempted-and-failed for this request
         so the fallback chain advances on runtime failure rather than re-trying
         the same model or giving up with a 502 while another model is reachable.
+        `_relay` carries an already-committed SSE response across retries and
+        fallbacks; only empty synthetic frames may have been sent before the
+        first real upstream content, so switching hosts remains safe.
         """
+        relay = _relay
         if decision.outcome not in _FORWARD or decision.endpoint is None:
             status, code, err_type = _error_shape(decision.outcome)
-            self._record(requested_model, decision.serve_model, action,
+            note = decision.note
+            serve = decision.serve_model or requested_model or ""
+            self._record(requested_model, serve, action,
                          decision.endpoint.name if decision.endpoint else "(llmodem)",
-                         status, 0.0, decision.note,
+                         status, 0.0, note,
                          prompt=self._prompt_preview(payload),
                          source_ip=source_ip)
+            if relay is not None:
+                await self._ensure_relay_prepared(
+                    request, relay, serve, note, requested_model, action)
+                await self._finish_relay(relay, serve, False, error={
+                    "error": {"message": f"llmodem: {note}",
+                              "type": err_type, "code": code,
+                              "param": "model" if decision.outcome == "unavailable" else None},
+                })
+                return relay.resp
             return web.json_response({
-                "error": {"message": f"llmodem: {decision.note}", "type": err_type,
+                "error": {"message": f"llmodem: {note}", "type": err_type,
                           "code": code,
                           "param": "model" if decision.outcome == "unavailable" else None},
             }, status=status)
@@ -454,6 +532,17 @@ class Proxy:
         serve_model = decision.serve_model or requested_model or ""
         note = decision.note
         prompt = self._prompt_preview(payload)
+
+        if relay is None and stream and action in _SSE_ACTIONS and not is_form:
+            relay = await self._begin_sse(request, action, serve_model,
+                                          requested_model, note)
+        elif relay is not None and relay.served_model != serve_model:
+            if relay.prepared:
+                await self._announce_model(relay, serve_model, note,
+                                           requested_model, action)
+            else:
+                await self._ensure_relay_prepared(
+                    request, relay, serve_model, note, requested_model, action)
 
         if isinstance(payload, dict) and not is_form:
             out_payload = dict(payload)
@@ -474,17 +563,33 @@ class Proxy:
         # Failover: try up to _MAX_ATTEMPTS eligible online endpoints with the
         # same body. A 4xx upstream response is a terminal reply (relayed), not
         # a failover trigger; only 5xx / timeout / transport errors fail over.
+        # A byte-silent timeout gets one same-host replay first: it is the
+        # queued-behind-a-prefill case, and changing model is a permanent
+        # downgrade while a queue wait is transient.
         attempts = 0
         for cand in candidates:
             if attempts >= _MAX_ATTEMPTS:
                 break
-            attempts += 1
-            try:
-                return await self._forward(request, cand, action, serve_model,
-                                           requested_model, body_bytes, note,
-                                           prompt=prompt, source_ip=source_ip)
-            except _UpstreamFailed:
-                continue
+            same_retries = 0
+            while attempts < _MAX_ATTEMPTS:
+                attempts += 1
+                try:
+                    return await self._forward(
+                        request, cand, action, serve_model, requested_model,
+                        body_bytes, note, prompt=prompt, source_ip=source_ip,
+                        stream=stream, relay=relay)
+                except _UpstreamSilentTimeout:
+                    if (same_retries < _SAME_ENDPOINT_RETRIES
+                            and (relay is None or not relay.content_sent)):
+                        same_retries += 1
+                        log.warning(
+                            "upstream %s was silent for %ss with nothing sent; "
+                            "retrying the same endpoint before changing model",
+                            cand.name, self.registry.proxy_sock_read_s)
+                        continue
+                    break
+                except _UpstreamFailed:
+                    break
 
         # All eligible attempts failed at runtime. If this was the direct-match
         # path (we had candidates for the requested model), apply
@@ -501,7 +606,8 @@ class Proxy:
                                            action, runtime_note, excl)
             return await self._run(unav, request, action, requested_model,
                                    payload, is_form, stream, body_bytes,
-                                   _exclude=excl, source_ip=source_ip)
+                                   _exclude=excl, source_ip=source_ip,
+                                   _relay=relay)
         # A fallback-model forward failed at runtime (the direct path had no
         # candidates; this was a fallback). Advance down the model chain —
         # exclude what already failed so we serve the next reachable model
@@ -518,6 +624,16 @@ class Proxy:
             self._record(requested_model, failed_model or serve_model, action,
                          "(llmodem)", 502, 0.0, fail_note, prompt=prompt,
                          source_ip=source_ip)
+            if relay is not None:
+                await self._ensure_relay_prepared(
+                    request, relay, failed_model or serve_model, fail_note,
+                    requested_model, action)
+                await self._finish_relay(relay, failed_model or serve_model, False,
+                                         error={"error": {
+                                             "message": f"llmodem: {fail_note}",
+                                             "type": "proxy_error",
+                                             "code": "proxy_error"}})
+                return relay.resp
             return web.json_response({
                 "error": {"message": f"llmodem: {fail_note}",
                           "type": "proxy_error", "code": "proxy_error"},
@@ -526,15 +642,194 @@ class Proxy:
                             "fallback")
         return await self._run(nxt, request, action, requested_model,
                                payload, is_form, stream, body_bytes,
-                               _exclude=excl, source_ip=source_ip)
+                               _exclude=excl, source_ip=source_ip,
+                               _relay=relay)
+
+    def _llmodem_headers(self, requested_model: Optional[str],
+                         serve_model: str, note: str) -> dict[str, str]:
+        """Headers that make a downgrade visible to the client.
+
+        The access-log note is not enough: an ordinary-looking 200 with a
+        different model in the body is indistinguishable from a correct answer
+        for a client that never reads llmodem's log.
+        """
+        headers = {"X-Llmodem-Served-Model": serve_model or ""}
+        downgrade = self._downgrade_note(requested_model, serve_model, note)
+        if downgrade:
+            headers["X-Llmodem-Fallback"] = downgrade
+        return headers
+
+    def _downgrade_note(self, requested_model: Optional[str],
+                        serve_model: str, note: str) -> str:
+        if not requested_model or not serve_model:
+            return ""
+        if requested_model == serve_model:
+            return ""
+        # Requesting the literal `default` alias and getting the configured
+        # default model is not a downgrade.
+        if (requested_model == DEFAULT_MODEL_ALIAS
+                and serve_model == self.registry.default_model):
+            return ""
+        if note and "fallback" in note:
+            return note
+        return f"fallback -> {serve_model}"
+
+    async def _write_sse(self, relay: _StreamRelay, data: bytes) -> None:
+        async with relay.lock:
+            await relay.resp.write(data)
+
+    def _open_chunk(self, action: str, serve_model: str) -> dict:
+        created = int(time.time())
+        if action == "completions":
+            return {
+                "id": "llmodem-stream-open",
+                "object": "text_completion",
+                "created": created,
+                "model": serve_model or "",
+                "choices": [{"index": 0, "text": "", "finish_reason": None}],
+            }
+        return {
+            "id": "llmodem-stream-open",
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": serve_model or "",
+            "choices": [{"index": 0, "delta": {"role": "assistant"},
+                         "finish_reason": None}],
+        }
+
+    async def _announce_model(self, relay: _StreamRelay, serve_model: str,
+                              note: str, requested_model: Optional[str],
+                              action: str) -> None:
+        downgrade = self._downgrade_note(requested_model, serve_model, note)
+        if downgrade:
+            await self._write_sse(relay, f": llmodem: {downgrade}\n\n".encode())
+        await self._write_sse(
+            relay, f"data: {json.dumps(self._open_chunk(action, serve_model))}\n\n".encode())
+        relay.synthetic_sent = True
+        relay.served_model = serve_model
+
+    async def _ensure_relay_prepared(self, request: web.Request,
+                                     relay: _StreamRelay, serve_model: str,
+                                     note: str,
+                                     requested_model: Optional[str],
+                                     action: str) -> None:
+        """Prepare a relay and send its liveness preamble if not already done."""
+        if relay.prepared:
+            return
+        await relay.resp.prepare(request)
+        relay.prepared = True
+        await self._announce_model(relay, serve_model, note,
+                                   requested_model, action)
+        self._start_keepalive(relay)
+
+    async def _begin_sse(self, request: web.Request, action: str,
+                         serve_model: str, requested_model: Optional[str],
+                         note: str) -> _StreamRelay:
+        """Commit an SSE response immediately and send a liveness preamble.
+
+        Preparing before upstream headers is what removes the absolute silence
+        the client sees while a request is queued behind a cold prefill. Only
+        an empty role delta (and optional keepalive comments) is written, so a
+        later failover can still switch upstreams at the SSE level.
+        """
+        headers = self._llmodem_headers(requested_model, serve_model, note)
+        headers.update({"content-type": "text/event-stream",
+                        "cache-control": "no-cache",
+                        "x-accel-buffering": "no"})
+        resp = web.StreamResponse(status=200, headers=headers)
+        await resp.prepare(request)
+        relay = _StreamRelay(resp=resp, prepared=True)
+        await self._announce_model(relay, serve_model, note,
+                                   requested_model, action)
+        self._start_keepalive(relay)
+        return relay
+
+    def _start_keepalive(self, relay: _StreamRelay) -> None:
+        if relay.keepalive is not None:
+            return
+
+        async def _beat() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(self._keepalive_interval)
+                    await self._write_sse(relay, b": keepalive\n\n")
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001 - client may have disconnected
+                pass
+
+        relay.keepalive = asyncio.create_task(_beat())
+
+    async def _stop_keepalive(self, relay: _StreamRelay) -> None:
+        task = relay.keepalive
+        relay.keepalive = None
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def _finish_relay(self, relay: _StreamRelay, serve_model: str,
+                            saw_terminal: bool,
+                            error: Optional[dict] = None) -> None:
+        """Terminate an SSE relay with a valid ending.
+
+        Normal streams get a synthetic terminal chunk + [DONE] if the upstream
+        omitted one. A completely failed request gets an OpenAI-shaped error
+        event + [DONE] so the client sees the failure instead of a dangling
+        chunked body.
+        """
+        await self._stop_keepalive(relay)
+        try:
+            if error is not None:
+                await self._write_sse(
+                    relay, f"data: {json.dumps(error)}\n\n".encode())
+                await self._write_sse(relay, b"data: [DONE]\n\n")
+            elif not saw_terminal:
+                term = {
+                    "id": "llmodem-stream-truncated",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": serve_model or "",
+                    "choices": [{"index": 0, "delta": {},
+                                 "finish_reason": "length"}],
+                }
+                await self._write_sse(
+                    relay, f"data: {json.dumps(term)}\n\n".encode())
+                await self._write_sse(relay, b"data: [DONE]\n\n")
+            await relay.resp.write_eof()
+        except Exception:  # noqa: BLE001 - best effort, response is committed
+            pass
+
+    @staticmethod
+    def _is_silent_timeout(exc: BaseException) -> bool:
+        return isinstance(exc, (asyncio.TimeoutError, ServerTimeoutError))
+
+    def _error_event(self, status: int, raw: str, action: str) -> dict:
+        try:
+            obj = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+            return obj
+        return {"error": {
+            "message": raw or f"upstream returned HTTP {status}",
+            "type": "proxy_error",
+            "code": "upstream_error",
+        }}
 
     async def _forward(self, request: web.Request, ep: Endpoint, action: str,
                        serve_model: str, requested_model: Optional[str],
                        body_bytes: bytes, note: str,
-                       prompt: str = "", source_ip: str = "") -> web.StreamResponse:
-        """Forward to a single upstream. Raises `_UpstreamFailed` on 5xx /
-        timeout / transport error so the caller can fail over; returns a
-        response on any terminal reply (200 or non-5xx)."""
+                       prompt: str = "", source_ip: str = "",
+                       stream: bool = False,
+                       relay: Optional[_StreamRelay] = None) -> web.StreamResponse:
+        """Forward to a single upstream.
+
+        Raises `_UpstreamSilentTimeout` when nothing meaningful has reached the
+        client and the upstream timed out (safe same-host replay), or
+        `_UpstreamFailed` for other retryable failures. Returns a response on
+        any terminal reply (200 or non-5xx).
+        """
         start = time.time()
         target = _upstream_target(ep, action, request)
         headers = {k: v for k, v in request.headers.items()
@@ -542,77 +837,96 @@ class Proxy:
                    k.lower().startswith("x-")}
         if ep.api_key:
             headers["authorization"] = f"Bearer {ep.api_key}"
-        status = 0
         session = self._session
         if session is None:
             raise _UpstreamFailed()  # proxy not started / already stopped
         try:
             async with session.request(
-                request.method, target, headers=headers, data=body_bytes
+                request.method, target, headers=headers, data=body_bytes,
+                timeout=self._client_timeout(),
             ) as up:
                 status = up.status
                 if status >= 500:
                     raw = (await up.read()).decode("utf-8", "replace")
                     self._record(requested_model, serve_model, action, ep.name,
-                                 up.status, time.time() - start, note,
+                                 status, time.time() - start, note,
                                  prompt=prompt, source_ip=source_ip)
                     raise _UpstreamFailed()
-                if up.status != 200:
+                if status != 200:
                     raw = (await up.read()).decode("utf-8", "replace")
                     self._record(requested_model, serve_model, action, ep.name,
-                                 up.status, time.time() - start, note,
+                                 status, time.time() - start, note,
                                  prompt=prompt, source_ip=source_ip)
-                    try:
-                        return web.json_response(status=up.status, body=raw.encode("utf-8"))
-                    except Exception:
-                        return web.Response(status=up.status, text=raw,
-                                            content_type="application/json")
+                    if relay is not None:
+                        await self._ensure_relay_prepared(
+                            request, relay, serve_model, note,
+                            requested_model, action)
+                        await self._finish_relay(
+                            relay, serve_model, False,
+                            error=self._error_event(status, raw, action))
+                        return relay.resp
+                    resp_headers = {"Content-Type": "application/json"}
+                    resp_headers.update(self._llmodem_headers(
+                        requested_model, serve_model, note))
+                    return web.Response(status=status, body=raw.encode("utf-8"),
+                                        headers=resp_headers)
+
                 up_sse = (up.headers.get("content-type") or "").startswith(
                     "text/event-stream")
                 if up_sse:
-                    resp = web.StreamResponse(status=200,
-                                              headers={"content-type": "text/event-stream"})
-                    # Defer committing the response until the first upstream
-                    # chunk arrives. If the upstream aborts or produces nothing
-                    # before then, nothing has been sent to the client, so the
-                    # caller can fail over to the next eligible host instead of
-                    # serving a truncated reply.
-                    prepared = False
-                    parts: list[str] = []
-                    usage_detected: dict = {}
-                    saw_terminal = False
+                    if relay is None:
+                        resp_headers = self._llmodem_headers(
+                            requested_model, serve_model, note)
+                        resp_headers.update({
+                            "content-type": "text/event-stream",
+                            "cache-control": "no-cache",
+                            "x-accel-buffering": "no",
+                        })
+                        relay = _StreamRelay(
+                            resp=web.StreamResponse(status=200,
+                                                    headers=resp_headers),
+                            served_model=serve_model)
+                    await self._ensure_relay_prepared(
+                        request, relay, serve_model, note,
+                        requested_model, action)
+                    upstream_chunks = 0
                     sse_buf = b""
                     try:
                         async for chunk in up.content.iter_any():
-                            if not prepared:
-                                await resp.prepare(request)
-                                prepared = True
-                            await resp.write(chunk)
-                            sse_buf, term = self._accum_sse(
-                                parts, usage_detected, sse_buf, chunk, action)
-                            saw_terminal = saw_terminal or term
+                            upstream_chunks += 1
+                            await self._write_sse(relay, chunk)
+                            sse_buf, term, content = self._accum_sse(
+                                relay.parts, relay.usage, sse_buf, chunk, action)
+                            relay.saw_terminal = relay.saw_terminal or term
+                            if content:
+                                relay.content_sent = True
+                                await self._stop_keepalive(relay)
                     except Exception as e:  # noqa: BLE001
-                        if not prepared:
-                            # Upstream died before delivering any data. Nothing
-                            # committed -> fail over to a healthy host.
+                        note_err = f"stream error: {e}"
+                        if (not relay.prepared
+                                or (not relay.content_sent
+                                    and not relay.saw_terminal)):
+                            # Nothing meaningful committed -> a same-host retry
+                            # or failover is still safe.
                             self._record(requested_model, serve_model, action,
                                          ep.name, 0, time.time() - start,
-                                         f"stream error: {e}", prompt=prompt,
+                                         note_err, prompt=prompt,
                                          source_ip=source_ip)
+                            if self._is_silent_timeout(e):
+                                raise _UpstreamSilentTimeout() from e
                             raise _UpstreamFailed() from e
-                        # Already committed to the client: deliver a
-                        # well-formed terminated stream instead of a dangling
-                        # chunked body (avoids client-side "incomplete chunked
-                        # read" / "no finish_reason" drops).
-                        await self._finish_stream(resp, serve_model, saw_terminal)
+                        # Real content is already on the wire: terminate a
+                        # well-formed stream instead of dangling the body.
+                        await self._finish_relay(
+                            relay, serve_model, relay.saw_terminal)
                         self._record(requested_model, serve_model, action, ep.name,
-                                     up.status, time.time() - start,
-                                     f"stream error: {e}"
-                                     + ("" if saw_terminal else "; TRUNCATED"),
-                                     prompt=prompt, reply="".join(parts),
-                                     usage=usage_detected, source_ip=source_ip)
-                        return resp
-                    if not prepared:
+                                     status, time.time() - start,
+                                     note_err
+                                     + ("" if relay.saw_terminal else "; TRUNCATED"),
+                                     prompt=prompt, reply="".join(relay.parts),
+                                     usage=relay.usage, source_ip=source_ip)
+                        return relay.resp
+                    if upstream_chunks == 0:
                         # Upstream ended without emitting a single SSE byte
                         # (empty stream, no error surfaced). Fail over.
                         self._record(requested_model, serve_model, action, ep.name,
@@ -620,69 +934,71 @@ class Proxy:
                                      "upstream returned empty stream (no SSE data)",
                                      prompt=prompt, source_ip=source_ip)
                         raise _UpstreamFailed()
-                    await self._finish_stream(resp, serve_model, saw_terminal)
-                    trunc_note = note if saw_terminal else (
+                    if not relay.content_sent and not relay.saw_terminal:
+                        # Only empty deltas / comments arrived, then EOF. Safe
+                        # to try another host because no content was committed.
+                        self._record(requested_model, serve_model, action, ep.name,
+                                     0, time.time() - start,
+                                     "upstream ended without content",
+                                     prompt=prompt, source_ip=source_ip)
+                        raise _UpstreamFailed()
+                    await self._finish_relay(
+                        relay, serve_model, relay.saw_terminal)
+                    trunc_note = note if relay.saw_terminal else (
                         note + "; TRUNCATED: stream ended without finish_reason")
                     self._record(requested_model, serve_model, action, ep.name,
-                                 up.status, time.time() - start, trunc_note,
-                                 prompt=prompt, reply="".join(parts),
-                                 usage=usage_detected, source_ip=source_ip)
-                    return resp
+                                 status, time.time() - start, trunc_note,
+                                 prompt=prompt, reply="".join(relay.parts),
+                                 usage=relay.usage, source_ip=source_ip)
+                    return relay.resp
+
                 raw = await up.read()
                 ct = up.headers.get("content-type", "application/json")
                 reply, usage = self._extract_reply(action, raw)
                 self._record(requested_model, serve_model, action, ep.name,
-                             up.status, time.time() - start, note,
+                             status, time.time() - start, note,
                              prompt=prompt, reply=reply, usage=usage,
                              source_ip=source_ip)
-                return web.Response(status=200, body=raw,
-                                    headers={"Content-Type": ct})
+                if relay is not None:
+                    # The client asked for a stream but the upstream answered
+                    # with a non-SSE body. Wrap it in one SSE data event so the
+                    # already-committed response is still well formed.
+                    await self._ensure_relay_prepared(
+                        request, relay, serve_model, note,
+                        requested_model, action)
+                    try:
+                        await self._write_sse(relay, b"data: " + raw + b"\n\n")
+                        await self._write_sse(relay, b"data: [DONE]\n\n")
+                        relay.content_sent = True
+                        relay.saw_terminal = True
+                    except Exception:  # noqa: BLE001 - best effort
+                        pass
+                    await self._finish_relay(relay, serve_model, True)
+                    return relay.resp
+                resp_headers = {"Content-Type": ct}
+                resp_headers.update(self._llmodem_headers(
+                    requested_model, serve_model, note))
+                return web.Response(status=200, body=raw, headers=resp_headers)
         except _UpstreamFailed:
             raise
         except Exception as e:  # noqa: BLE001 — timeout / transport → failover
             self._record(requested_model, serve_model, action, ep.name, 0,
                          time.time() - start, f"forward error: {e}",
                          prompt=prompt, source_ip=source_ip)
+            if self._is_silent_timeout(e):
+                raise _UpstreamSilentTimeout() from e
             raise _UpstreamFailed() from e
 
-    async def _finish_stream(self, resp: web.StreamResponse, serve_model: str,
-                             saw_terminal: bool) -> None:
-        """Guarantee a well-formed, terminated SSE body to the client.
-
-        If the upstream never emitted a terminal signal ([DONE] or a
-        finish_reason chunk), append a synthetic terminal chunk + [DONE] so the
-        client does not see a dangling / incomplete chunked response (which the
-        OpenAI client would flag as a mid-stream drop). Any write failure here
-        is best-effort — the response is already committed.
-        """
-        if not saw_terminal:
-            try:
-                term = {
-                    "id": "llmodem-stream-truncated",
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": serve_model or "",
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
-                }
-                await resp.write(f"data: {json.dumps(term)}\n\n".encode())
-                await resp.write(b"data: [DONE]\n\n")
-            except Exception:  # noqa: BLE001 - best effort
-                pass
-        try:
-            await resp.write_eof()
-        except Exception:  # noqa: BLE001 - best effort
-            pass
-
     def _accum_sse(self, parts: list[str], usage: dict, sse_buf: bytes,
-                   chunk: bytes, action: str) -> tuple[bytes, bool]:
-        """Accumulate the full reply + usage from an SSE byte stream.
+                   chunk: bytes, action: str) -> tuple[bytes, bool, bool]:
+        """Accumulate reply/usage and detect terminal or real content.
 
-        Returns ``(remaining_buffer, saw_terminal)`` where ``saw_terminal`` is
-        True if this chunk contained a terminal signal ([DONE] or a
-        finish_reason), so the relay can detect upstream streams that were cut
-        short.
+        Returns ``(remaining_buffer, saw_terminal, saw_content)``. `saw_content`
+        is True only once a non-empty delta/text has been relayed; until then a
+        failover can still switch upstreams without duplicating output.
         """
         saw_terminal = False
+        saw_content = False
         sse_buf += chunk
         while b"\n\n" in sse_buf:
             ev, sse_buf = sse_buf.split(b"\n\n", 1)
@@ -709,14 +1025,24 @@ class Proxy:
                 if ch.get("finish_reason") is not None:
                     saw_terminal = True
                 if action == "chat/completions":
-                    delta = (ch.get("delta") or {}).get("content")
-                    if isinstance(delta, str) and delta:
-                        parts.append(delta)
+                    delta = ch.get("delta") or {}
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        parts.append(content)
+                        saw_content = True
+                    # Tool calls, reasoning content, etc. are meaningful too:
+                    # once any non-role delta is non-empty, do not switch host.
+                    if isinstance(delta, dict):
+                        for key, value in delta.items():
+                            if key != "role" and value:
+                                saw_content = True
+                                break
                 elif action == "completions":
                     text = ch.get("text")
                     if isinstance(text, str) and text:
                         parts.append(text)
-        return sse_buf, saw_terminal
+                        saw_content = True
+        return sse_buf, saw_terminal, saw_content
 
     def _source_ip(self, request: web.Request) -> str:
         """Best-effort client address for the access window.

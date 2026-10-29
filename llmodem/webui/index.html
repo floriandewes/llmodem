@@ -249,6 +249,21 @@
               </fieldset>
 
               <fieldset class="panel">
+                <legend>Upstream timeouts</legend>
+                <div class="field-row">
+                  <label class="field" for="sock-read-s">
+                    <span>Read timeout (s)</span>
+                    <input id="sock-read-s" type="number" min="120" step="1">
+                  </label>
+                  <label class="field" for="total-s">
+                    <span>Whole request (s)</span>
+                    <input id="total-s" type="number" min="120" step="1">
+                  </label>
+                </div>
+                <p class="hint">A request queued behind a long cold prefill can be silent for minutes. Keep the read timeout above your client's patience; it never drops below 120 s.</p>
+              </fieldset>
+
+              <fieldset class="panel">
                 <legend>Web UI</legend>
                 <label class="toggle" for="web-token-required">
                   <input id="web-token-required" type="checkbox">

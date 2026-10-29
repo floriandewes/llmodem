@@ -41,4 +41,4 @@ uv pip install --python .venv/bin/python -e '.[tui]'
 
 In the add form, `10.10.1.11:8000` becomes `http://10.10.1.11:8000/v1`, and the suggested name is `10.10.1.11:8000`.
 
-Settings (`s`) match the web UI: what to do when a model is missing, the proxy token, and the audio limits. The pages in the [web guide](web.md) describe what those controls do.
+Settings (`s`) match the web UI: what to do when a model is missing, the proxy token, the audio limits, and the upstream read/whole-request timeouts. The pages in the [web guide](web.md) describe what those controls do.

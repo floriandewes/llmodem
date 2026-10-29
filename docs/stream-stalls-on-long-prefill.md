@@ -1,7 +1,11 @@
 # Stream stalls on long prompt passes — findings and a proposed fix
 
-Status: **analysis only, no code changed.** Written 2026-10-29 against llmodem 0.1.16
-(the version running on gold) and repo HEAD 0.1.17.
+Status: **implemented in llmodem 0.1.18.** The analysis below was written
+2026-10-29 against llmodem 0.1.16 (the version running on gold) and repo HEAD
+0.1.17. The numbered fix plan is now the shipped behaviour: configurable
+upstream timeouts, same-endpoint replay on a byte-silent timeout, SSE liveness
+frames and keepalives, tensorfold metric parsing, visible downgrade notices,
+and a more tolerant health probe.
 
 ## Why this file exists
 

@@ -63,6 +63,23 @@ def test_metrics_parse_without_preemptions_confusion():
     assert info2["metrics"]["tokens_total"] is None
 
 
+def test_metrics_recognises_tensorfold_names():
+    """The Spark/tensorfold head exposes tensorfold:* gauges, not vllm:* ones.
+    Those must feed load-aware routing and the queue display."""
+    parsed = {
+        "tensorfold:requests_running": 2.0,
+        "tensorfold:requests_waiting": 3.0,
+        "tensorfold:generation_tokens_total": 4567.0,
+        "tensorfold:kv_cache_usage_ratio": 0.75,
+    }
+    info = metrics_mod._extract(parsed)
+    m = info["metrics"]
+    assert m["running"] == 2.0
+    assert m["queue"] == 3.0
+    assert m["tokens_total"] == 4567.0
+    assert m["cache_util"] == 0.75
+
+
 def test_tokens_rate_is_delta_over_interval(tmp_path):
     async def go():
         counter = {"value": 100.0}

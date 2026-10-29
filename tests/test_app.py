@@ -926,6 +926,39 @@ def test_settings_audio_saves_cap_and_concurrency(tmp_path):
     _run(go())
 
 
+def test_settings_upstream_timeouts_saved(tmp_path):
+    """The Upstream tab controls the read/whole-request timeouts and persists
+    them with the documented floor applied."""
+    from llmodem.app import LlmodemApp, SettingsModal
+    from textual.widgets import TabPane
+
+    async def go():
+        cfg = Path(tmp_path) / "config.json"
+        reg = Registry(path=cfg)
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("s")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, SettingsModal)
+            upstream = app.screen.query_one("#upstream", TabPane)
+            assert len(upstream.query("#f-sock-read")) == 1
+            assert len(upstream.query("#f-total")) == 1
+            app.screen.query_one("#f-sock-read").value = "300"
+            app.screen.query_one("#f-total").value = "2400"
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+            assert reg.proxy_sock_read_s == 300.0
+            assert reg.proxy_total_s == 2400.0
+            reloaded = Registry(path=cfg)
+            assert reloaded.proxy_sock_read_s == 300.0
+            assert reloaded.proxy_total_s == 2400.0
+    _run(go())
+
+
 def test_add_modal_service_select_saves(tmp_path):
     """The add/edit form can declare an endpoint's service explicitly."""
     from llmodem.app import LlmodemApp
