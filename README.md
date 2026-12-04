@@ -11,9 +11,11 @@ Your tools use the proxy at `http://127.0.0.1:8000/v1`.
 
 ## Run it
 
-Python 3.11 or newer, from a checkout:
+Python 3.11 or newer:
 
 ```bash
+git clone https://github.com/floriandewes/llmodem-dev.git
+cd llmodem-dev
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e .
 .venv/bin/llmodem start
