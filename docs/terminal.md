@@ -26,6 +26,7 @@ The terminal controls the same service as the [web UI](web.md). Use it when you 
 | Space | enable or disable |
 | `+` / `-` | move the row up or down |
 | `m` | set the default model |
+| `d` | enable or disable the highlighted model (Models pane only; it stays in the list) |
 | `s` | settings |
 | `i` | open the selected request |
 | `c` | chat through the proxy |

@@ -348,3 +348,64 @@ def test_remote_tui_quit_leaves_daemon_running(tmp_path):
     finally:
         asyncio.run_coroutine_threadsafe(holder["runner"].cleanup(), loop)
         time.sleep(0.2)
+
+
+def test_management_toggle_model_keeps_config(tmp_path):
+    """The control API disables a model without dropping it from config."""
+    from llmodem.control_service import ControlService
+    from llmodem.logbuf import LogBuffer
+    from llmodem.management import ManagementServer
+    from llmodem.stats import Stats
+
+    class _Proxy:
+        def update_limits(self) -> None:
+            return None
+
+    class _Checker:
+        def on_endpoints_changed(self) -> None:
+            return None
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.management_host = "127.0.0.1"
+        reg.management_port = free_port()
+        ep = reg.add("mockup", "http://127.0.0.1:1/v1")
+        ep.models = ["model-a", "model-b"]
+        reg.default_model = "model-a"
+        reg.model_order = ["model-a", "model-b"]
+        reg.save()
+        service = ControlService(
+            reg, Stats(), _Proxy(), _Checker(), LogBuffer(), asyncio.Event())
+        server = ManagementServer(service)
+        await server.start()
+        # Async client: a sync ControlClient on this loop would block the
+        # server from answering.
+        base = f"http://127.0.0.1:{reg.management_port}/api/v1"
+        try:
+            async with httpx.AsyncClient(base_url=base, timeout=5.0) as c:
+                r = await c.post("/models/enabled", json={
+                    "model": "model-a", "enabled": False})
+                assert r.status_code == 200, r.text
+                out = r.json()
+                assert out["enabled"] is False
+                assert out["ordered_models"] == ["model-a", "model-b"]
+                assert out["model_order"] == ["model-a", "model-b"]
+                assert out["default_model"] == "model-a"
+                snap = (await c.get("/state")).json()["registry"]
+                assert snap["disabled_models"] == ["model-a"]
+                assert snap["default_model"] == "model-a"
+                assert snap["model_order"] == ["model-a", "model-b"]
+                assert snap["endpoints"][0]["name"] == "mockup"
+                assert snap["endpoints"][0]["runtime"]["models"] == [
+                    "model-a", "model-b"]
+                r = await c.post("/models/enabled", json={
+                    "model": "model-a", "enabled": True})
+                assert r.status_code == 200, r.text
+                again = (await c.get("/state")).json()["registry"]
+                assert again["disabled_models"] == []
+                assert again["default_model"] == "model-a"
+                assert again["model_order"] == ["model-a", "model-b"]
+        finally:
+            await server.stop()
+
+    asyncio.run(go())

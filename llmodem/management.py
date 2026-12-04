@@ -64,6 +64,7 @@ class ManagementServer:
         app.router.add_post("/api/v1/endpoints/{ep_id}/move",
                             self._move_endpoint)
         app.router.add_post("/api/v1/models/move", self._move_model)
+        app.router.add_post("/api/v1/models/enabled", self._model_enabled)
         app.router.add_post("/api/v1/default-model", self._default_model)
         app.router.add_patch("/api/v1/settings", self._settings)
         app.router.add_post("/api/v1/check", self._check)
@@ -175,6 +176,17 @@ class ManagementServer:
             data = await self._json(request)
             return web.json_response(self.service.move_model(
                 str(data.get("model", "")), int(data.get("delta", 0))))
+        except (ValueError, TypeError) as e:
+            return _error(str(e), status=400, code="invalid_model")
+        except ControlError as e:
+            return self._service_error(e)
+
+    async def _model_enabled(self, request: web.Request) -> web.Response:
+        try:
+            data = await self._json(request)
+            enabled = data.get("enabled", True)
+            return web.json_response(self.service.set_model_enabled(
+                str(data.get("model", "")), bool(enabled)))
         except (ValueError, TypeError) as e:
             return _error(str(e), status=400, code="invalid_model")
         except ControlError as e:
