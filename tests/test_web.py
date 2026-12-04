@@ -126,6 +126,23 @@ def test_web_login_csrf_and_crud(tmp_path):
                 assert r.status_code == 200
                 assert r.json()["default_model"] == "model-alpha"
 
+                r = await c.post("/ui/api/models/enabled", headers={
+                    "X-CSRF-Token": csrf}, json={
+                    "model": "model-alpha", "enabled": False})
+                assert r.status_code == 200, r.text
+                assert r.json()["enabled"] is False
+                assert r.json()["disabled_models"] == ["model-alpha"]
+                assert r.json()["default_model"] == "model-alpha"
+                r = await c.get("/ui/api/state")
+                assert r.json()["registry"]["disabled_models"] == ["model-alpha"]
+                assert r.json()["registry"]["default_model"] == "model-alpha"
+                r = await c.post("/ui/api/models/enabled", headers={
+                    "X-CSRF-Token": csrf}, json={
+                    "model": "model-alpha", "enabled": True})
+                assert r.status_code == 200, r.text
+                assert r.json()["disabled_models"] == []
+                assert r.json()["default_model"] == "model-alpha"
+
                 r = await c.patch("/ui/api/settings", headers={
                     "X-CSRF-Token": csrf}, json={
                     "unavailable_model_policy": "error",

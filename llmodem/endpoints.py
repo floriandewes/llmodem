@@ -126,6 +126,19 @@ def _coerce_bool(value: Any, default: bool) -> bool:
     return bool(value)
 
 
+def _coerce_name_list(value: Any) -> list[str]:
+    """Unique non-empty strings, in the order they first appear."""
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if isinstance(item, str) and item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
 def _env_bool(name: str) -> Optional[bool]:
     """Parse an optional boolean environment override.
 
@@ -371,6 +384,10 @@ class Registry:
         self.default_model: Optional[str] = None
         self.unavailable_model_policy = DEFAULT_UNAVAILABLE_MODEL_POLICY
         self.model_order: list[str] = []
+        # Models the user turned off from the MODELS window. They stay listed
+        # and keep their order / default flag; routing skips them until
+        # toggled back on.
+        self.disabled_models: list[str] = []
         self.proxy_host = DEFAULT_PROXY_HOST
         self.proxy_port = DEFAULT_PROXY_PORT
         # Optional access token for the local proxy listener, plus the switch
@@ -427,6 +444,7 @@ class Registry:
             DEFAULT_UNAVAILABLE_MODEL_POLICY)
         self.model_order = [m for m in data.get("model_order", [])
                             if isinstance(m, str)]
+        self.disabled_models = _coerce_name_list(data.get("disabled_models"))
         proxy = data.get("proxy", {}) or {}
         self.proxy_host = proxy.get("host", DEFAULT_PROXY_HOST)
         try:
@@ -553,6 +571,7 @@ class Registry:
                 "default_model": self.default_model,
                 "unavailable_model_policy": self.unavailable_model_policy,
                 "model_order": list(self.model_order),
+                "disabled_models": list(self.disabled_models),
                 "proxy": {"host": self.proxy_host, "port": self.proxy_port,
                           "token": self.proxy_token,
                           "require_token": self.proxy_token_required,
@@ -601,6 +620,7 @@ class Registry:
                 "default_model": self.default_model,
                 "unavailable_model_policy": self.unavailable_model_policy,
                 "model_order": list(self.model_order),
+                "disabled_models": list(self.disabled_models),
                 "proxy": {"host": self.proxy_host, "port": self.proxy_port,
                           "token": self.proxy_token,
                           "require_token": self.proxy_token_required,
@@ -638,6 +658,7 @@ class Registry:
                 DEFAULT_UNAVAILABLE_MODEL_POLICY)
             self.model_order = [m for m in data.get("model_order", [])
                                 if isinstance(m, str)]
+            self.disabled_models = _coerce_name_list(data.get("disabled_models"))
             proxy = data.get("proxy", {}) or {}
             self.proxy_host = proxy.get("host", DEFAULT_PROXY_HOST)
             try:
@@ -783,6 +804,31 @@ class Registry:
             self.model_order = list(ordered)
             self.save()
 
+    def model_disabled(self, model: str) -> bool:
+        return bool(model) and model in self.disabled_models
+
+    def set_model_enabled(self, model: str, enabled: bool) -> None:
+        """Turn a model on or off without removing it.
+
+        The model stays in `model_order`, keeps a default-model mark, and
+        remains on every endpoint that advertises it. Only `disabled_models`
+        changes, so the opposite call puts it back in service.
+        """
+        model = (model or "").strip()
+        if not model:
+            return
+        with self._lock:
+            if enabled:
+                updated = [m for m in self.disabled_models if m != model]
+            else:
+                updated = list(self.disabled_models)
+                if model not in updated:
+                    updated.append(model)
+            if updated == self.disabled_models:
+                return
+            self.disabled_models = updated
+            self.save()
+
     def get(self, ep_id: str) -> Optional[Endpoint]:
         with self._lock:
             return next((e for e in self.endpoints if e.id == ep_id), None)
@@ -809,6 +855,10 @@ class Registry:
         return [e for e in self.enabled_ordered() if self.has_model(e, model)]
 
     def find_online_endpoints_with_model(self, model: str) -> list[Endpoint]:
+        # A disabled model stays advertised and listed. It is not a routing
+        # candidate until the user enables it again.
+        if self.model_disabled(model):
+            return []
         return [e for e in self.online_enabled_ordered() if self.has_model(e, model)]
 
     @property
@@ -895,6 +945,11 @@ class Registry:
         *not* reachable, then the other models."
         """
         chain = self.model_fallback_chain()
-        if self.default_model and self.default_model in chain:
-            chain.remove(self.default_model)
-        return ([self.default_model] if self.default_model else []) + chain
+        default = self.default_model
+        # A disabled default is kept as the configured default, but it is not
+        # a fallback candidate until it is enabled again.
+        if not default or self.model_disabled(default):
+            default = None
+        if default and default in chain:
+            chain.remove(default)
+        return ([default] if default else []) + chain

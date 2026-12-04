@@ -115,6 +115,9 @@ class LocalBackend:
         self.reg.default_model = model
         self.reg.save()
 
+    def set_model_enabled(self, model: str, enabled: bool) -> None:
+        self.reg.set_model_enabled(model, enabled)
+
     def update_settings(self, values: dict) -> None:
         reg = self.reg
         if "unavailable_model_policy" in values:
@@ -214,6 +217,10 @@ class DaemonBackend:
 
     def set_default_model(self, model: str) -> None:
         self.client.set_default_model(model)
+        self.refresh()
+
+    def set_model_enabled(self, model: str, enabled: bool) -> None:
+        self.client.set_model_enabled(model, enabled)
         self.refresh()
 
     def update_settings(self, values: dict) -> None:

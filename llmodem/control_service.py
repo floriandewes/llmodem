@@ -160,6 +160,21 @@ class ControlService:
         self.registry.save()
         return {"default_model": model}
 
+    def set_model_enabled(self, model: str, enabled: bool) -> dict:
+        model = (model or "").strip()
+        if not model:
+            raise ControlError("model is required", status=400,
+                               code="invalid_model")
+        self.registry.set_model_enabled(model, bool(enabled))
+        return {
+            "model": model,
+            "enabled": not self.registry.model_disabled(model),
+            "disabled_models": list(self.registry.disabled_models),
+            "ordered_models": self.registry.ordered_models(),
+            "model_order": list(self.registry.model_order),
+            "default_model": self.registry.default_model,
+        }
+
     # ---- settings ----
     def update_settings(self, data: dict) -> dict:
         reg = self.registry
