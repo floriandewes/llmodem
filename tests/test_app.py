@@ -604,6 +604,78 @@ def test_access_window_newest_first_clipped_and_half_width(tmp_path):
     _run(go())
 
 
+def test_access_window_keeps_scroll_position(tmp_path):
+    """Refreshing STATS / ACCESS must not throw the viewport to either end.
+
+    The table is rebuilt on a timer. That used to zero the scroll offset and
+    then scroll the cursor back into view, so the window flipped between the
+    top and the bottom instead of staying where the user had scrolled.
+    """
+    from llmodem.app import LlmodemApp
+    from llmodem.stats import AccessRecord
+    from _helpers import free_port
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            for i in range(80):
+                app.stats.record(AccessRecord(
+                    ts=1_700_000_000 + i * 60,
+                    endpoint_name="dummy",
+                    requested_model=f"model-{i:03d}",
+                    served_model=f"served-{i:03d}",
+                    action="chat/completions",
+                    status=200,
+                    duration_ms=10,
+                    source_ip="203.0.113.7",
+                    id=f"rec-{i:03d}"))
+            app._refresh_access()
+            await pilot.pause(0.3)
+            tbl = app.query_one("#access-table")
+            tbl.focus()
+            for _ in range(3):
+                await pilot.press("pagedown")
+                await pilot.pause(0.05)
+            saved_y = tbl.scroll_y
+            saved_row = tbl.cursor_row
+            saved_key = app._cursor_key(tbl)
+            assert saved_y > 0, saved_y
+            assert saved_row not in (0, tbl.row_count - 1)
+
+            # Unchanged log: the viewport must not move at all, not even for
+            # a frame (that frame was the visible flip).
+            app._refresh_access()
+            assert tbl.scroll_y == saved_y, (tbl.scroll_y, saved_y)
+            assert tbl.cursor_row == saved_row
+            await pilot.pause(0.2)
+            assert tbl.scroll_y == saved_y, (tbl.scroll_y, saved_y)
+            assert app._cursor_key(tbl) == saved_key
+
+            # A new request arrives while the user is reading further down.
+            # The lines they had in view stay; the window does not jump to
+            # the new top row or to the last row.
+            app.stats.record(AccessRecord(
+                ts=1_800_000_000,
+                endpoint_name="dummy",
+                requested_model="model-new",
+                served_model="served-new",
+                action="chat/completions",
+                status=500,
+                duration_ms=10,
+                source_ip="198.51.100.8",
+                id="rec-new"))
+            app._refresh_access()
+            await pilot.pause(0.2)
+            assert tbl.scroll_y == saved_y + 1, (tbl.scroll_y, saved_y)
+            assert app._cursor_key(tbl) == saved_key
+            assert tbl.scroll_y not in (0, tbl.max_scroll_y)
+    _run(go())
+
+
 def test_suggest_name_includes_host_and_port():
     from llmodem.endpoints import suggest_name
     assert suggest_name("192.168.1.10:8000") == "192.168.1.10:8000"

@@ -1136,34 +1136,94 @@ class LlmodemApp(App):
             except Exception:  # noqa: BLE001 - selected row may no longer exist
                 pass
 
+    def _access_visible(self) -> list[AccessRecord]:
+        """Newest request first. Rows that named no model are omitted."""
+        visible = [
+            rec for rec in self.stats.recent(200)
+            if rec.requested_model or rec.served_model
+        ]
+        visible.reverse()
+        return visible
+
+    def _access_cells(self, rec: AccessRecord) -> list[Text]:
+        # A request that has been answered is de-emphasised; anything
+        # unresolved or errored stays at full brightness so it stands out.
+        style = "dim" if rec.status == 200 else "bold"
+        return [Text(str(v), style=style) for v in rec.as_row()]
+
+    def _table_row_keys(self, tbl: DataTable) -> list[str]:
+        keys: list[str] = []
+        for row in tbl.ordered_rows:
+            value = getattr(row.key, "value", None)
+            if value is not None:
+                keys.append(str(value))
+        return keys
+
+    def _settle_datatable(self, tbl: DataTable) -> None:
+        """Apply pending row measurements now, so the scroll limit is real.
+
+        DataTable defers this to the next idle. Restoring a scroll offset
+        before that clamps it to zero and the window snaps to the top.
+        """
+        if tbl._updated_cells:
+            updated = tbl._updated_cells.copy()
+            tbl._updated_cells.clear()
+            tbl._update_column_widths(updated)
+        if tbl._require_update_dimensions:
+            tbl._require_update_dimensions = False
+            new_rows = tbl._new_rows.copy()
+            tbl._new_rows.clear()
+            tbl._update_dimensions(new_rows)
+
+    def _pin_table_scroll(self, tbl: DataTable, x: float, y: float) -> None:
+        """Put the viewport back, including after the cursor's own scroll.
+
+        Moving the cursor scrolls it into view on the next refresh. That
+        callback is already queued; pinning again afterwards is what keeps
+        the position the user chose.
+        """
+        def pin() -> None:
+            tbl.scroll_to(x, y, animate=False, immediate=True)
+
+        pin()
+        tbl.call_after_refresh(pin)
+
     def _refresh_access(self) -> None:
         tbl = self.query_one("#access-table", DataTable)
+        visible = self._access_visible()
+        self._access_by_key = {rec.id: rec for rec in visible}
+        new_keys = [rec.id for rec in visible]
+        old_keys = self._table_row_keys(tbl)
+        # Same records: rewrite the cells and leave the viewport alone.
+        # Clearing the table would snap scroll to the top, then the cursor
+        # restore would snap it to the other end, every two seconds.
+        if new_keys == old_keys:
+            for rec in visible:
+                cells = self._access_cells(rec)
+                for col, cell in zip(self._access_cols, cells):
+                    tbl.update_cell(rec.id, col, cell)
+            return
+
+        scroll_x = tbl.scroll_target_x
+        scroll_y = tbl.scroll_target_y
+        # New requests are inserted at the top. If the user has scrolled
+        # down, shift by that many rows so the lines they were reading stay
+        # put. At the top, stay there so the newest request remains visible.
+        if scroll_y > 0 and old_keys:
+            anchor = old_keys[0]
+            if anchor in new_keys:
+                scroll_y += new_keys.index(anchor)
         sel_key = self._cursor_key(tbl)
         tbl.clear()
-        self._access_by_key = {}
-        recent = self.stats.recent(200)
-        # Newest request on top. The row key stays the chronological index so
-        # a selection still points at the same record after the next refresh.
-        visible: list[tuple[int, AccessRecord]] = []
-        for idx, rec in enumerate(recent):
-            # Drop rows that carried no model at all ("empty requests", e.g.
-            # no model requested and nothing served).
-            if not rec.requested_model and not rec.served_model:
-                continue
-            visible.append((idx, rec))
-        for idx, rec in reversed(visible):
-            key = str(idx)
-            self._access_by_key[key] = rec
-            # A request that has been answered (completed back to the client)
-            # is de-emphasised; anything unresolved or errored stays at full
-            # brightness so it stands out.
-            style = "dim" if rec.status == 200 else "bold"
-            tbl.add_row(*(Text(str(v), style=style) for v in rec.as_row()), key=key)
-        if sel_key:
+        for rec in visible:
+            tbl.add_row(*self._access_cells(rec), key=rec.id)
+        if sel_key and sel_key in self._access_by_key:
             try:
-                tbl.move_cursor(row=tbl.get_row_index(sel_key))
+                tbl.move_cursor(row=tbl.get_row_index(sel_key), scroll=False)
             except Exception:  # noqa: BLE001 - selected row may no longer exist
                 pass
+        self._settle_datatable(tbl)
+        self._pin_table_scroll(tbl, scroll_x, scroll_y)
 
     # ---- actions ----
     def _selected(self) -> Optional[Endpoint]:
