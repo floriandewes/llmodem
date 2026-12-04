@@ -251,6 +251,15 @@ function httpBadge(status) {
   return el("span", String(status), cls);
 }
 
+function accessBadge(rec) {
+  if (rec.done === false) return el("span", "active", "badge access-active-badge");
+  return httpBadge(rec.status);
+}
+
+function accessRowClass(rec) {
+  return rec.done === false ? "access-active" : "access-done";
+}
+
 function emptyRow(body, cols, message) {
   const tr = el("tr", null, "empty-row");
   const td = el("td", message);
@@ -318,8 +327,8 @@ function renderDashboard() {
   if (!recent.length) emptyRow(accessBody, 5, "No requests recorded yet.");
   for (const rec of recent) {
     const status = el("td");
-    status.append(httpBadge(rec.status));
-    const tr = el("tr");
+    status.append(accessBadge(rec));
+    const tr = el("tr", "", accessRowClass(rec));
     tr.append(
       el("td", fmtTime(rec.ts)),
       el("td", rec.source_ip || "—", "mono"),
@@ -440,7 +449,7 @@ function renderAccess() {
     return;
   }
   for (const rec of records) {
-    const tr = el("tr");
+    const tr = el("tr", "", accessRowClass(rec));
     tr.dataset.id = rec.id;
     const inspect = el("button", "Open", "btn btn-quiet");
     inspect.type = "button";
@@ -449,7 +458,7 @@ function renderAccess() {
     const actionCell = el("td");
     actionCell.append(inspect);
     const status = el("td");
-    status.append(httpBadge(rec.status));
+    status.append(accessBadge(rec));
     tr.append(
       el("td", fmtTime(rec.ts)),
       el("td", rec.source_ip || "—", "mono"),
