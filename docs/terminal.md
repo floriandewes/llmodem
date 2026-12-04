@@ -1,12 +1,6 @@
 # Terminal
 
-The terminal controls the same service as the [web UI](web.md). Use it when you are already in a shell.
-
-The text interface needs the optional extra:
-
-```bash
-uv pip install --python .venv/bin/python -e '.[tui]'
-```
+The terminal controls the same service as the [web UI](web.md). Use it when you are already in a shell. A normal install includes it.
 
 ## Commands
 

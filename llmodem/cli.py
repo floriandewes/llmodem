@@ -106,10 +106,10 @@ def cmd_tui(args: argparse.Namespace) -> int:
     except ModuleNotFoundError as exc:
         missing = exc.name or "textual"
         print(
-            "llmodem tui needs the optional TUI packages "
+            "llmodem tui needs Textual and rich "
             f"(missing {missing!r}).\n"
-            "Install them with:\n"
-            "  uv pip install --python .venv/bin/python -e '.[tui]'",
+            "Reinstall llmodem so they are pulled in:\n"
+            "  uv pip install --python .venv/bin/python -e .",
             file=sys.stderr,
         )
         return 1

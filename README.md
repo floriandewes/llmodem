@@ -23,10 +23,7 @@ uv pip install --python .venv/bin/python -e .
 
 Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) and add your servers.
 
-The terminal UI is an optional extra:
-
 ```bash
-uv pip install --python .venv/bin/python -e '.[tui]'
 .venv/bin/llmodem tui
 ```
 
