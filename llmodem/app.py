@@ -544,7 +544,7 @@ class InspectModal(ModalScreen[None]):
             ("Action", r.action or "-"),
             ("Requested model", r.requested_model or "-"),
             ("Served model", r.served_model or "-"),
-            ("Status", str(r.status)),
+            ("Status", "in progress" if not r.done else str(r.status)),
             ("Latency (total)", f"{r.duration_ms:.0f} ms"),
             ("Tokens in / out", f"{r.tokens_in} / {r.tokens_out}"),
             ("Note", r.note or "-"),
@@ -1137,18 +1137,22 @@ class LlmodemApp(App):
                 pass
 
     def _access_visible(self) -> list[AccessRecord]:
-        """Newest request first. Rows that named no model are omitted."""
+        """Newest request first.
+
+        An in-flight request is shown as soon as it starts, even before a
+        model is known. A finished row that named no model is omitted.
+        """
         visible = [
             rec for rec in self.stats.recent(200)
-            if rec.requested_model or rec.served_model
+            if not rec.done or rec.requested_model or rec.served_model
         ]
         visible.reverse()
         return visible
 
     def _access_cells(self, rec: AccessRecord) -> list[Text]:
-        # A request that has been answered is de-emphasised; anything
-        # unresolved or errored stays at full brightness so it stands out.
-        style = "dim" if rec.status == 200 else "bold"
+        # Live requests are bright white. The same row turns gray once the
+        # request has been fulfilled, success or error.
+        style = "bold bright_white" if not rec.done else "dim"
         return [Text(str(v), style=style) for v in rec.as_row()]
 
     def _table_row_keys(self, tbl: DataTable) -> list[str]:
