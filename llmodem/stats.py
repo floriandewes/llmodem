@@ -54,6 +54,9 @@ class AccessRecord:
     usage_raw: dict = field(default_factory=dict)
     # Stable id so the TUI/web can fetch full prompt/reply detail on demand.
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    # False while the request is still in flight. The access window uses this
+    # to keep one bright row per request and gray it only when it finishes.
+    done: bool = True
 
     def as_row(self) -> tuple:
         return (_access_when(self.ts), self.source_ip or "-",
@@ -74,6 +77,7 @@ class AccessRecord:
             "tokens_out": self.tokens_out,
             "note": self.note,
             "source_ip": self.source_ip,
+            "done": self.done,
         }
         if include_detail:
             d.update({"prompt": self.prompt, "reply": self.reply,
@@ -98,6 +102,8 @@ class AccessRecord:
             reply=d.get("reply", "") or "",
             usage_raw=d.get("usage_raw") or {},
             id=d.get("id") or uuid.uuid4().hex,
+            # Snapshots written before in-flight rows existed are finished.
+            done=bool(d["done"]) if "done" in d else True,
         )
 
 
@@ -125,6 +131,14 @@ class EndpointStats:
         return None
 
 
+# Fields a live access row may change without becoming a new row.
+_ACCESS_MUTABLE = frozenset({
+    "ts", "endpoint_name", "requested_model", "served_model", "action",
+    "status", "duration_ms", "tokens_in", "tokens_out", "note", "source_ip",
+    "prompt", "reply", "usage_raw",
+})
+
+
 class Stats:
     """Keeps per-endpoint counters and a bounded access log."""
 
@@ -145,22 +159,74 @@ class Stats:
             return s
 
     def record(self, rec: AccessRecord) -> None:
+        """Append one finished request and count it.
+
+        Callers that already know the outcome (tests, one-shot logs) use this.
+        A request that is still running belongs in `begin` and is finished
+        later with `finish`, so the same row is updated instead of duplicated.
+        """
+        rec.done = True
         with self._lock:
-            s = self._endpoints.get(rec.endpoint_name)
-            # match by endpoint_name; fall back to upsert by name
-            if s is None:
-                # find by name among known
-                s = next((x for x in self._endpoints.values() if x.name == rec.endpoint_name), None)
-                if s is None:
-                    s = EndpointStats(endpoint_id=rec.endpoint_name, name=rec.endpoint_name)
-                    self._endpoints[rec.endpoint_name] = s
-            s.requests += 1
-            if rec.status >= 400 or rec.status == 0:
-                s.errors += 1
-            s.total_duration_ms += rec.duration_ms
-            s.tokens_in += rec.tokens_in
-            s.tokens_out += rec.tokens_out
+            self._account(rec)
             self._log.append(rec)
+
+    def begin(self, rec: AccessRecord) -> AccessRecord:
+        """Append an in-flight request. Counters wait until `finish`."""
+        rec.done = False
+        with self._lock:
+            self._log.append(rec)
+        return rec
+
+    def update(self, record_id: str, **fields) -> Optional[AccessRecord]:
+        """Change an existing row in place. Unknown fields are ignored."""
+        with self._lock:
+            rec = self._find(record_id)
+            if rec is None:
+                return None
+            self._apply_fields(rec, fields)
+            return rec
+
+    def finish(self, record_id: str, **fields) -> Optional[AccessRecord]:
+        """Mark an existing row complete and count it once.
+
+        A second finish updates the text but does not count the request again.
+        """
+        with self._lock:
+            rec = self._find(record_id)
+            if rec is None:
+                return None
+            was_done = rec.done
+            self._apply_fields(rec, fields)
+            rec.done = True
+            if not was_done:
+                self._account(rec)
+            return rec
+
+    def _find(self, record_id: str) -> Optional[AccessRecord]:
+        return next((r for r in self._log if r.id == record_id), None)
+
+    @staticmethod
+    def _apply_fields(rec: AccessRecord, fields: dict) -> None:
+        for key, value in fields.items():
+            if key in _ACCESS_MUTABLE:
+                setattr(rec, key, value)
+
+    def _account(self, rec: AccessRecord) -> None:
+        """Add one finished request to the endpoint counters. Caller holds the lock."""
+        s = self._endpoints.get(rec.endpoint_name)
+        # match by endpoint_name; fall back to upsert by name
+        if s is None:
+            # find by name among known
+            s = next((x for x in self._endpoints.values() if x.name == rec.endpoint_name), None)
+            if s is None:
+                s = EndpointStats(endpoint_id=rec.endpoint_name, name=rec.endpoint_name)
+                self._endpoints[rec.endpoint_name] = s
+        s.requests += 1
+        if rec.status >= 400 or rec.status == 0:
+            s.errors += 1
+        s.total_duration_ms += rec.duration_ms
+        s.tokens_in += rec.tokens_in
+        s.tokens_out += rec.tokens_out
 
     def all_stats(self) -> list[EndpointStats]:
         with self._lock:

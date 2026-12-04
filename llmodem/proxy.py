@@ -447,46 +447,78 @@ class Proxy:
         err = self._check_token(request)
         if err is not None:
             return err
-        requested_model: Optional[str] = None
-        body_bytes = await request.read()
-        payload: Optional[dict] = None
-        # Use the full Content-Type header: aiohttp's `request.content_type`
-        # drops parameters, and multipart needs the boundary token.
-        ctype = request.headers.get("Content-Type", "") or ""
-        is_form = bool(
-            "application/x-www-form-urlencoded" in ctype
-            or "multipart/form-data" in ctype
-        )
-        stream = False
-        if body_bytes and not is_form:
-            try:
-                payload = json.loads(body_bytes)
-            except Exception:
-                payload = None
-        if isinstance(payload, dict):
-            requested_model = payload.get("model") or None
-            stream = bool(payload.get("stream"))
-        elif is_form:
-            # Audio transcription posts multipart/form-data; read the `model`
-            # field so a whisper request routes to the endpoint that serves
-            # that whisper checkpoint instead of the default chat model.
-            requested_model = form_field(body_bytes, ctype, "model") or None
-
-        decision = self._resolve(requested_model, action)
+        # The access row exists before the body is read and before any
+        # upstream answers, so the stats window can show the live request.
+        started = time.time()
         source_ip = self._source_ip(request)
-        if action.startswith("audio/"):
-            # Heavy whisper jobs are serialised (default 1) so two concurrent
-            # uploads don't starve the worker and trip the health probe.
-            if self._audio_sem is None:
-                self._audio_sem = asyncio.Semaphore(
-                    max(1, int(self.registry.max_concurrent_audio)))
-            async with self._audio_sem:
-                return await self._run(decision, request, action,
-                                       requested_model, payload, is_form,
-                                       stream, body_bytes, source_ip=source_ip)
-        return await self._run(decision, request, action, requested_model,
-                               payload, is_form, stream, body_bytes,
-                               source_ip=source_ip)
+        access = self._open_access(action, source_ip, started)
+        try:
+            requested_model: Optional[str] = None
+            body_bytes = await request.read()
+            payload: Optional[dict] = None
+            # Use the full Content-Type header: aiohttp's `request.content_type`
+            # drops parameters, and multipart needs the boundary token.
+            ctype = request.headers.get("Content-Type", "") or ""
+            is_form = bool(
+                "application/x-www-form-urlencoded" in ctype
+                or "multipart/form-data" in ctype
+            )
+            stream = False
+            if body_bytes and not is_form:
+                try:
+                    payload = json.loads(body_bytes)
+                except Exception:
+                    payload = None
+            if isinstance(payload, dict):
+                requested_model = payload.get("model") or None
+                stream = bool(payload.get("stream"))
+            elif is_form:
+                # Audio transcription posts multipart/form-data; read the `model`
+                # field so a whisper request routes to the endpoint that serves
+                # that whisper checkpoint instead of the default chat model.
+                requested_model = form_field(body_bytes, ctype, "model") or None
+
+            prompt = self._prompt_preview(payload)
+            self._sync_access(access, requested=requested_model or "",
+                              prompt=prompt)
+            decision = self._resolve(requested_model, action)
+            self._sync_access(
+                access,
+                requested=requested_model or "",
+                served=decision.serve_model or requested_model or "",
+                endpoint=decision.endpoint.name if decision.endpoint else "",
+                note=decision.note or "",
+                prompt=prompt,
+            )
+            if action.startswith("audio/"):
+                # Heavy whisper jobs are serialised (default 1) so two concurrent
+                # uploads don't starve the worker and trip the health probe.
+                # The access row is already open, including while this waits.
+                if self._audio_sem is None:
+                    self._audio_sem = asyncio.Semaphore(
+                        max(1, int(self.registry.max_concurrent_audio)))
+                async with self._audio_sem:
+                    return await self._run(decision, request, action,
+                                           requested_model, payload, is_form,
+                                           stream, body_bytes, source_ip=source_ip,
+                                           access=access, started=started)
+            return await self._run(decision, request, action, requested_model,
+                                   payload, is_form, stream, body_bytes,
+                                   source_ip=source_ip, access=access,
+                                   started=started)
+        finally:
+            # Any path that returned without a terminal record (a crash, a
+            # client disconnect) still closes the same row instead of leaving
+            # it bright forever.
+            if not access.done:
+                self._record(
+                    access.requested_model, access.served_model, action,
+                    access.endpoint_name or "(llmodem)",
+                    access.status or 0, time.time() - started,
+                    access.note or "request ended",
+                    prompt=access.prompt, reply=access.reply,
+                    usage=access.usage_raw or None, source_ip=source_ip,
+                    access=access, final=True)
 
     async def _run(self, decision: RouteDecision, request: web.Request,
                    action: str, requested_model: Optional[str],
@@ -494,7 +526,9 @@ class Proxy:
                    body_bytes: bytes,
                    _exclude: Optional[set[str]] = None,
                    source_ip: str = "",
-                   _relay: Optional[_StreamRelay] = None) -> web.StreamResponse:
+                   _relay: Optional[_StreamRelay] = None,
+                   access: Optional[AccessRecord] = None,
+                   started: float = 0.0) -> web.StreamResponse:
         """Execute a resolved decision: short-circuit or forward (with failover).
 
         `_exclude` tracks models already attempted-and-failed for this request
@@ -505,15 +539,28 @@ class Proxy:
         first real upstream content, so switching hosts remains safe.
         """
         relay = _relay
+        # Routing can change the served model (fallback, next host) before the
+        # upstream has answered. Rewrite the open row; do not append another.
+        prompt = self._prompt_preview(payload)
+        ep_name = decision.endpoint.name if decision.endpoint else ""
+        self._sync_access(
+            access,
+            requested=requested_model or "",
+            served=decision.serve_model or requested_model or "",
+            endpoint=ep_name,
+            note=decision.note or "",
+            prompt=prompt,
+        )
+        elapsed = (time.time() - started) if started else 0.0
         if decision.outcome not in _FORWARD or decision.endpoint is None:
             status, code, err_type = _error_shape(decision.outcome)
             note = decision.note
             serve = decision.serve_model or requested_model or ""
             self._record(requested_model, serve, action,
                          decision.endpoint.name if decision.endpoint else "(llmodem)",
-                         status, 0.0, note,
-                         prompt=self._prompt_preview(payload),
-                         source_ip=source_ip)
+                         status, elapsed, note,
+                         prompt=prompt,
+                         source_ip=source_ip, access=access, final=True)
             if relay is not None:
                 await self._ensure_relay_prepared(
                     request, relay, serve, note, requested_model, action)
@@ -574,10 +621,13 @@ class Proxy:
             while attempts < _MAX_ATTEMPTS:
                 attempts += 1
                 try:
+                    self._sync_access(access, served=serve_model,
+                                      endpoint=cand.name, note=note or "")
                     return await self._forward(
                         request, cand, action, serve_model, requested_model,
                         body_bytes, note, prompt=prompt, source_ip=source_ip,
-                        stream=stream, relay=relay)
+                        stream=stream, relay=relay, access=access,
+                        started=started)
                 except _UpstreamSilentTimeout:
                     if (same_retries < _SAME_ENDPOINT_RETRIES
                             and (relay is None or not relay.content_sent)):
@@ -607,7 +657,7 @@ class Proxy:
             return await self._run(unav, request, action, requested_model,
                                    payload, is_form, stream, body_bytes,
                                    _exclude=excl, source_ip=source_ip,
-                                   _relay=relay)
+                                   _relay=relay, access=access, started=started)
         # A fallback-model forward failed at runtime (the direct path had no
         # candidates; this was a fallback). Advance down the model chain —
         # exclude what already failed so we serve the next reachable model
@@ -621,9 +671,10 @@ class Proxy:
             # Chain exhausted at runtime — a genuine upstream outage.
             fail_note = (note or "upstream forward failed") + \
                         f"; no further reachable model (tried {len(excl)})"
+            fail_elapsed = (time.time() - started) if started else 0.0
             self._record(requested_model, failed_model or serve_model, action,
-                         "(llmodem)", 502, 0.0, fail_note, prompt=prompt,
-                         source_ip=source_ip)
+                         "(llmodem)", 502, fail_elapsed, fail_note, prompt=prompt,
+                         source_ip=source_ip, access=access, final=True)
             if relay is not None:
                 await self._ensure_relay_prepared(
                     request, relay, failed_model or serve_model, fail_note,
@@ -643,7 +694,7 @@ class Proxy:
         return await self._run(nxt, request, action, requested_model,
                                payload, is_form, stream, body_bytes,
                                _exclude=excl, source_ip=source_ip,
-                               _relay=relay)
+                               _relay=relay, access=access, started=started)
 
     def _llmodem_headers(self, requested_model: Optional[str],
                          serve_model: str, note: str) -> dict[str, str]:
@@ -822,7 +873,9 @@ class Proxy:
                        body_bytes: bytes, note: str,
                        prompt: str = "", source_ip: str = "",
                        stream: bool = False,
-                       relay: Optional[_StreamRelay] = None) -> web.StreamResponse:
+                       relay: Optional[_StreamRelay] = None,
+                       access: Optional[AccessRecord] = None,
+                       started: float = 0.0) -> web.StreamResponse:
         """Forward to a single upstream.
 
         Raises `_UpstreamSilentTimeout` when nothing meaningful has reached the
@@ -831,6 +884,11 @@ class Proxy:
         any terminal reply (200 or non-5xx).
         """
         start = time.time()
+
+        def _elapsed() -> float:
+            # One row covers the whole request, including earlier attempts.
+            return time.time() - (started or start)
+
         target = _upstream_target(ep, action, request)
         headers = {k: v for k, v in request.headers.items()
                    if k.lower() in ("content-type", "accept", "authorization") or
@@ -849,14 +907,16 @@ class Proxy:
                 if status >= 500:
                     raw = (await up.read()).decode("utf-8", "replace")
                     self._record(requested_model, serve_model, action, ep.name,
-                                 status, time.time() - start, note,
-                                 prompt=prompt, source_ip=source_ip)
+                                 status, _elapsed(), note,
+                                 prompt=prompt, source_ip=source_ip,
+                                 access=access, final=False)
                     raise _UpstreamFailed()
                 if status != 200:
                     raw = (await up.read()).decode("utf-8", "replace")
                     self._record(requested_model, serve_model, action, ep.name,
-                                 status, time.time() - start, note,
-                                 prompt=prompt, source_ip=source_ip)
+                                 status, _elapsed(), note,
+                                 prompt=prompt, source_ip=source_ip,
+                                 access=access, final=True)
                     if relay is not None:
                         await self._ensure_relay_prepared(
                             request, relay, serve_model, note,
@@ -909,9 +969,10 @@ class Proxy:
                             # Nothing meaningful committed -> a same-host retry
                             # or failover is still safe.
                             self._record(requested_model, serve_model, action,
-                                         ep.name, 0, time.time() - start,
+                                         ep.name, 0, _elapsed(),
                                          note_err, prompt=prompt,
-                                         source_ip=source_ip)
+                                         source_ip=source_ip,
+                                         access=access, final=False)
                             if self._is_silent_timeout(e):
                                 raise _UpstreamSilentTimeout() from e
                             raise _UpstreamFailed() from e
@@ -920,45 +981,49 @@ class Proxy:
                         await self._finish_relay(
                             relay, serve_model, relay.saw_terminal)
                         self._record(requested_model, serve_model, action, ep.name,
-                                     status, time.time() - start,
+                                     status, _elapsed(),
                                      note_err
                                      + ("" if relay.saw_terminal else "; TRUNCATED"),
                                      prompt=prompt, reply="".join(relay.parts),
-                                     usage=relay.usage, source_ip=source_ip)
+                                     usage=relay.usage, source_ip=source_ip,
+                                     access=access, final=True)
                         return relay.resp
                     if upstream_chunks == 0:
                         # Upstream ended without emitting a single SSE byte
                         # (empty stream, no error surfaced). Fail over.
                         self._record(requested_model, serve_model, action, ep.name,
-                                     0, time.time() - start,
+                                     0, _elapsed(),
                                      "upstream returned empty stream (no SSE data)",
-                                     prompt=prompt, source_ip=source_ip)
+                                     prompt=prompt, source_ip=source_ip,
+                                     access=access, final=False)
                         raise _UpstreamFailed()
                     if not relay.content_sent and not relay.saw_terminal:
                         # Only empty deltas / comments arrived, then EOF. Safe
                         # to try another host because no content was committed.
                         self._record(requested_model, serve_model, action, ep.name,
-                                     0, time.time() - start,
+                                     0, _elapsed(),
                                      "upstream ended without content",
-                                     prompt=prompt, source_ip=source_ip)
+                                     prompt=prompt, source_ip=source_ip,
+                                     access=access, final=False)
                         raise _UpstreamFailed()
                     await self._finish_relay(
                         relay, serve_model, relay.saw_terminal)
                     trunc_note = note if relay.saw_terminal else (
                         note + "; TRUNCATED: stream ended without finish_reason")
                     self._record(requested_model, serve_model, action, ep.name,
-                                 status, time.time() - start, trunc_note,
+                                 status, _elapsed(), trunc_note,
                                  prompt=prompt, reply="".join(relay.parts),
-                                 usage=relay.usage, source_ip=source_ip)
+                                 usage=relay.usage, source_ip=source_ip,
+                                 access=access, final=True)
                     return relay.resp
 
                 raw = await up.read()
                 ct = up.headers.get("content-type", "application/json")
                 reply, usage = self._extract_reply(action, raw)
                 self._record(requested_model, serve_model, action, ep.name,
-                             status, time.time() - start, note,
+                             status, _elapsed(), note,
                              prompt=prompt, reply=reply, usage=usage,
-                             source_ip=source_ip)
+                             source_ip=source_ip, access=access, final=True)
                 if relay is not None:
                     # The client asked for a stream but the upstream answered
                     # with a non-SSE body. Wrap it in one SSE data event so the
@@ -983,8 +1048,9 @@ class Proxy:
             raise
         except Exception as e:  # noqa: BLE001 — timeout / transport → failover
             self._record(requested_model, serve_model, action, ep.name, 0,
-                         time.time() - start, f"forward error: {e}",
-                         prompt=prompt, source_ip=source_ip)
+                         _elapsed(), f"forward error: {e}",
+                         prompt=prompt, source_ip=source_ip,
+                         access=access, final=False)
             if self._is_silent_timeout(e):
                 raise _UpstreamSilentTimeout() from e
             raise _UpstreamFailed() from e
@@ -1057,21 +1123,69 @@ class Proxy:
                 return first
         return str(request.remote or "")
 
+    def _open_access(self, action: str, source_ip: str,
+                     started: float) -> AccessRecord:
+        """Insert the access row at request start, before a reply exists."""
+        rec = AccessRecord(
+            ts=started, endpoint_name="", requested_model="", served_model="",
+            action=action, status=0, duration_ms=0.0, source_ip=source_ip,
+            done=False,
+        )
+        return self.stats.begin(rec)
+
+    def _sync_access(self, access: Optional[AccessRecord], *,
+                     requested: str = "", served: str = "",
+                     endpoint: str = "", note: str = "",
+                     prompt: Optional[str] = None) -> None:
+        """Rewrite the open row when the route or model changes."""
+        if access is None or access.done:
+            return
+        fields: dict = {}
+        if requested:
+            fields["requested_model"] = requested
+        if served:
+            fields["served_model"] = served
+        if endpoint:
+            fields["endpoint_name"] = endpoint
+        if note:
+            fields["note"] = note
+        if prompt is not None:
+            fields["prompt"] = prompt
+        if fields:
+            self.stats.update(access.id, **fields)
+
     def _record(self, requested: Optional[str], served: str, action: str,
                 ep_name: str, status: int, duration: float, note: str,
                 prompt: str = "", reply: str = "",
                 usage: Optional[dict] = None,
-                source_ip: str = "") -> None:
+                source_ip: str = "",
+                access: Optional[AccessRecord] = None,
+                final: bool = True) -> None:
+        """Update the request's single access row.
+
+        `final=False` keeps the row in flight (a failed attempt that will be
+        retried). `final=True` grays it out as completed. With no open row,
+        a finished record is appended, which is the historical one-shot path.
+        """
         usage = usage or {}
-        self.stats.record(AccessRecord(
-            ts=time.time(), endpoint_name=ep_name, requested_model=requested or "",
+        fields = dict(
+            endpoint_name=ep_name, requested_model=requested or "",
             served_model=served, action=action, status=status,
             duration_ms=duration * 1000.0, note=note,
             source_ip=source_ip,
             tokens_in=int(usage.get("prompt_tokens", 0) or 0),
             tokens_out=int(usage.get("completion_tokens", 0) or 0),
             prompt=prompt, reply=reply, usage_raw=usage,
-        ))
+        )
+        if access is None:
+            self.stats.record(AccessRecord(ts=time.time(), **fields))
+            return
+        if final:
+            updated = self.stats.finish(access.id, **fields)
+            if updated is None:
+                self.stats.record(AccessRecord(ts=access.ts, id=access.id, **fields))
+            return
+        self.stats.update(access.id, **fields)
 
     def _prompt_preview(self, payload: Optional[dict]) -> str:
         """Full prompt text (all messages/roles) from the request payload."""
