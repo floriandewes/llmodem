@@ -11,8 +11,8 @@ dependencies = [
 [project.optional-dependencies]
 # The daemon (Docker/systemd) does not need Textual; install `llmodem[tui]`
 # for the Textual interface.
-tui = ["textual>=0.86"]
-test = ["pytest>=8", "pytest-xdist>=3", "textual>=0.86"]
+tui = ["textual>=0.86", "rich>=13"]
+test = ["pytest>=8", "pytest-xdist>=3", "textual>=0.86", "rich>=13"]
 
 [project.scripts]
 llmodem = "llmodem.cli:main"

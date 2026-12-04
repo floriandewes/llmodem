@@ -101,7 +101,18 @@ def ensure_daemon(reg: Optional[Registry] = None,
 
 
 def cmd_tui(args: argparse.Namespace) -> int:
-    from .app import LlmodemApp
+    try:
+        from .app import LlmodemApp
+    except ModuleNotFoundError as exc:
+        missing = exc.name or "textual"
+        print(
+            "llmodem tui needs the optional TUI packages "
+            f"(missing {missing!r}).\n"
+            "Install them with:\n"
+            "  uv pip install --python .venv/bin/python -e '.[tui]'",
+            file=sys.stderr,
+        )
+        return 1
     reg = _load_registry()
     if getattr(args, "embedded", False):
         # Historical single-process mode: useful for debugging, and what the
