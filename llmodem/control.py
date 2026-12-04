@@ -137,6 +137,10 @@ class ControlClient:
         return self._request("POST", "/default-model",
                              json_body={"model": model})
 
+    def set_model_enabled(self, model: str, enabled: bool) -> dict:
+        return self._request("POST", "/models/enabled",
+                             json_body={"model": model, "enabled": enabled})
+
     def update_settings(self, values: dict) -> dict:
         return self._request("PATCH", "/settings", json_body=values)
 

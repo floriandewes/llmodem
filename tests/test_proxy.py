@@ -304,6 +304,47 @@ def test_fallback_model_order_dedup_and_online_only(tmp_path):
     assert reg.fallback_model_order() == ["m2", "m1"], reg.fallback_model_order()
 
 
+def test_disabled_model_stays_listed_and_is_not_served(tmp_path):
+    """Disabling a model hides it from routing without deleting its config."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "gold": {"models": ["model-a", "model-b"]},
+        }, default_model="model-a",
+           unavailable_model_policy="error") as (c, base, reg, regs):
+            reg.model_order = ["model-a", "model-b"]
+            ep = reg.get_by_name("gold")
+            assert ep is not None
+            reg.set_model_enabled("model-a", False)
+            assert reg.ordered_models() == ["model-a", "model-b"]
+            assert ep.models == ["model-a", "model-b"]
+            assert reg.default_model == "model-a"
+            assert reg.model_order == ["model-a", "model-b"]
+            assert reg.fallback_model_order() == ["model-b"]
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"))
+            assert r.status_code == 404, r.text
+            ids = [d["id"] for d in (await c.get(base + "/models")).json()["data"]]
+            assert "model-a" not in ids and "default" not in ids
+            assert "model-b" in ids
+            r = await c.post(base + "/chat/completions", json=_chat("model-b"))
+            assert r.status_code == 200, r.text
+            loaded = Registry(path=reg._path)
+            assert loaded.disabled_models == ["model-a"]
+            assert loaded.default_model == "model-a"
+            assert loaded.model_order == ["model-a", "model-b"]
+            assert loaded.endpoints[0].name == "gold"
+            reg.set_model_enabled("model-a", True)
+            assert reg.disabled_models == []
+            assert reg.ordered_models() == ["model-a", "model-b"]
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"))
+            assert r.status_code == 200, r.text
+            ids = [d["id"] for d in (await c.get(base + "/models")).json()["data"]]
+            assert "model-a" in ids and "default" in ids
+            loaded = Registry(path=reg._path)
+            assert loaded.disabled_models == []
+            assert loaded.default_model == "model-a"
+    _run(go())
+
+
 def test_default_unreachable_walks_model_chain(tmp_path):
     """A request for an unreachable/default model must route to the
     highest-priority *reachable* model instead of erroring."""
