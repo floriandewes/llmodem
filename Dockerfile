@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Build wheels in a throwaway stage so the runtime image has no compilers or
-# build tooling. The daemon only needs aiohttp/httpx; Textual is optional.
+# build tooling.
 FROM python:3.12-slim-bookworm AS builder
 
 ENV PIP_NO_CACHE_DIR=1 \

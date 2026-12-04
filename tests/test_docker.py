@@ -85,13 +85,11 @@ def test_env_overrides_take_precedence_over_config(tmp_path, monkeypatch):
     assert reg.web_token_required is True
 
 
-def test_textual_is_optional_for_daemon_image():
+def test_tui_packages_are_required():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    deps = data["project"]["dependencies"]
-    assert not any(d.lower().startswith("textual") for d in deps), deps
-    extras = data["project"]["optional-dependencies"]
-    assert any(d.lower().startswith("textual") for d in extras["tui"])
-    assert any(d.lower().startswith("textual") for d in extras["test"])
+    deps = [d.lower() for d in data["project"]["dependencies"]]
+    assert any(d.startswith("textual") for d in deps), deps
+    assert any(d.startswith("rich") for d in deps), deps
 
 
 def test_docker_assets_are_present_and_wired():
