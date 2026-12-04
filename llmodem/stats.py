@@ -7,7 +7,32 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
+
+# Access-table cells. Timestamps are Unix time; the operator reads them in
+# Europe/Berlin, day and month plus hour and minute only.
+_ACCESS_ZONE = ZoneInfo("Europe/Berlin")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_MODEL_CELL_CHARS = 20
+
+
+def _clip_cell(value: str, limit: int = _MODEL_CELL_CHARS) -> str:
+    """Keep a table cell to about `limit` characters, then cut it off."""
+    text = value or "-"
+    if len(text) <= limit:
+        return text
+    if limit < 2:
+        return text[:limit]
+    return text[: limit - 1] + "…"
+
+
+def _access_when(ts: float) -> str:
+    """Compact timestamp: ``4 Dec 07:11``. No year, no seconds."""
+    dt = datetime.fromtimestamp(ts, _ACCESS_ZONE)
+    return f"{dt.day} {_MONTHS[dt.month - 1]} {dt:%H:%M}"
 
 
 @dataclass
@@ -31,8 +56,9 @@ class AccessRecord:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def as_row(self) -> tuple:
-        return (self.source_ip or "-", self.requested_model or "-",
-                self.served_model or "-")
+        return (_access_when(self.ts), self.source_ip or "-",
+                _clip_cell(self.requested_model),
+                _clip_cell(self.served_model))
 
     def to_dict(self, *, include_detail: bool = False) -> dict:
         d = {
