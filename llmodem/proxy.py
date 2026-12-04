@@ -313,6 +313,8 @@ class Proxy:
         agg: dict[str, dict] = {}
         for ep in self.registry.enabled_ordered():
             for m in ep.models:
+                if self.registry.model_disabled(m):
+                    continue
                 entry = agg.setdefault(m, {
                     "id": m, "object": "model", "owned_by": "", "endpoints": [],
                 })
@@ -321,7 +323,7 @@ class Proxy:
         for entry in agg.values():
             entry["owned_by"] = ", ".join(entry["endpoints"]) or "llmodem"
         dm = self.registry.default_model
-        if dm:
+        if dm and not self.registry.model_disabled(dm):
             if dm not in agg:
                 agg[dm] = {"id": dm, "object": "model",
                            "owned_by": "llmodem-default", "endpoints": []}

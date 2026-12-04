@@ -442,6 +442,7 @@ _HELP_ROWS: "list[tuple[str, str]]" = [
     ("space", "Enable / disable selected endpoint"),
     ("x", "Delete selected endpoint"),
     ("m", "Set the highlighted model as default"),
+    ("d", "Enable / disable the highlighted model in the MODELS window"),
     ("s", "Settings"),
     ("i", "Inspect the selected record in the ACCESS window"),
     ("c", "Open chat window"),
@@ -844,6 +845,7 @@ class LlmodemApp(App):
         Binding("space", "toggle", "enable/disable"),
         Binding("x", "del", "delete"),
         Binding("m", "default_model", "default model"),
+        Binding("d", "toggle_model", "disable model"),
         Binding("s", "settings", "settings"),
         Binding("i", "inspect", "inspect"),
         Binding("c", "chat", "chat"),
@@ -1126,6 +1128,10 @@ class LlmodemApp(App):
         widths = self._target_widths("#models-table", rows)
         rows = _right_justify(rows, widths)
         for m, cells in zip(ids, rows):
+            if self.reg.model_disabled(m):
+                # Same gray the ACCESS window uses for a finished request:
+                # the row stays, and every cell is dimmer than an active model.
+                cells = [Text(_cell_text(c).plain, style="dim") for c in cells]
             tbl.add_row(*cells, key=m)
         self._align_headers(tbl, "#models-table", widths)
         # preserve the cursor across the refresh, else it would snap back to
@@ -1293,6 +1299,23 @@ class LlmodemApp(App):
         self._update_subtitle()
         self._refresh_all()
         self.notify(f"default model set to {m}")
+
+    def action_toggle_model(self) -> None:
+        """Enable or disable the highlighted model. MODELS window only.
+
+        The model stays in the list and in config. The same key turns it
+        back on. Elsewhere `d` is an ordinary keystroke.
+        """
+        if not self._models_focused():
+            return
+        m = self._cursor_key(self.query_one("#models-table", DataTable))
+        if not m:
+            self.notify("select a model first", severity="warning")
+            return
+        enabled = self.reg.model_disabled(m)
+        self.backend.set_model_enabled(m, enabled)
+        self._refresh_all()
+        self.notify(f"{m} {'enabled' if enabled else 'disabled'}")
 
     def action_settings(self) -> None:
         def done(res: Optional[dict]) -> None:
