@@ -525,6 +525,85 @@ def test_inspect_opens_detail_modal(tmp_path):
     _run(go())
 
 
+def test_access_window_newest_first_clipped_and_half_width(tmp_path):
+    """STATS / ACCESS lists the newest request first, shows Berlin day/month
+    and hour/minute, clips requested and served to about 20 characters, and
+    takes half the window width."""
+    from datetime import datetime, timezone
+
+    from llmodem.app import LlmodemApp
+    from llmodem.stats import AccessRecord, _MODEL_CELL_CHARS
+    from _helpers import free_port
+
+    older = datetime(2026, 12, 4, 5, 2, 45, tzinfo=timezone.utc).timestamp()
+    newer = datetime(2026, 12, 4, 6, 11, 59, tzinfo=timezone.utc).timestamp()
+    summer = datetime(2026, 7, 15, 12, 5, 30, tzinfo=timezone.utc).timestamp()
+    long_req = "unsloth/gemma-4-12b-it-GGUF"
+    long_served = "served-model-name-that-runs-past-twenty"
+    assert len(long_req) > _MODEL_CELL_CHARS
+    assert len(long_served) > _MODEL_CELL_CHARS
+
+    def plain(cell) -> str:
+        return cell.plain if hasattr(cell, "plain") else str(cell)
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            body = app.query_one("#body")
+            left = app.query_one("#left")
+            right = app.query_one("#right")
+            half = body.region.width / 2
+            assert abs(left.region.width - half) <= 1, (
+                left.region.width, body.region.width)
+            assert abs(right.region.width - half) <= 1, (
+                right.region.width, body.region.width)
+            assert abs(left.region.width - right.region.width) <= 1
+
+            app.stats.record(AccessRecord(
+                ts=older, endpoint_name="dummy", requested_model="mod-old",
+                served_model="served-old", action="chat/completions",
+                status=200, duration_ms=10, source_ip="203.0.113.7"))
+            app.stats.record(AccessRecord(
+                ts=0.0, endpoint_name="dummy", requested_model="",
+                served_model="", action="models", status=200, duration_ms=1))
+            app.stats.record(AccessRecord(
+                ts=newer, endpoint_name="dummy", requested_model=long_req,
+                served_model=long_served, action="chat/completions",
+                status=500, duration_ms=20, source_ip="198.51.100.8"))
+            app.stats.record(AccessRecord(
+                ts=summer, endpoint_name="dummy", requested_model="mod-summer",
+                served_model="mod-summer", action="chat/completions",
+                status=200, duration_ms=5, source_ip="192.0.2.1"))
+            app._refresh_access()
+            await pilot.pause(0.1)
+
+            tbl = app.query_one("#access-table")
+            cols = [plain(c.label).strip() for c in tbl.ordered_columns]
+            assert cols[:4] == ["TIME", "SOURCE", "REQUESTED", "SERVED"], cols
+            # the empty request is dropped; summer is newest, then December,
+            # then the older December row
+            assert tbl.row_count == 3, tbl.row_count
+            rows = [[plain(c) for c in tbl.get_row_at(i)] for i in range(3)]
+            assert rows[0][0] == "15 Jul 14:05", rows[0]
+            assert rows[0][1] == "192.0.2.1"
+            assert rows[0][2] == "mod-summer"
+            assert rows[1][0] == "4 Dec 07:11", rows[1]
+            assert rows[1][1] == "198.51.100.8"
+            assert rows[1][2] == long_req[:_MODEL_CELL_CHARS - 1] + "…"
+            assert rows[1][3] == long_served[:_MODEL_CELL_CHARS - 1] + "…"
+            assert len(rows[1][2]) == _MODEL_CELL_CHARS
+            assert long_req not in rows[1][2]
+            assert rows[2][0] == "4 Dec 06:02", rows[2]
+            assert rows[2][2] == "mod-old"
+            assert "mod-old" not in " ".join(rows[0])
+    _run(go())
+
+
 def test_suggest_name_includes_host_and_port():
     from llmodem.endpoints import suggest_name
     assert suggest_name("192.168.1.10:8000") == "192.168.1.10:8000"

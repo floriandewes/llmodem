@@ -794,8 +794,8 @@ class LlmodemApp(App):
     Screen { background: #171717; }
     #root { height: 1fr; }
     #body { height: 1fr; }
-    #left { width: 62%; }
-    #right { width: 38%; border-left: solid #2a2a2a; }
+    #left { width: 50%; }
+    #right { width: 50%; border-left: solid #2a2a2a; }
     #endpoints { height: 55%; border: round #3a3a3a; }
     #models { height: 45%; border: round #3a3a3a; }
     #access { height: 100%; border: round #3a3a3a; }
@@ -876,7 +876,7 @@ class LlmodemApp(App):
         self._log_shown = 0
         self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
         self._models_cols = ["model", "service", "endpoints", "default"]
-        self._access_cols = ["source", "requested", "served"]
+        self._access_cols = ["time", "source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
         # can look up the exact record for the selected row.
@@ -1142,11 +1142,16 @@ class LlmodemApp(App):
         tbl.clear()
         self._access_by_key = {}
         recent = self.stats.recent(200)
-        for idx, rec in enumerate(recent):  # oldest on top, newest at the bottom
+        # Newest request on top. The row key stays the chronological index so
+        # a selection still points at the same record after the next refresh.
+        visible: list[tuple[int, AccessRecord]] = []
+        for idx, rec in enumerate(recent):
             # Drop rows that carried no model at all ("empty requests", e.g.
             # no model requested and nothing served).
             if not rec.requested_model and not rec.served_model:
                 continue
+            visible.append((idx, rec))
+        for idx, rec in reversed(visible):
             key = str(idx)
             self._access_by_key[key] = rec
             # A request that has been answered (completed back to the client)
