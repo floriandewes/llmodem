@@ -1,0 +1,158 @@
+"""Park a model's TensorFold ranks.
+
+GLM ``patches/engine/0017-rank-park.patch`` and DeepSeek
+``zig/patches/0069-rank-park.patch`` add the same admin call. ``POST /admin/park``
+with ``reload`` false sheds the named ranks (drops that rank's weights) and
+leaves the process and the rank link up. It does not delete the model.
+
+Both recipes map ranks as ``0=spark-sgta,1=spark-s0`` and set
+``TF_PARK_NODES=spark-sgta,spark-s0``. The body is that node list plus a
+holder. The caller sends ``Authorization: Bearer $TF_PARK_TOKEN``. A peer that
+is not up is left alone. Status 409 or 503 is retried, up to 100 times, with a
+3 second pause. One attempt waits up to 1800 seconds.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Callable, Optional
+
+import httpx
+
+# Whole-model shed: every rank the two recipes list in TF_PARK_NODES.
+PARK_NODES = ("spark-sgta", "spark-s0")
+# This process's lock name. The handler releases it before it answers.
+PARK_HOLDER = "llmodem"
+PARK_ATTEMPTS = 100
+PARK_RETRY_S = 3.0
+PARK_TIMEOUT_S = 1800.0
+
+PostFn = Callable[[str, bytes, str, float], tuple[Optional[int], str]]
+SleepFn = Callable[[float], None]
+
+
+class ParkError(Exception):
+    def __init__(self, message: str, *, status: Optional[int] = None,
+                 code: str = "park_failed") -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def admin_park_url(base_url: str) -> str:
+    """Server root plus ``/admin/park``. Endpoint URLs end in ``/v1``."""
+    base = (base_url or "").rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3].rstrip("/")
+    return base + "/admin/park"
+
+
+def park_body(nodes: tuple[str, ...] = PARK_NODES,
+              holder: str = PARK_HOLDER) -> bytes:
+    """Compact JSON the rank-park scanner accepts.
+
+    It reads quoted strings from the first array and a ``"holder":"..."``
+    field. Key order matches the recipe's ``nodesBody``.
+    """
+    payload = {"nodes": list(nodes), "holder": holder}
+    return json.dumps(payload, separators=(",", ":")).encode()
+
+
+def request_headers(token: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    return headers
+
+
+def default_post(url: str, body: bytes, token: str,
+                 timeout: float) -> tuple[Optional[int], str]:
+    """One POST. ``None`` means the peer is not up (transport failure)."""
+    try:
+        with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
+            response = client.post(url, content=body, headers=request_headers(token))
+    except httpx.RequestError:
+        return None, ""
+    return response.status_code, response.text
+
+
+def _error_message(text: str) -> str:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    err = data.get("error")
+    if isinstance(err, dict) and err.get("message"):
+        return str(err["message"])
+    return ""
+
+
+def _ok_fields(text: str) -> dict:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for key in ("ok", "mask", "resident_mask", "mem_available"):
+        if key in data:
+            out[key] = data[key]
+    return out
+
+
+def park_admin(url: str, *, token: str, post: PostFn, sleep: SleepFn,
+               attempts: int = PARK_ATTEMPTS) -> dict:
+    """POST ``/admin/park`` the way ``postPeer`` does in both patches."""
+    body = park_body()
+    last_status: Optional[int] = None
+    last_text = ""
+    for attempt in range(1, attempts + 1):
+        status, text = post(url, body, token, PARK_TIMEOUT_S)
+        if status is None:
+            raise ParkError(f"{url} is not up", code="not_up")
+        if status == 200:
+            return {"status": status, **_ok_fields(text)}
+        last_status = status
+        last_text = text
+        if status in (409, 503) and attempt < attempts:
+            sleep(PARK_RETRY_S)
+            continue
+        break
+    if last_status in (409, 503):
+        raise ParkError(f"{url} stayed busy", status=last_status,
+                        code="park_busy")
+    message = _error_message(last_text) or f"park returned {last_status}"
+    raise ParkError(message, status=last_status, code="park_failed")
+
+
+def park_model(registry, model: str, *, token: Optional[str] = None,
+               post: Optional[PostFn] = None,
+               sleep: Optional[SleepFn] = None) -> dict:
+    """Shed the ranks of every enabled endpoint that serves ``model``.
+
+    The registry is not modified: the model stays listed.
+    """
+    model = (model or "").strip()
+    if not model:
+        raise ParkError("model is required", status=400, code="invalid_model")
+    if token is None:
+        token = os.environ.get("TF_PARK_TOKEN", "")
+    if post is None:
+        post = default_post
+    if sleep is None:
+        sleep = time.sleep
+    endpoints = registry.find_endpoints_with_model(model)
+    if not endpoints:
+        raise ParkError(f"no endpoint serves {model}", status=404,
+                        code="not_found")
+    parked = []
+    for ep in endpoints:
+        url = admin_park_url(ep.base_url)
+        detail = park_admin(url, token=token, post=post, sleep=sleep)
+        parked.append({"endpoint": ep.name, "url": url, **detail})
+    return {"model": model, "parked": parked}

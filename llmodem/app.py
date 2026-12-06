@@ -7,6 +7,7 @@ and a stats/access panel.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -442,6 +443,7 @@ _HELP_ROWS: "list[tuple[str, str]]" = [
     ("space", "Enable / disable selected endpoint"),
     ("x", "Delete selected endpoint"),
     ("m", "Set the highlighted model as default"),
+    ("p", "Park the selected model (MODELS window)"),
     ("s", "Settings"),
     ("i", "Inspect the selected record in the ACCESS window"),
     ("c", "Open chat window"),
@@ -844,6 +846,7 @@ class LlmodemApp(App):
         Binding("space", "toggle", "enable/disable"),
         Binding("x", "del", "delete"),
         Binding("m", "default_model", "default model"),
+        Binding("p", "park", "park model"),
         Binding("s", "settings", "settings"),
         Binding("i", "inspect", "inspect"),
         Binding("c", "chat", "chat"),
@@ -1289,6 +1292,32 @@ class LlmodemApp(App):
         self._update_subtitle()
         self._refresh_all()
         self.notify(f"default model set to {m}")
+
+    def action_park(self) -> None:
+        """Park the highlighted model by shedding its TensorFold ranks.
+
+        Only the MODELS window, the same early-return gate model moves use:
+        elsewhere ``p`` is ignored. The model stays in the list.
+        """
+        if not self._models_focused():
+            return
+        model = self._cursor_key(self.query_one("#models-table", DataTable))
+        if not model:
+            self.notify("select a model first", severity="warning")
+            return
+
+        async def _park() -> None:
+            try:
+                await asyncio.to_thread(self.backend.park_model, model)
+            except Exception as e:  # noqa: BLE001
+                log.exception("park failed for %s", model)
+                self.notify(f"park failed: {e}", severity="error")
+                return
+            self._refresh_all()
+            self.notify(f"parked {model}")
+
+        self.notify(f"parking {model}")
+        self.run_worker(_park(), group="park", exclusive=True)
 
     def action_settings(self) -> None:
         def done(res: Optional[dict]) -> None:
