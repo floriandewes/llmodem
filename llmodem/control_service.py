@@ -18,6 +18,7 @@ from .endpoints import (ENDPOINT_SERVICES, MIN_PROXY_SOCK_READ_S,
                         MIN_PROXY_TOTAL_S, UNAVAILABLE_MODEL_POLICIES,
                         Registry, normalize_url, suggest_name)
 from .logbuf import LogBuffer
+from .park import ParkError, park_model as run_park
 from .proxy import Proxy
 from .stats import Stats
 
@@ -159,6 +160,14 @@ class ControlService:
         self.registry.default_model = model
         self.registry.save()
         return {"default_model": model}
+
+    def park_model(self, model: str) -> dict:
+        """Shed the model's ranks. The model stays in the registry."""
+        try:
+            return run_park(self.registry, model)
+        except ParkError as e:
+            raise ControlError(str(e), status=e.status or 502,
+                               code=e.code) from e
 
     def set_model_enabled(self, model: str, enabled: bool) -> dict:
         model = (model or "").strip()

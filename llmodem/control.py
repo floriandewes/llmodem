@@ -137,6 +137,13 @@ class ControlClient:
         return self._request("POST", "/default-model",
                              json_body={"model": model})
 
+    def park_model(self, model: str) -> dict:
+        # One shed uses the recipe's 1800s timeout. A busy lock (409/503)
+        # returns immediately and is retried 100 times with a 3s pause.
+        return self._request(
+            "POST", "/models/park", json_body={"model": model},
+            timeout=1800 + 100 * 3)
+
     def set_model_enabled(self, model: str, enabled: bool) -> dict:
         return self._request("POST", "/models/enabled",
                              json_body={"model": model, "enabled": enabled})
