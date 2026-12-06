@@ -15,6 +15,7 @@ from typing import Any, Optional
 from .checker import Checker
 from .control import ControlClient
 from .endpoints import (MIN_PROXY_SOCK_READ_S, MIN_PROXY_TOTAL_S, Registry)
+from .park import park_model as run_park
 from .proxy import Proxy
 from .stats import AccessRecord, Stats
 
@@ -114,6 +115,11 @@ class LocalBackend:
     def set_default_model(self, model: str) -> None:
         self.reg.default_model = model
         self.reg.save()
+
+    def park_model(self, model: str) -> dict:
+        # Sheds ranks on the endpoints that serve this model. Does not
+        # remove the model or the endpoint.
+        return run_park(self.reg, model)
 
     def set_model_enabled(self, model: str, enabled: bool) -> None:
         self.reg.set_model_enabled(model, enabled)
@@ -218,6 +224,11 @@ class DaemonBackend:
     def set_default_model(self, model: str) -> None:
         self.client.set_default_model(model)
         self.refresh()
+
+    def park_model(self, model: str) -> dict:
+        result = self.client.park_model(model)
+        self.refresh()
+        return result
 
     def set_model_enabled(self, model: str, enabled: bool) -> None:
         self.client.set_model_enabled(model, enabled)

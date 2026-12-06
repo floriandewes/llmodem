@@ -1308,3 +1308,53 @@ def test_add_modal_service_select_saves(tmp_path):
             assert Registry(path=Path(tmp_path) / "config.json").get(ep.id).service == "audio"
             print("endpoint service declaration saved")
     _run(go())
+
+
+def test_p_parks_only_in_models_window_and_keeps_the_model(tmp_path, monkeypatch):
+    """`p` sheds the selected model only while MODELS is focused, and does not
+    delete it."""
+    from llmodem.app import LlmodemApp, _HELP_ROWS
+
+    seen: list[str] = []
+
+    def fake(registry, model, **_kwargs):
+        seen.append(model)
+        assert registry.find_endpoints_with_model(model)
+        return {"model": model, "parked": []}
+
+    monkeypatch.setattr("llmodem.backend.run_park", fake)
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        ep = reg.add("glm", "http://10.10.1.101:8888/v1")
+        ep.online = True
+        ep.models = ["model-a", "model-b"]
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            assert app.focused is app.query_one("#endpoints-table")
+            await pilot.press("p")
+            await pilot.pause(0.3)
+            assert seen == [], "p must not park while ENDPOINTS is focused"
+            assert ep.models == ["model-a", "model-b"]
+
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#models-table")
+            await pilot.press("p")
+            await pilot.pause(0.4)
+            assert seen == ["model-a"], seen
+            assert ep.models == ["model-a", "model-b"]
+            assert reg.get(ep.id) is ep
+            keys = [str(getattr(row.key, "value", ""))
+                    for row in app.query_one("#models-table").ordered_rows]
+            assert "model-a" in keys and "model-b" in keys
+
+            await pilot.press("h")
+            await pilot.pause(0.2)
+            body = app.screen.query_one(".help-body").render().plain
+            assert ("p", "Park the selected model (MODELS window)") in _HELP_ROWS
+            assert "p" in body and "Park the selected model (MODELS window)" in body
+    _run(go())
