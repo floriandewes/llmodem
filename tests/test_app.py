@@ -278,6 +278,93 @@ def test_plus_minus_moves_model_in_models_window(tmp_path):
     _run(go())
 
 
+def test_d_disables_model_only_in_models_window(tmp_path):
+    """`d` grays out the highlighted model without deleting it, and only there.
+
+    The same key turns it back on. Endpoints and access ignore `d`. The model
+    stays in the list, in model order, and as the default.
+    """
+    from llmodem.app import LlmodemApp
+    from _helpers import free_port
+
+    cols = ("model", "service", "endpoints", "default")
+
+    def cell_styles(tbl, model: str) -> list[str]:
+        return [str(tbl.get_cell(model, col).style) for col in cols]
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        ep = reg.add("mockup", "http://127.0.0.1:1/v1")
+        ep.online = False
+        ep.models = ["model-a", "model-b"]
+        reg.default_model = "model-a"
+        reg.model_order = ["model-a", "model-b"]
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            # ENDPOINTS is focused at startup. `d` must not toggle a model.
+            assert app.focused is app.query_one("#endpoints-table"), app.focused
+            await pilot.press("d")
+            await pilot.pause(0.2)
+            assert reg.disabled_models == []
+            assert ep.models == ["model-a", "model-b"]
+
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#models-table"), app.focused
+            await pilot.press("up")
+            await pilot.pause(0.05)
+            await pilot.press("d")
+            await pilot.pause(0.2)
+
+            tbl = app.query_one("#models-table")
+            assert app._table_row_keys(tbl) == ["model-a", "model-b"]
+            assert cell_styles(tbl, "model-a") == ["dim", "dim", "dim", "dim"]
+            assert cell_styles(tbl, "model-b")[0] != "dim"
+            assert tbl.get_cell("model-a", "model").plain == "model-a"
+            assert "★" in tbl.get_cell("model-a", "default").plain
+            assert reg.disabled_models == ["model-a"]
+            assert reg.default_model == "model-a"
+            assert reg.model_order == ["model-a", "model-b"]
+            assert ep.models == ["model-a", "model-b"]
+            loaded = Registry(path=reg._path)
+            assert loaded.disabled_models == ["model-a"]
+            assert loaded.default_model == "model-a"
+            assert loaded.model_order == ["model-a", "model-b"]
+            assert loaded.endpoints[0].name == "mockup"
+
+            # ACCESS window: `d` must not re-enable the model.
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#access-table"), app.focused
+            await pilot.press("d")
+            await pilot.pause(0.2)
+            assert reg.disabled_models == ["model-a"]
+
+            await pilot.press("shift+tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#models-table"), app.focused
+            await pilot.press("d")
+            await pilot.pause(0.2)
+            assert reg.disabled_models == []
+            assert reg.default_model == "model-a"
+            assert reg.model_order == ["model-a", "model-b"]
+            assert ep.models == ["model-a", "model-b"]
+            assert app._table_row_keys(tbl) == ["model-a", "model-b"]
+            assert cell_styles(tbl, "model-a")[0] != "dim"
+            assert "★" in tbl.get_cell("model-a", "default").plain
+
+            await pilot.press("h")
+            await pilot.pause(0.2)
+            body = app.screen.query_one(".help-body").render().plain
+            assert "Enable / disable the highlighted model in the MODELS window" in body
+            await pilot.press("escape")
+            await pilot.pause(0.1)
+    _run(go())
+
+
 def test_footer_general_legend_lists_navigation_first(tmp_path):
     """The on-screen general legend (footer) leads with Tab and the cursor
     keys, and still lists the bound commands after them."""
@@ -601,6 +688,89 @@ def test_access_window_newest_first_clipped_and_half_width(tmp_path):
             assert rows[2][0] == "4 Dec 06:02", rows[2]
             assert rows[2][2] == "mod-old"
             assert "mod-old" not in " ".join(rows[0])
+    _run(go())
+
+
+def test_access_window_live_row_updates_in_place_then_grays(tmp_path):
+    """A request is bright white while it runs, and the same row turns gray
+    when it completes. A model change rewrites that row; it does not add one.
+    """
+    from llmodem.app import LlmodemApp
+    from llmodem.stats import AccessRecord
+    from _helpers import free_port
+
+    def plain(cell) -> str:
+        return cell.plain if hasattr(cell, "plain") else str(cell)
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        reg.add("dummy", "http://127.0.0.1:1/v1")
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            # No model yet: an in-flight request is still listed.
+            app.stats.begin(AccessRecord(
+                ts=1_700_000_000, endpoint_name="", requested_model="",
+                served_model="", action="chat/completions", status=0,
+                duration_ms=0, source_ip="203.0.113.9", id="blank"))
+            app._refresh_access()
+            await pilot.pause(0.05)
+            tbl = app.query_one("#access-table")
+            assert app._table_row_keys(tbl) == ["blank"]
+            assert str(tbl.get_row_at(0)[0].style) == "bold bright_white"
+
+            app.stats.finish("blank", status=200)
+            app._refresh_access()
+            # A finished row that never named a model stays hidden.
+            assert tbl.row_count == 0, tbl.row_count
+
+            app.stats.begin(AccessRecord(
+                ts=1_700_000_060, endpoint_name="dummy",
+                requested_model="mod-live", served_model="mod-live",
+                action="chat/completions", status=0, duration_ms=0,
+                source_ip="203.0.113.7", id="live-1"))
+            app._refresh_access()
+            await pilot.pause(0.05)
+            assert app._table_row_keys(tbl) == ["live-1"]
+            assert tbl.row_count == 1
+            assert [plain(c) for c in tbl.get_row_at(0)][2] == "mod-live"
+            for cell in tbl.get_row_at(0):
+                assert str(cell.style) == "bold bright_white", cell.style
+
+            # Same request, different served model: one row, still bright.
+            app.stats.update("live-1", served_model="mod-fallback")
+            app._refresh_access()
+            await pilot.pause(0.05)
+            assert app._table_row_keys(tbl) == ["live-1"]
+            assert tbl.row_count == 1
+            assert plain(tbl.get_row_at(0)[3]) == "mod-fallback"
+            assert str(tbl.get_row_at(0)[0].style) == "bold bright_white"
+
+            app.stats.finish("live-1", status=200, served_model="mod-fallback")
+            app._refresh_access()
+            await pilot.pause(0.05)
+            assert app._table_row_keys(tbl) == ["live-1"]
+            assert tbl.row_count == 1
+            assert plain(tbl.get_row_at(0)[3]) == "mod-fallback"
+            for cell in tbl.get_row_at(0):
+                assert str(cell.style) == "dim", cell.style
+
+            # A finished error is gray too: brightness means "still running".
+            app.stats.begin(AccessRecord(
+                ts=1_700_000_120, endpoint_name="dummy",
+                requested_model="mod-err", served_model="mod-err",
+                action="chat/completions", status=0, duration_ms=0,
+                source_ip="198.51.100.8", id="err-1"))
+            app.stats.finish("err-1", status=500)
+            app._refresh_access()
+            await pilot.pause(0.05)
+            assert app._table_row_keys(tbl) == ["err-1", "live-1"]
+            err = tbl.get_row_at(0)
+            assert plain(err[2]) == "mod-err"
+            for cell in err:
+                assert str(cell.style) == "dim", cell.style
     _run(go())
 
 

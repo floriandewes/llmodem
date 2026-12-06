@@ -17,7 +17,7 @@ from aiohttp import web
 from _helpers import make_upstream, serve, free_port
 
 from llmodem.endpoints import Registry, detect_capabilities, SERVICE_CAPABILITIES
-from llmodem.stats import Stats
+from llmodem.stats import AccessRecord, Stats
 from llmodem.proxy import Proxy, form_field, replace_form_field
 
 
@@ -304,6 +304,47 @@ def test_fallback_model_order_dedup_and_online_only(tmp_path):
     assert reg.fallback_model_order() == ["m2", "m1"], reg.fallback_model_order()
 
 
+def test_disabled_model_stays_listed_and_is_not_served(tmp_path):
+    """Disabling a model hides it from routing without deleting its config."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "gold": {"models": ["model-a", "model-b"]},
+        }, default_model="model-a",
+           unavailable_model_policy="error") as (c, base, reg, regs):
+            reg.model_order = ["model-a", "model-b"]
+            ep = reg.get_by_name("gold")
+            assert ep is not None
+            reg.set_model_enabled("model-a", False)
+            assert reg.ordered_models() == ["model-a", "model-b"]
+            assert ep.models == ["model-a", "model-b"]
+            assert reg.default_model == "model-a"
+            assert reg.model_order == ["model-a", "model-b"]
+            assert reg.fallback_model_order() == ["model-b"]
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"))
+            assert r.status_code == 404, r.text
+            ids = [d["id"] for d in (await c.get(base + "/models")).json()["data"]]
+            assert "model-a" not in ids and "default" not in ids
+            assert "model-b" in ids
+            r = await c.post(base + "/chat/completions", json=_chat("model-b"))
+            assert r.status_code == 200, r.text
+            loaded = Registry(path=reg._path)
+            assert loaded.disabled_models == ["model-a"]
+            assert loaded.default_model == "model-a"
+            assert loaded.model_order == ["model-a", "model-b"]
+            assert loaded.endpoints[0].name == "gold"
+            reg.set_model_enabled("model-a", True)
+            assert reg.disabled_models == []
+            assert reg.ordered_models() == ["model-a", "model-b"]
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"))
+            assert r.status_code == 200, r.text
+            ids = [d["id"] for d in (await c.get(base + "/models")).json()["data"]]
+            assert "model-a" in ids and "default" in ids
+            loaded = Registry(path=reg._path)
+            assert loaded.disabled_models == []
+            assert loaded.default_model == "model-a"
+    _run(go())
+
+
 def test_default_unreachable_walks_model_chain(tmp_path):
     """A request for an unreachable/default model must route to the
     highest-priority *reachable* model instead of erroring."""
@@ -531,8 +572,191 @@ def test_silent_timeout_retries_same_endpoint_before_fallback(tmp_path):
                 assert register["n"] == 2, "first timeout must replay the same endpoint"
                 assert "reply-after-retry" in r.text
                 assert "data: [DONE]" in r.text
-                records = stats.recent(10)
-                assert any(rec.status == 0 for rec in records), records
+                records = [r for r in stats.recent(10) if r.requested_model == "m-slow"]
+                # The timed-out attempt and the replay are one request: the
+                # access row is updated in place and ends completed.
+                assert len(records) == 1, records
+                assert records[0].done is True
+                assert records[0].status == 200, records
+            finally:
+                await proxy.stop()
+    _run(go())
+
+
+def test_access_row_appears_at_start_and_completes_in_place(tmp_path):
+    """The access log gains a row when the request starts, not when it ends.
+
+    Holding the upstream open must already show one in-flight row. Releasing
+    it updates that same row to completed instead of appending a second one.
+    """
+    async def go():
+        gate = asyncio.Event()
+        seen = {}
+        holder = {}
+
+        app = web.Application()
+
+        async def chat(req: web.Request) -> web.Response:
+            rows = holder["stats"].recent(10)
+            seen["during"] = [
+                (r.id, r.done, r.requested_model, r.served_model, r.status)
+                for r in rows]
+            await gate.wait()
+            return web.json_response({
+                "id": "x", "object": "chat.completion", "model": "m-live",
+                "choices": [{"index": 0, "message": {
+                    "role": "assistant", "content": "done-reply"},
+                    "finish_reason": "stop"}],
+            })
+
+        async def models(_req: web.Request) -> web.Response:
+            return web.json_response(
+                {"object": "list", "data": [{"id": "m-live", "object": "model"}]})
+
+        app.router.add_post("/v1/chat/completions", chat)
+        app.router.add_get("/v1/models", models)
+
+        async with serve(app) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "c.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            ep = reg.add("box", base + "/v1")
+            ep.online = True
+            ep.models = ["m-live"]
+            stats = Stats()
+            holder["stats"] = stats
+            proxy = Proxy(reg, stats, "127.0.0.1", reg.proxy_port)
+            await proxy.start()
+            task = None
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as c:
+                    task = asyncio.create_task(c.post(
+                        f"http://127.0.0.1:{reg.proxy_port}/v1/chat/completions",
+                        json={"model": "m-live",
+                              "messages": [{"role": "user", "content": "go"}]}))
+                    for _ in range(50):
+                        if seen.get("during"):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert seen.get("during"), "request never reached the upstream"
+                    assert len(seen["during"]) == 1, seen["during"]
+                    rid, done, requested, served, status = seen["during"][0]
+                    assert done is False
+                    assert requested == "m-live"
+                    assert served == "m-live"
+                    assert status == 0
+                    live = stats.recent(10)
+                    assert len(live) == 1 and live[0].id == rid
+                    assert live[0].done is False
+                    # The daemon snapshot must keep the in-flight flag.
+                    again = live[0].to_dict()
+                    assert again["done"] is False
+                    assert AccessRecord.from_dict(again).done is False
+                    gate.set()
+                    r = await task
+                assert r.status_code == 200, r.text
+                rows = stats.recent(10)
+                assert len(rows) == 1, rows
+                rec = rows[0]
+                assert rec.id == rid
+                assert rec.done is True
+                assert rec.status == 200
+                assert "done-reply" in rec.reply
+                assert stats.all_stats()[0].requests == 1
+            finally:
+                gate.set()
+                if task is not None and not task.done():
+                    try:
+                        await task
+                    except Exception:  # noqa: BLE001 - cleanup only
+                        pass
+                await proxy.stop()
+    _run(go())
+
+
+def test_model_change_rewrites_the_same_access_row(tmp_path):
+    """A fallback to another model updates the open row. It does not add one."""
+    async def go():
+        snaps = []
+        holder = {}
+
+        def snapshot(tag: str) -> None:
+            rows = holder["stats"].recent(10)
+            snaps.append((tag, [
+                (r.id, r.done, r.requested_model, r.served_model) for r in rows]))
+
+        def chat_app(tag: str, *, fail: bool) -> web.Application:
+            app = web.Application()
+
+            async def chat(req: web.Request) -> web.Response:
+                snapshot(tag)
+                if fail:
+                    return web.json_response(
+                        {"error": {"message": "upstream exploded"}}, status=500)
+                return web.json_response({
+                    "id": "x", "object": "chat.completion", "model": "model-b",
+                    "choices": [{"index": 0, "message": {
+                        "role": "assistant", "content": "reply-fallback"},
+                        "finish_reason": "stop"}],
+                })
+
+            async def models(_req: web.Request) -> web.Response:
+                mid = "model-a" if fail else "model-b"
+                return web.json_response(
+                    {"object": "list", "data": [{"id": mid, "object": "model"}]})
+
+            app.router.add_post("/v1/chat/completions", chat)
+            app.router.add_get("/v1/models", models)
+            return app
+
+        gold = serve(chat_app("gold", fail=True))
+        good = serve(chat_app("good", fail=False))
+        async with gold as (gold_base, _g), good as (good_base, _b):
+            reg = Registry(path=Path(tmp_path) / "c.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            reg.unavailable_model_policy = "fallback"
+            reg.default_model = "model-b"
+            ep_a = reg.add("gold", gold_base + "/v1")
+            ep_a.online = True
+            ep_a.models = ["model-a"]
+            ep_b = reg.add("good", good_base + "/v1")
+            ep_b.online = True
+            ep_b.models = ["model-b"]
+            stats = Stats()
+            holder["stats"] = stats
+            proxy = Proxy(reg, stats, "127.0.0.1", reg.proxy_port)
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as c:
+                    r = await c.post(
+                        f"http://127.0.0.1:{reg.proxy_port}/v1/chat/completions",
+                        json={"model": "model-a",
+                              "messages": [{"role": "user", "content": "go"}]})
+                assert r.status_code == 200, r.text
+                assert "reply-fallback" in r.text
+                assert [s[0] for s in snaps] == ["gold", "good"], snaps
+                gold_rows = snaps[0][1]
+                good_rows = snaps[1][1]
+                assert len(gold_rows) == 1, gold_rows
+                assert gold_rows[0][1] is False
+                assert gold_rows[0][2] == "model-a"
+                assert gold_rows[0][3] == "model-a"
+                assert len(good_rows) == 1, good_rows
+                assert good_rows[0][0] == gold_rows[0][0]
+                assert good_rows[0][1] is False
+                assert good_rows[0][2] == "model-a"
+                assert good_rows[0][3] == "model-b", good_rows
+                rows = stats.recent(10)
+                assert len(rows) == 1, rows
+                rec = rows[0]
+                assert rec.id == gold_rows[0][0]
+                assert rec.done is True
+                assert rec.status == 200
+                assert rec.requested_model == "model-a"
+                assert rec.served_model == "model-b"
+                assert stats.all_stats()
+                assert sum(s.requests for s in stats.all_stats()) == 1
             finally:
                 await proxy.stop()
     _run(go())

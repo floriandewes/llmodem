@@ -144,6 +144,10 @@ class ControlClient:
             "POST", "/models/park", json_body={"model": model},
             timeout=1800 + 100 * 3)
 
+    def set_model_enabled(self, model: str, enabled: bool) -> dict:
+        return self._request("POST", "/models/enabled",
+                             json_body={"model": model, "enabled": enabled})
+
     def update_settings(self, values: dict) -> dict:
         return self._request("PATCH", "/settings", json_body=values)
 

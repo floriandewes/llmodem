@@ -555,6 +555,21 @@ tbody tr:hover td {
   background: var(--hover);
 }
 
+/* Live access rows stay full ink; a finished request fades to gray. */
+tr.access-active td {
+  color: var(--text);
+  font-weight: 650;
+}
+
+tr.access-done td {
+  color: var(--faint);
+}
+
+.badge.access-active-badge {
+  color: var(--text);
+  font-weight: 650;
+}
+
 .empty-row td {
   padding: 36px 16px;
   text-align: center;
