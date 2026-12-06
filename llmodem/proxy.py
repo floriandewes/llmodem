@@ -48,6 +48,8 @@ _FORWARD = {"ok", "fallback"}
 # next candidate without a same-host retry.
 _MAX_ATTEMPTS = 3
 _SAME_ENDPOINT_RETRIES = 1
+# A parked or loading Spark answers 503. Stay on the requested model.
+_PARK_WAIT_S = 600.0
 
 # Actions whose streaming responses are SSE chat/completion chunks. For these
 # we commit a liveness preamble immediately, before the upstream has even sent
@@ -96,6 +98,24 @@ class _UpstreamFailed(Exception):
     eligible online endpoint before applying `unavailable_model_policy`. A 4xx
     upstream response is *not* a failure — it is relayed to the client verbatim.
     """
+
+
+class _UpstreamBusy(_UpstreamFailed):
+    """The Spark serving this model is parked, loading, or holds the park lock.
+
+    The requested model is not replaced. The handler waits and retries the
+    same endpoint until it answers or the park wait expires.
+    """
+
+    def __init__(self, retry_after: float = 5.0):
+        super().__init__()
+        self.retry_after = retry_after
+
+
+def _spark_park_endpoint(ep) -> bool:
+    """True for the TensorFold ranks. Other upstreams keep normal failover."""
+    url = getattr(ep, "base_url", "") or ""
+    return ":8888" in url or ":8890" in url
 
 
 class _UpstreamSilentTimeout(_UpstreamFailed):
@@ -500,14 +520,18 @@ class Proxy:
                     self._audio_sem = asyncio.Semaphore(
                         max(1, int(self.registry.max_concurrent_audio)))
                 async with self._audio_sem:
-                    return await self._run(decision, request, action,
+                    return await self._gated_spark(
+                        decision, started, request, action, requested_model, access,
+                        lambda: self._run(decision, request, action,
                                            requested_model, payload, is_form,
                                            stream, body_bytes, source_ip=source_ip,
-                                           access=access, started=started)
-            return await self._run(decision, request, action, requested_model,
+                                           access=access, started=started))
+            return await self._gated_spark(
+                decision, started, request, action, requested_model, access,
+                lambda: self._run(decision, request, action, requested_model,
                                    payload, is_form, stream, body_bytes,
                                    source_ip=source_ip, access=access,
-                                   started=started)
+                                   started=started))
         finally:
             # Any path that returned without a terminal record (a crash, a
             # client disconnect) still closes the same row instead of leaving
@@ -640,6 +664,25 @@ class Proxy:
                             cand.name, self.registry.proxy_sock_read_s)
                         continue
                     break
+                except _UpstreamBusy as busy:
+                    waited = (time.time() - started) if started else 0.0
+                    if (relay is not None and relay.content_sent) or waited >= _PARK_WAIT_S:
+                        return await self._park_still_busy(
+                            request, requested_model, serve_model, action,
+                            access, started, relay)
+                    delay = min(15.0, max(1.0, float(busy.retry_after)))
+                    if waited + delay > _PARK_WAIT_S:
+                        delay = max(0.0, _PARK_WAIT_S - waited)
+                    log.info(
+                        "park wait: %s still busy for %s; retrying the same "
+                        "model in %.0fs (%.0fs/%.0fs)",
+                        cand.name, serve_model, delay, waited, _PARK_WAIT_S)
+                    self._sync_access(
+                        access, served=serve_model, endpoint=cand.name,
+                        note="waiting; model is loading or parked (%ds)" % int(waited))
+                    await asyncio.sleep(delay)
+                    attempts -= 1
+                    continue
                 except _UpstreamFailed:
                     break
 
@@ -870,6 +913,59 @@ class Proxy:
             "code": "upstream_error",
         }}
 
+    async def _gated_spark(self, decision, started, request, action,
+                           requested_model, access, runner):
+        """One Spark chat at a time so two models do not park each other.
+
+        The waiter holds this HTTP call. It is not sent upstream, and it is
+        not given the other model, until the call already on a Spark returns.
+        """
+        ep = decision.endpoint
+        if ep is None or not _spark_park_endpoint(ep):
+            return await runner()
+        if getattr(self, "_spark_gate", None) is None:
+            self._spark_gate = asyncio.Lock()
+        waited = (time.time() - started) if started else 0.0
+        remain = _PARK_WAIT_S - waited
+        if remain <= 0:
+            return await self._park_still_busy(
+                request, requested_model, decision.serve_model or "",
+                action, access, started, None)
+        self._sync_access(
+            access, served=decision.serve_model or requested_model or "",
+            endpoint=ep.name,
+            note="waiting for the Spark park lock (%ds)" % int(waited))
+        try:
+            await asyncio.wait_for(self._spark_gate.acquire(), timeout=remain)
+        except asyncio.TimeoutError:
+            return await self._park_still_busy(
+                request, requested_model, decision.serve_model or "",
+                action, access, started, None)
+        try:
+            return await runner()
+        finally:
+            self._spark_gate.release()
+
+    async def _park_still_busy(self, request, requested_model, serve_model,
+                                action, access, started, relay):
+        """The park wait ran out. Say retry, and do not switch model."""
+        label = serve_model or requested_model or "the requested model"
+        fail_note = "park wait expired; not falling back"
+        message = "llmodem: %s is loading or parked; retry the same model" % label
+        elapsed = (time.time() - started) if started else 0.0
+        self._record(requested_model, serve_model or "", action, "(llmodem)",
+                     503, elapsed, fail_note, source_ip=self._source_ip(request),
+                     access=access, final=True)
+        body = {"error": {"message": message, "type": "proxy_error",
+                          "code": "park_busy"}}
+        if relay is not None:
+            await self._ensure_relay_prepared(
+                request, relay, serve_model or "", fail_note,
+                requested_model, action)
+            await self._finish_relay(relay, serve_model or "", False, error=body)
+            return relay.resp
+        return web.json_response(body, status=503, headers={"Retry-After": "5"})
+
     async def _forward(self, request: web.Request, ep: Endpoint, action: str,
                        serve_model: str, requested_model: Optional[str],
                        body_bytes: bytes, note: str,
@@ -912,6 +1008,15 @@ class Proxy:
                                  status, _elapsed(), note,
                                  prompt=prompt, source_ip=source_ip,
                                  access=access, final=False)
+                    if status == 503 and _spark_park_endpoint(ep):
+                        retry_after = 5.0
+                        ra = up.headers.get("Retry-After", "")
+                        try:
+                            if str(ra).strip():
+                                retry_after = float(ra)
+                        except (TypeError, ValueError):
+                            retry_after = 5.0
+                        raise _UpstreamBusy(retry_after)
                     raise _UpstreamFailed()
                 if status != 200:
                     raw = (await up.read()).decode("utf-8", "replace")
