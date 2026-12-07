@@ -14,7 +14,7 @@ If a web token is required, the first screen asks for it. That token is only for
 
 - **Overview** — the proxy address, with a button to copy it, plus how many endpoints are up, how many models were found, and the latest requests.
 - **Endpoints** — the servers llmodem can route to.
-- **Models** — what those servers advertise, which model is the default, and the fallback order.
+- **Models** — what those servers advertise, and which model is the default.
 - **Access** — requests the proxy has handled. Open a row to read the prompt, the reply, latency, token counts, and how it was routed.
 - **Logs** — the service log as it arrives. Clearing the view only clears the page.
 - **Chat** — a short chat that goes through the proxy, so it is routed and recorded like any other client. Pick the model in the header.
@@ -40,16 +40,16 @@ A server needs to expose `/v1/models`. That is how llmodem discovers models and 
 
 Models appear here once an endpoint is online. Each row is labelled with its service: chat, audio, embedding, image, or chat with vision.
 
-**Set default** chooses the model clients get when they ask for `default`, and the first model used when fallback is on.
+**Set default** chooses the model clients get when they ask for `default`, and the only model used when fallback is on. **Clear default** leaves no default: a request is then served only by the model the client asked for.
 
-**Up** and **Down** set the order fallback walks after the default.
+**Up** and **Down** change the order of the list.
 
 ## Settings
 
 **Routing.** Used when no online endpoint serves the requested model.
 
 - **Return 404** — the client gets `model_not_found`.
-- **Fall back** — serve the default model, then the next reachable model in your order.
+- **Fall back** — serve the default model. If none is set, or the default cannot serve the request, nothing else is substituted.
 
 **Proxy security.** Off, anything that can reach port 8000 can call `/v1`. On, clients send the token as `Authorization: Bearer <token>` or `X-Api-Key`. `/health` stays open either way. Turning the switch off keeps the saved token.
 

@@ -904,7 +904,7 @@ class Registry:
         return out
 
     def ordered_models(self) -> list[str]:
-        """Discovered models in user order for display and fallback.
+        """Discovered models in user order for display.
 
         Explicit user model order comes first; any model not yet in the order
         (newly discovered) is appended in sorted order so it never disappears
@@ -921,35 +921,17 @@ class Registry:
                     result.append(m)
             return result
 
-    def model_fallback_chain(self) -> list[str]:
-        """Reachable models in user fallback order.
-
-        Fallback follows the **user's model order** (`ordered_models`), filtered
-        to models that an online endpoint currently serves — a down box can't
-        carry traffic. Deliberately NOT endpoint priority: model preference is
-        owned by the MODELS window order you set (`+`/`-`), not host order.
-        """
-        chain: list[str] = []
-        with self._lock:
-            for m in self.ordered_models():
-                if self.find_online_endpoints_with_model(m):
-                    chain.append(m)
-        return chain
-
     def fallback_model_order(self) -> list[str]:
-        """Ordered model candidates for fallback: default model first, then the
-        remaining reachable models in user model order (deduped against default).
+        """The only fallback candidate: the default model, or nothing.
 
-        The default model is deliberately the first preference even though the
-        chain reflects user order — "fall back to the default model; if it is
-        *not* reachable, then the other models."
+        A missing requested model may be served by the configured default when
+        that default is enabled and an online endpoint currently has it. There
+        is no chain of other models. An unset, disabled, or offline default
+        means nothing is substituted.
         """
-        chain = self.model_fallback_chain()
         default = self.default_model
-        # A disabled default is kept as the configured default, but it is not
-        # a fallback candidate until it is enabled again.
         if not default or self.model_disabled(default):
-            default = None
-        if default and default in chain:
-            chain.remove(default)
-        return ([default] if default else []) + chain
+            return []
+        if self.find_online_endpoints_with_model(default):
+            return [default]
+        return []
