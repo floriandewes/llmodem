@@ -133,9 +133,11 @@ class ControlClient:
         return self._request("POST", "/models/move",
                              json_body={"model": model, "delta": delta})
 
-    def set_default_model(self, model: str) -> dict:
+    def set_default_model(self, model: Optional[str]) -> dict:
+        # None clears the default. The key is always sent so a missing body
+        # cannot be mistaken for a clear.
         return self._request("POST", "/default-model",
-                             json_body={"model": model})
+                             json_body={"model": (model or "").strip() or None})
 
     def park_model(self, model: str) -> dict:
         # One shed uses the recipe's 1800s timeout. A busy lock (409/503)

@@ -405,6 +405,17 @@ def test_management_toggle_model_keeps_config(tmp_path):
                 assert again["disabled_models"] == []
                 assert again["default_model"] == "model-a"
                 assert again["model_order"] == ["model-a", "model-b"]
+                r = await c.post("/default-model", json={"model": None})
+                assert r.status_code == 200, r.text
+                assert r.json()["default_model"] is None
+                cleared = (await c.get("/state")).json()["registry"]
+                assert cleared["default_model"] is None
+                assert cleared["model_order"] == ["model-a", "model-b"]
+                r = await c.post("/default-model", json={})
+                assert r.status_code == 400
+                r = await c.post("/default-model", json={"model": "model-b"})
+                assert r.status_code == 200
+                assert r.json()["default_model"] == "model-b"
         finally:
             await server.stop()
 

@@ -66,6 +66,12 @@ def test_web_static_assets_and_security_headers(tmp_path):
                 assert "text/html" in r.headers["content-type"]
                 assert "llmodem" in r.text
                 assert "/static/styles.css" in r.text
+                assert "not sent to a different model" in r.text
+                assert "next reachable model" not in r.text
+                js = await c.get("/static/app.js")
+                assert js.status_code == 200
+                assert "Clear default" in js.text
+                assert "next model in order" not in js.text
                 assert "pico.min.css" not in r.text
                 assert "Content-Security-Policy" in r.headers
                 assert r.headers["X-Content-Type-Options"] == "nosniff"
@@ -121,6 +127,18 @@ def test_web_login_csrf_and_crud(tmp_path):
                 ep = r.json()
                 assert ep["name"] == "mockup"
 
+                r = await c.post("/ui/api/default-model", headers={
+                    "X-CSRF-Token": csrf}, json={"model": "model-alpha"})
+                assert r.status_code == 200
+                assert r.json()["default_model"] == "model-alpha"
+                r = await c.post("/ui/api/default-model", headers={
+                    "X-CSRF-Token": csrf}, json={"model": None})
+                assert r.status_code == 200, r.text
+                assert r.json()["default_model"] is None
+                assert (await c.get("/ui/api/state")).json()["registry"]["default_model"] is None
+                r = await c.post("/ui/api/default-model", headers={
+                    "X-CSRF-Token": csrf}, json={})
+                assert r.status_code == 400
                 r = await c.post("/ui/api/default-model", headers={
                     "X-CSRF-Token": csrf}, json={"model": "model-alpha"})
                 assert r.status_code == 200

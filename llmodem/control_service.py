@@ -152,14 +152,21 @@ class ControlService:
             "ordered_models": self.registry.ordered_models(),
         }
 
-    def set_default_model(self, model: str) -> dict:
-        model = (model or "").strip()
-        if not model:
-            raise ControlError("model is required", status=400,
-                               code="invalid_model")
-        self.registry.default_model = model
+    def set_default_model(self, model: object) -> dict:
+        """Set the default model. None or a blank string clears it.
+
+        A non-string is rejected. Callers that omit the field entirely should
+        raise before calling this, so a missing key is not a clear.
+        """
+        if model is None:
+            cleaned = None
+        elif isinstance(model, str):
+            cleaned = model.strip() or None
+        else:
+            raise ValueError("model must be a string or null")
+        self.registry.default_model = cleaned
         self.registry.save()
-        return {"default_model": model}
+        return {"default_model": cleaned}
 
     def park_model(self, model: str) -> dict:
         """Shed the model's ranks. The model stays in the registry."""
