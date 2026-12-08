@@ -452,6 +452,7 @@ _HELP_ROWS: "list[tuple[str, str]]" = [
     ("r", "Check all endpoints now (probe)"),
     ("l", "Collapse / expand the debug log"),
     ("q", "Close the TUI (asks for confirmation)"),
+    (",", "Quit the TUI and stop the background process (asks for confirmation)"),
     ("Ctrl+P", "Command palette (switch screens / run commands)"),
     ("Enter", "Edit selected endpoint (ENDPOINTS window)"),
     ("y", "Confirm in validation popups"),
@@ -460,26 +461,32 @@ _HELP_ROWS: "list[tuple[str, str]]" = [
 
 
 def _help_rows(remote: bool) -> "list[tuple[str, str]]":
-    """Return the key reference with a mode-aware `q` description.
+    """Return the key reference with mode-aware quit descriptions.
 
-    In daemon mode closing the TUI is not the same as stopping llmodem; the
-    embedded mode is the historical single-process mode where it is.
+    In daemon mode `q` only closes the TUI. `,` quits the TUI and stops the
+    daemon. Embedded mode is the historical single-process mode, where
+    leaving the TUI stops the in-process proxy either way.
     """
     rows = list(_HELP_ROWS)
     if remote:
-        quit_desc = "Close this terminal UI only (daemon keeps running)"
+        overrides = {
+            "q": "Close this terminal UI only (daemon keeps running)",
+            ",": "Quit this terminal UI and stop the daemon",
+        }
     else:
-        quit_desc = "Quit llmodem (embedded proxy stops too)"
-    return [(k, quit_desc if k == "q" else d) for k, d in rows]
+        overrides = {
+            "q": "Quit llmodem (embedded proxy stops too)",
+        }
+    return [(k, overrides.get(k, d)) for k, d in rows]
 
 
 class HelpModal(ModalScreen[None]):
     """Keyboard-only help: every function key with a one-line description.
 
     Reached via `h`; closes with `h`, `Esc`, or `Enter`. Lists the full key
-    map including the command palette, plus a mode-aware note explaining that
-    closing the TUI does not stop a daemon-backed llmodem. No buttons and no
-    mouse requirement.
+    map including the command palette and the obscure `,` quit, plus a
+    mode-aware note explaining that closing the TUI with `q` does not stop a
+    daemon-backed llmodem. No buttons and no mouse requirement.
     """
 
     BINDINGS = [
@@ -498,9 +505,10 @@ class HelpModal(ModalScreen[None]):
         lines = "\n".join(f"{k:<{width}}   {d}" for k, d in rows)
         if self.remote:
             note = (
-                "This is only the terminal UI. Closing it does not stop "
+                "This is only the terminal UI. Closing it with q does not stop "
                 "llmodem: the daemon, proxy, checker, and web UI keep "
-                "running. Use `llmodem stop` to shut the daemon down."
+                "running. Press , to quit and shut the daemon down, or run "
+                "`llmodem stop`."
             )
         else:
             note = (
@@ -858,6 +866,9 @@ class LlmodemApp(App):
         Binding("-", "move_down", "move down"),
         Binding("l", "toggle_log", "log"),
         Binding("q", "quit", "quit TUI"),
+        # Obscure on purpose, and hidden from the footer. Listed on the help
+        # screen. Quits the TUI and also stops a daemon-backed llmodem.
+        Binding("comma", "quit_stop", "quit and stop", show=False),
     ]
 
     def __init__(self, registry: Optional[Registry] = None, *,
@@ -877,6 +888,8 @@ class LlmodemApp(App):
         self.checker = self.backend.checker
         self._daemon_log_seq = 0
         self._refresh_task = None
+        # Set by the comma quit. q leaves this false so a daemon keeps running.
+        self._stop_background = False
         self._log_expanded = True
         self._log_shown = 0
         self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
@@ -951,8 +964,12 @@ class LlmodemApp(App):
     async def on_unmount(self) -> None:
         if self._refresh_task:
             self._refresh_task.stop()
-        # In daemon mode this is a no-op: quitting the TUI must not stop the
-        # proxy. In embedded/local mode it stops the in-process listeners.
+        # Comma sets _stop_background so unmount also stops a daemon-backed
+        # llmodem. q leaves it false: DaemonBackend.stop() must not shut the
+        # daemon down. Embedded mode has no separate daemon; stop() ends the
+        # in-process proxy and checker either way.
+        if self._stop_background:
+            await self.backend.shutdown()
         await self.backend.stop()
 
     def _setup_table(self, selector: str, columns: list[str]) -> None:
@@ -1516,6 +1533,31 @@ class LlmodemApp(App):
 
         # Quit confirmation is keyboard-only and defaults to *No* (Enter = no),
         # so a stray q won't tear the app down; confirm with y.
+        self.push_screen(ConfirmModal(message), _done)
+
+    async def action_quit_stop(self) -> None:
+        """Quit the TUI and stop the background daemon.
+
+        Bound to comma. `q` only closes the TUI and leaves a daemon-backed
+        llmodem running. Same confirmation as quit: y confirms, Enter / n /
+        Esc cancel.
+        """
+        def _done(ok: Optional[bool]) -> None:
+            if ok:
+                self._stop_background = True
+                self.exit()
+
+        if getattr(self.backend, "is_remote", False):
+            message = (
+                "Quit the terminal UI and stop the llmodem daemon?\n\n"
+                "[dim]The proxy, checker, and web UI will shut down.[/dim]"
+            )
+        else:
+            message = (
+                "Quit llmodem?\n\n"
+                "[dim]Embedded mode: the in-process proxy and checker stop "
+                "as well.[/dim]"
+            )
         self.push_screen(ConfirmModal(message), _done)
 
 

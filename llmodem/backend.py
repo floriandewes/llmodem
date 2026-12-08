@@ -54,6 +54,11 @@ class LocalBackend:
         await self.checker.stop()
         await self.proxy.stop()
 
+    async def shutdown(self) -> None:
+        # No separate daemon in embedded mode. The TUI's unmount always
+        # calls stop(), which ends the in-process proxy and checker.
+        return None
+
     def refresh(self) -> None:
         # State is already live in this process.
         return None
@@ -178,6 +183,18 @@ class DaemonBackend:
     async def stop(self) -> None:
         # The daemon keeps running; quitting the TUI must not stop it.
         self.client.close()
+
+    async def shutdown(self) -> None:
+        """Ask the daemon to exit.
+
+        Only the obscure comma quit uses this. The normal TUI quit calls
+        stop(), which closes the client and leaves the daemon running.
+        This is the same management endpoint ``llmodem stop`` posts to.
+        """
+        try:
+            await asyncio.to_thread(self.client.shutdown)
+        except Exception as e:  # noqa: BLE001 - the TUI still closes
+            log.warning("daemon shutdown failed: %s", e)
 
     def refresh(self) -> None:
         try:

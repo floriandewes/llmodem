@@ -350,6 +350,47 @@ def test_remote_tui_quit_leaves_daemon_running(tmp_path):
         time.sleep(0.2)
 
 
+def test_remote_tui_comma_stops_daemon(tmp_path):
+    """`,` quits the TUI and stops the daemon. Declining leaves it running."""
+    with _daemon(tmp_path) as (proc, client, _health, proxy_port, mgmt_port):
+        async def go():
+            app = LlmodemApp(client=client)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                await pilot.press("comma")
+                await pilot.pause(0.2)
+                assert "stop the llmodem daemon" in app.screen.message
+                await pilot.press("enter")  # No -> daemon stays up
+                await pilot.pause(0.2)
+                assert getattr(app, "_exit", False) is False
+                assert client.health()["status"] == "ok"
+                # q still only detaches. Cancel it so we can stop via comma.
+                await pilot.press("q")
+                await pilot.pause(0.2)
+                assert "daemon keeps running" in app.screen.message
+                await pilot.press("escape")
+                await pilot.pause(0.2)
+                assert client.health()["status"] == "ok"
+                await pilot.press("comma")
+                await pilot.pause(0.2)
+                await pilot.press("y")
+                await pilot.pause(0.3)
+                assert getattr(app, "_exit", False) is True
+        asyncio.run(go())
+
+        proc.wait(timeout=10)
+        assert proc.returncode == 0
+        assert not (tmp_path / "llmodem-daemon.json").exists()
+        fresh = ControlClient("127.0.0.1", mgmt_port, timeout=2.0)
+        try:
+            with pytest.raises(ControlError):
+                fresh.health()
+        finally:
+            fresh.close()
+        with pytest.raises(httpx.HTTPError):
+            httpx.get(f"http://127.0.0.1:{proxy_port}/v1/models", timeout=2.0)
+
+
 def test_management_toggle_model_keeps_config(tmp_path):
     """The control API disables a model without dropping it from config."""
     from llmodem.control_service import ControlService

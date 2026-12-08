@@ -1134,6 +1134,8 @@ def test_help_screen_lists_all_keys_incl_palette(tmp_path):
                 assert key in body, f"{key!r} missing from help"
             assert "Ctrl+P" in body and "Command palette" in body
             assert "space" in body and "Enable / disable" in body
+            assert ("Quit the TUI and stop the background process "
+                    "(asks for confirmation)") in body
             assert "Embedded mode" in app.screen.query_one(".help-note").render().plain
             # close via h
             await pilot.press("h")
@@ -1150,6 +1152,110 @@ def test_help_screen_lists_all_keys_incl_palette(tmp_path):
             await pilot.press("ctrl+p")
             await pilot.pause(0.4)
             assert isinstance(app.screen, CommandPalette), type(app.screen).__name__
+    _run(go())
+
+
+def test_comma_in_a_text_field_does_not_quit(tmp_path):
+    """A comma typed into a field is text. It must not open the quit dialog."""
+    from llmodem.app import AddEditModal, ConfirmModal
+    from textual.events import Key
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, AddEditModal)
+            name = app.screen.query_one("#f-name")
+            name.focus()
+            await pilot.pause(0.1)
+            # A real comma key carries the "," character. Pilot's press(",")
+            # does not, so post the event the terminal would.
+            app.post_message(Key("comma", ","))
+            await pilot.pause(0.3)
+            assert not isinstance(app.screen, ConfirmModal)
+            assert name.value == ","
+            assert getattr(app, "_exit", False) is False
+    _run(go())
+
+
+def test_remote_comma_shuts_down_daemon_q_does_not():
+    """`,` asks the daemon to exit. `q` closes the TUI and leaves it running."""
+    from llmodem.app import ConfirmModal, HelpModal
+    from textual.widgets import Footer
+    from textual.widgets._footer import FooterKey
+
+    class _Client:
+        def __init__(self) -> None:
+            self.shutdowns = 0
+            self.closed = 0
+
+        def state(self, **_kwargs):
+            return {"registry": {}, "stats": {"access": []}}
+
+        def logs_since(self, after=0, limit=500):
+            return {"entries": [], "last_seq": after}
+
+        def shutdown(self):
+            self.shutdowns += 1
+            return {"status": "shutting_down"}
+
+        def close(self) -> None:
+            self.closed += 1
+
+    async def go():
+        client = _Client()
+        app = LlmodemApp(client=client)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            footer = [k.description for k in app.query_one(Footer).query(FooterKey)]
+            assert "quit TUI" in footer
+            assert "quit and stop" not in footer
+            await pilot.press("h")
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, HelpModal)
+            body = app.screen.query_one(".help-body").render().plain
+            assert "Quit this terminal UI and stop the daemon" in body
+            assert "Close this terminal UI only (daemon keeps running)" in body
+            note = app.screen.query_one(".help-note").render().plain
+            assert "," in note and "llmodem stop" in note
+            await pilot.press("escape")
+            await pilot.pause(0.2)
+            await pilot.press("q")
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, ConfirmModal)
+            assert "daemon keeps running" in app.screen.message
+            await pilot.press("y")
+            await pilot.pause(0.3)
+            assert getattr(app, "_exit", False) is True
+            assert app._stop_background is False
+        assert client.shutdowns == 0
+        assert client.closed == 1
+
+        client = _Client()
+        app = LlmodemApp(client=client)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("comma")
+            await pilot.pause(0.2)
+            assert isinstance(app.screen, ConfirmModal)
+            assert "stop the llmodem daemon" in app.screen.message
+            await pilot.press("enter")  # No
+            await pilot.pause(0.2)
+            assert getattr(app, "_exit", False) is False
+            assert client.shutdowns == 0
+            await pilot.press("comma")
+            await pilot.pause(0.2)
+            await pilot.press("y")
+            await pilot.pause(0.3)
+            assert getattr(app, "_exit", False) is True
+            assert app._stop_background is True
+        assert client.shutdowns == 1
+        assert client.closed == 1
     _run(go())
 
 
