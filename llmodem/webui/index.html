@@ -175,7 +175,7 @@
           <header class="page-head">
             <div>
               <h1>Models</h1>
-              <p id="default-model-line">Discovered from endpoints. Order is the fallback sequence after the default.</p>
+              <p id="default-model-line">Discovered from endpoints. A missing model falls back to the default model only.</p>
             </div>
           </header>
           <section class="panel">
@@ -211,7 +211,7 @@
                   <input type="radio" name="unavailable_model_policy" value="fallback">
                   <span>
                     <strong>Fall back</strong>
-                    <small>Serve the default model, then the next reachable model in your order.</small>
+                    <small>Serve the default model. If none is set, the request is not sent to a different model.</small>
                   </span>
                 </label>
               </fieldset>

@@ -442,7 +442,7 @@ _HELP_ROWS: "list[tuple[str, str]]" = [
     ("e", "Edit / rename selected endpoint"),
     ("space", "Enable / disable selected endpoint"),
     ("x", "Delete selected endpoint"),
-    ("m", "Set the highlighted model as default"),
+    ("m", "Set the highlighted model as default, or clear it if it already is (MODELS window)"),
     ("d", "Enable / disable the highlighted model in the MODELS window"),
     ("p", "Park the selected model (MODELS window)"),
     ("s", "Settings"),
@@ -583,10 +583,10 @@ class SettingsModal(ModalScreen[Optional[dict]]):
     """App settings.
 
     Enter saves, Esc cancels. The single radio set is the only remaining
-    routing choice: what to do when the requested model is not available. The
-    fallback resolution is fixed — the default model, then the next reachable
-    model in the user's model order. (The default model itself is selected in
-    the MODELS window with `m`.)
+    routing choice: what to do when the requested model is not available.
+    Fallback, when chosen, uses the default model only. If no default is set,
+    or the default cannot serve the request, nothing else is substituted.
+    (The default model itself is selected in the MODELS window with `m`.)
     """
 
     BINDINGS = [
@@ -610,7 +610,7 @@ class SettingsModal(ModalScreen[Optional[dict]]):
                             "HTTP 404: model not found",
                             value=(unav == "error"), id="unav-error"),
                         RadioButton(
-                            "Fall back to default model (then next in order)",
+                            "Fall back to the default model",
                             value=(unav == "fallback"), id="unav-fallback"),
                         id="unavailable-policy",
                     )
@@ -846,7 +846,7 @@ class LlmodemApp(App):
         Binding("e", "edit", "edit"),
         Binding("space", "toggle", "enable/disable"),
         Binding("x", "del", "delete"),
-        Binding("m", "default_model", "default model"),
+        Binding("m", "default_model", "set/clear default"),
         Binding("d", "toggle_model", "disable model"),
         Binding("p", "park", "park model"),
         Binding("s", "settings", "settings"),
@@ -1288,15 +1288,24 @@ class LlmodemApp(App):
                                       f"[dim]{ep.base_url}[/dim]"), done)
 
     def action_default_model(self) -> None:
-        """Set the highlighted model in the MODELS window as the default.
+        """Set or clear the default from the highlighted MODELS row.
 
-        `m` no longer opens a picker; it promotes the currently highlighted
-        model row to be the default (the starred entry). Nothing happens when
-        no model is highlighted.
+        Same window gate as `d` and `p`: `m` does nothing unless the MODELS
+        window is focused. On the starred model it clears the default so no
+        model is the default. On any other highlighted model it sets that
+        model as the default. Nothing happens when no model is highlighted.
         """
+        if not self._models_focused():
+            return
         m = self._cursor_key(self.query_one("#models-table", DataTable))
         if not m:
             self.notify("select a model first", severity="warning")
+            return
+        if m == self.reg.default_model:
+            self.backend.set_default_model(None)
+            self._update_subtitle()
+            self._refresh_all()
+            self.notify("default model cleared")
             return
         self.backend.set_default_model(m)
         self._update_subtitle()
