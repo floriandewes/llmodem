@@ -112,8 +112,9 @@ class LocalBackend:
     def move_model(self, model: str, delta: int) -> None:
         self.reg.move_model(model, delta)
 
-    def set_default_model(self, model: str) -> None:
-        self.reg.default_model = model
+    def set_default_model(self, model: Optional[str]) -> None:
+        # Blank clears the default: no model is substituted for another.
+        self.reg.default_model = (model or "").strip() or None
         self.reg.save()
 
     def park_model(self, model: str) -> dict:
@@ -221,7 +222,7 @@ class DaemonBackend:
         self.client.move_model(model, delta)
         self.refresh()
 
-    def set_default_model(self, model: str) -> None:
+    def set_default_model(self, model: Optional[str]) -> None:
         self.client.set_default_model(model)
         self.refresh()
 

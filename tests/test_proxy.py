@@ -233,64 +233,58 @@ def test_failover_exhausted_applies_unavailable_fallback(tmp_path):
     _run(go())
 
 
-def test_flaky_default_advances_to_next_reachable_model(tmp_path):
-    """A runtime failure on the chosen fallback (default) model must advance
-    down the chain to the next reachable model instead of returning 502."""
+def test_flaky_default_does_not_advance_to_another_model(tmp_path):
+    """A runtime failure of the default model is a 502. The next reachable
+    model is not substituted."""
     async def go():
         # Requested model is unknown -> fallback targets default model-b, whose
-        # endpoint 5xxs at runtime. model-a is reachable -> served instead.
+        # endpoint 5xxs at runtime. model-a is reachable and must stay idle.
         async with _scenario(tmp_path, {
             "err": {"models": ["model-b"], "error_status": 500},
             "good": {"models": ["model-a"]},
         }, default_model="model-b") as (c, base, reg, regs):
             r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
-            j = r.json()
-            assert r.status_code == 200, r.text
-            assert j["model"] == "model-a", j
-            assert "reply-good-model-a" in j["choices"][0]["message"]["content"]
-            assert regs["err"]["n"] >= 1, "flaky default must be attempted first"
-            assert regs["good"]["n"] == 1, "chain advances to the next model"
+            assert r.status_code == 502, r.text
+            assert r.json()["error"]["code"] == "proxy_error"
+            assert regs["err"]["n"] >= 1, "flaky default must be attempted"
+            assert regs["good"]["n"] == 0, "another model must not be substituted"
     _run(go())
 
 
-def test_flaky_default_502_when_chain_exhausted(tmp_path):
-    """When the default AND every fallback model's endpoint fail at runtime,
-    llmodem still surfaces a 502 (a genuine upstream outage), not a hang."""
+def test_flaky_default_502_when_default_fails(tmp_path):
+    """When the default model's endpoint fails at runtime, llmodem surfaces a
+    502 and does not try the other models."""
     async def go():
         async with _scenario(tmp_path, {
             "errb": {"models": ["model-b"], "error_status": 500},
             "erra": {"models": ["model-a"], "error_status": 500},
         }, default_model="model-b") as (c, base, reg, regs):
             r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
-            j = r.json()
             assert r.status_code == 502, r.text
             assert r.json()["error"]["code"] == "proxy_error"
+            assert regs["errb"]["n"] >= 1
+            assert regs["erra"]["n"] == 0
     _run(go())
 
 
-# ---- model-fallback chain (default model unreachable -> next available) ----
+# ---- fallback is the default model, or none --------------------------------
 
-def test_fallback_follows_user_model_order_not_endpoint(tmp_path):
-    """fallback_model_order() follows the USER model order, NOT endpoint
-    priority — a model served only by a lower-priority host still comes first
-    if that's where the user placed it."""
+def test_no_default_has_no_fallback_candidates(tmp_path):
+    """With no default, model order does not become a fallback list."""
     reg = Registry(path=Path(tmp_path) / "c.json")
-    gold = reg.add("gold", "http://127.0.0.1:1/v1")    # priority 0 (higher)
-    spark = reg.add("spark", "http://127.0.0.1:2/v1")  # priority 1 (lower)
+    gold = reg.add("gold", "http://127.0.0.1:1/v1")
+    spark = reg.add("spark", "http://127.0.0.1:2/v1")
     gold.online = True
     gold.models = ["m1"]
     spark.online = True
     spark.models = ["m2"]
-    # User deliberately puts m2 (spark-only) ABOVE m1 (gold-only), despite
-    # spark being lower endpoint priority -> fallback must prefer m2.
     reg.model_order = ["m2", "m1"]
     reg.default_model = None
-    assert reg.fallback_model_order() == ["m2", "m1"], reg.fallback_model_order()
+    assert reg.fallback_model_order() == [], reg.fallback_model_order()
 
 
-def test_fallback_model_order_dedup_and_online_only(tmp_path):
-    """Chain dedupes across endpoints and drops models only reachable on a down
-    host; the default model still leads."""
+def test_fallback_model_order_is_only_the_online_default(tmp_path):
+    """Fallback is the default model when it is online, and nothing else."""
     reg = Registry(path=Path(tmp_path) / "c.json")
     gold = reg.add("gold", "http://127.0.0.1:1/v1")
     spark = reg.add("spark", "http://127.0.0.1:2/v1")
@@ -300,8 +294,11 @@ def test_fallback_model_order_dedup_and_online_only(tmp_path):
     spark.models = ["m2", "m3"]
     reg.model_order = ["m3", "m1", "m2"]
     reg.default_model = "m2"
-    # reachable = gold only -> m1, m2 (spark-only m3 drops); default first.
-    assert reg.fallback_model_order() == ["m2", "m1"], reg.fallback_model_order()
+    assert reg.fallback_model_order() == ["m2"], reg.fallback_model_order()
+    reg.default_model = "m3"  # only on the down host
+    assert reg.fallback_model_order() == []
+    reg.default_model = None
+    assert reg.fallback_model_order() == []
 
 
 def test_disabled_model_stays_listed_and_is_not_served(tmp_path):
@@ -319,7 +316,7 @@ def test_disabled_model_stays_listed_and_is_not_served(tmp_path):
             assert ep.models == ["model-a", "model-b"]
             assert reg.default_model == "model-a"
             assert reg.model_order == ["model-a", "model-b"]
-            assert reg.fallback_model_order() == ["model-b"]
+            assert reg.fallback_model_order() == []
             r = await c.post(base + "/chat/completions", json=_chat("model-a"))
             assert r.status_code == 404, r.text
             ids = [d["id"] for d in (await c.get(base + "/models")).json()["data"]]
@@ -345,13 +342,12 @@ def test_disabled_model_stays_listed_and_is_not_served(tmp_path):
     _run(go())
 
 
-def test_default_unreachable_walks_model_chain(tmp_path):
-    """A request for an unreachable/default model must route to the
-    highest-priority *reachable* model instead of erroring."""
+def test_unreachable_default_does_not_substitute_another_model(tmp_path):
+    """A request for an unknown model does not move to another model when the
+    default is down."""
     async def go():
         # default model-x is served only by 'spark', which is DOWN. 'gold'
-        # (priority 0) is online and serves model-a + model-b. The chain must
-        # land on model-a (highest-priority reachable), never model-x.
+        # is online and serves model-a + model-b. Neither is a substitute.
         async with _scenario(tmp_path, {
             "gold": {"models": ["model-a", "model-b"]},
             "spark": {"models": ["model-x"]},
@@ -360,11 +356,33 @@ def test_default_unreachable_walks_model_chain(tmp_path):
                 if ep.name == "spark":
                     ep.online = False
             r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
+            assert regs["gold"]["n"] == 0
+            assert regs["spark"]["n"] == 0
+    _run(go())
+
+
+def test_no_default_serves_only_the_requested_model(tmp_path):
+    """With no default, a named model is served as itself and is not rewritten
+    to a different model that happens to be online."""
+    async def go():
+        async with _scenario(tmp_path, {
+            "gold": {"models": ["model-a"]},
+            "spark": {"models": ["model-b"]},
+        }, default_model=None) as (c, base, reg, regs):
+            assert reg.default_model is None
+            assert reg.fallback_model_order() == []
+            r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
+            assert regs["gold"]["n"] == 0 and regs["spark"]["n"] == 0
+            r = await c.post(base + "/chat/completions", json=_chat("model-a"))
             j = r.json()
             assert r.status_code == 200, r.text
-            assert j["model"] == "model-a", j
+            assert j["model"] == "model-a"
             assert "reply-gold-model-a" in j["choices"][0]["message"]["content"]
-            assert regs["spark"]["n"] == 0, "down default endpoint must be skipped"
+            assert regs["spark"]["n"] == 0
     _run(go())
 
 
@@ -965,10 +983,10 @@ def test_default_alias_no_default_configured_errors(tmp_path):
     _run(go())
 
 
-def test_default_alias_falls_back_when_default_down(tmp_path):
+def test_default_alias_does_not_substitute_when_default_down(tmp_path):
     async def go():
         # default model-x served only by DOWN 'spark'; 'gold' online serves
-        # model-a. Requesting the literal "default" walks the chain to model-a.
+        # model-a. Requesting the literal "default" must not become model-a.
         async with _scenario(tmp_path, {
             "gold": {"models": ["model-a"]},
             "spark": {"models": ["model-x"]},
@@ -977,9 +995,10 @@ def test_default_alias_falls_back_when_default_down(tmp_path):
                 if ep.name == "spark":
                     ep.online = False
             r = await c.post(base + "/chat/completions", json=_chat("default"))
-            j = r.json()
-            assert r.status_code == 200, r.text
-            assert j["model"] == "model-a", j
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
+            assert regs["gold"]["n"] == 0
+            assert regs["spark"]["n"] == 0
     _run(go())
 
 
@@ -1245,9 +1264,9 @@ def test_audio_transcription_routes_by_multipart_model(tmp_path):
     _run(go())
 
 
-def test_audio_without_model_routes_to_audio_capable_endpoint(tmp_path):
-    """When the transcription body omits `model`, route by capability: pick
-    the whisper endpoint, not the configured default chat model."""
+def test_audio_without_model_uses_default_only_when_it_fits(tmp_path):
+    """A transcription that omits `model` is served by the default only when
+    that default can do audio. It is not rewritten onto a different model."""
     async def go():
         async with _scenario(tmp_path, {
             "whisper": {"models": ["whisper-1"], "transcribe": True},
@@ -1255,9 +1274,19 @@ def test_audio_without_model_routes_to_audio_capable_endpoint(tmp_path):
         }, default_model="chat-model") as (c, base, reg, regs):
             r = await c.post(base + "/audio/transcriptions",
                              **_transcribe_kwargs())
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
+            assert regs["whisper"]["n"] == 0
+            assert regs["chat"]["n"] == 0
+        (Path(tmp_path) / "config.json").unlink(missing_ok=True)
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["whisper-1"], "transcribe": True},
+            "chat": {"models": ["chat-model"]},
+        }, default_model="whisper-1") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs())
             assert r.status_code == 200, r.text
             assert r.json()["text"] == "transcript-whisper-whisper-1"
-            # the chosen model is written into the multipart form for upstream
             assert regs["whisper"]["last_form"]["model"] == "whisper-1"
             assert regs["chat"]["n"] == 0
     _run(go())
@@ -1279,36 +1308,47 @@ def test_audio_request_does_not_fall_back_to_chat_model(tmp_path):
     _run(go())
 
 
-def test_chat_request_does_not_fall_back_to_whisper_model(tmp_path):
-    """Text fallback must skip audio-capable models even if the user's model
-    order puts a whisper checkpoint first."""
+def test_chat_request_does_not_fall_back_to_another_model(tmp_path):
+    """With no default, an unknown chat model is not rewritten onto whisper
+    or onto another chat model, whatever the model order says."""
     async def go():
         async with _scenario(tmp_path, {
             "whisper": {"models": ["whisper-1"], "transcribe": True},
             "chat": {"models": ["model-a"]},
         }) as (c, base, reg, regs):
             reg.model_order = ["whisper-1", "model-a"]
+            reg.default_model = None
             r = await c.post(base + "/chat/completions", json=_chat("model-zzz"))
-            j = r.json()
-            assert r.status_code == 200, r.text
-            assert j["model"] == "model-a", j
-            assert "reply-chat-model-a" in j["choices"][0]["message"]["content"]
-            assert regs["whisper"]["n"] == 0, "chat must not land on whisper"
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
+            assert regs["whisper"]["n"] == 0
+            assert regs["chat"]["n"] == 0
     _run(go())
 
 
 def test_audio_fallback_rewrites_form_model(tmp_path):
-    """Falling back from an unavailable whisper model to a reachable one must
-    rewrite the multipart `model` field so upstream is asked for what we chose."""
+    """Falling back from an unavailable whisper model to the default whisper
+    model rewrites the multipart `model` field. A different whisper model is
+    not chosen when it is not the default."""
     async def go():
         async with _scenario(tmp_path, {
             "whisper": {"models": ["whisper-new"], "transcribe": True},
-        }, unavailable_model_policy="fallback") as (c, base, reg, regs):
+        }, default_model="whisper-new",
+           unavailable_model_policy="fallback") as (c, base, reg, regs):
             r = await c.post(base + "/audio/transcriptions",
                              **_transcribe_kwargs("whisper-missing"))
             assert r.status_code == 200, r.text
             assert r.json()["text"] == "transcript-whisper-whisper-new"
             assert regs["whisper"]["last_form"]["model"] == "whisper-new"
+        (Path(tmp_path) / "config.json").unlink(missing_ok=True)
+        async with _scenario(tmp_path, {
+            "whisper": {"models": ["whisper-new"], "transcribe": True},
+        }, default_model=None,
+           unavailable_model_policy="fallback") as (c, base, reg, regs):
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("whisper-missing"))
+            assert r.status_code == 404, r.text
+            assert regs["whisper"]["n"] == 0
     _run(go())
 
 
@@ -1354,9 +1394,9 @@ def test_model_capabilities_union(tmp_path):
     assert reg.model_capabilities("unknown") == set()
 
 
-def test_audio_default_alias_uses_audio_service_not_default_chat_model(tmp_path):
-    """`model=default` on an audio request must resolve to an audio-capable
-    model, not the configured (chat) default model."""
+def test_audio_default_alias_does_not_leave_the_default_model(tmp_path):
+    """`model=default` on an audio request uses the default only when that
+    default can do audio. It is not rewritten onto a different whisper model."""
     async def go():
         async with _scenario(tmp_path, {
             "whisper": {"models": ["whisper-1"], "transcribe": True},
@@ -1364,9 +1404,9 @@ def test_audio_default_alias_uses_audio_service_not_default_chat_model(tmp_path)
         }, default_model="chat-model") as (c, base, reg, regs):
             r = await c.post(base + "/audio/transcriptions",
                              **_transcribe_kwargs("default"))
-            assert r.status_code == 200, r.text
-            assert r.json()["text"] == "transcript-whisper-whisper-1"
-            assert regs["whisper"]["last_form"]["model"] == "whisper-1"
+            assert r.status_code == 404, r.text
+            assert r.json()["error"]["code"] == "model_not_found"
+            assert regs["whisper"]["n"] == 0
             assert regs["chat"]["n"] == 0
     _run(go())
 
@@ -1463,25 +1503,30 @@ def test_large_v3_turbo_detected_as_audio():
     assert detect_capabilities("whisper-large-v3-turbo") == {"audio"}
 
 
-def test_audio_default_alias_routes_to_large_v3_turbo(tmp_path):
-    """`model=default` audio routes to the large-v3-turbo whisper endpoint
-    instead of the chat default (name heuristic now recognises it)."""
+def test_audio_large_v3_turbo_routes_when_requested(tmp_path):
+    """A transcription that names large-v3-turbo reaches that endpoint. The
+    `default` alias does not, while the default is a chat model."""
     async def go():
         async with _scenario(tmp_path, {
             "whisper": {"models": ["large-v3-turbo"], "transcribe": True},
             "chat": {"models": ["chat-model"]},
         }, default_model="chat-model") as (c, base, reg, regs):
             r = await c.post(base + "/audio/transcriptions",
-                             **_transcribe_kwargs("default"))
+                             **_transcribe_kwargs("large-v3-turbo"))
             assert r.status_code == 200, r.text
             assert "transcript-whisper-large-v3-turbo" in r.json()["text"]
+            assert regs["chat"]["n"] == 0
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("default"))
+            assert r.status_code == 404, r.text
             assert regs["chat"]["n"] == 0
     _run(go())
 
 
 def test_declared_audio_service_routes_odd_model_names(tmp_path):
     """An endpoint explicitly declared as audio routes even when its model name
-    gives no heuristic hints (e.g. 'llm-small')."""
+    gives no heuristic hints (e.g. 'llm-small'). The default alias still does
+    not leave a chat default for that model."""
     async def go():
         async with _scenario(tmp_path, {
             "whisper": {"models": ["llm-small"], "transcribe": True,
@@ -1489,9 +1534,13 @@ def test_declared_audio_service_routes_odd_model_names(tmp_path):
             "chat": {"models": ["chat-model"], "service": "chat"},
         }, default_model="chat-model") as (c, base, reg, regs):
             r = await c.post(base + "/audio/transcriptions",
-                             **_transcribe_kwargs("default"))
+                             **_transcribe_kwargs("llm-small"))
             assert r.status_code == 200, r.text
             assert "transcript-whisper-llm-small" in r.json()["text"]
+            assert regs["chat"]["n"] == 0
+            r = await c.post(base + "/audio/transcriptions",
+                             **_transcribe_kwargs("default"))
+            assert r.status_code == 404, r.text
             assert regs["chat"]["n"] == 0
     _run(go())
 

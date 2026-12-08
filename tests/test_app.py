@@ -365,6 +365,74 @@ def test_d_disables_model_only_in_models_window(tmp_path):
     _run(go())
 
 
+def test_m_clears_the_starred_default_only_in_models_window(tmp_path):
+    """`m` sets a non-default model, and clears the default when that model
+    is already starred. Other windows ignore `m`, same as `d` and `p`."""
+    from llmodem.app import LlmodemApp
+    from _helpers import free_port
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        ep = reg.add("mockup", "http://127.0.0.1:1/v1")
+        ep.online = False
+        ep.models = ["model-a", "model-b"]
+        reg.default_model = "model-a"
+        reg.model_order = ["model-a", "model-b"]
+        reg.save()
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            assert app.focused is app.query_one("#endpoints-table"), app.focused
+            await pilot.press("m")
+            await pilot.pause(0.2)
+            assert reg.default_model == "model-a"
+
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#models-table"), app.focused
+            await pilot.press("up")
+            await pilot.pause(0.05)
+            tbl = app.query_one("#models-table")
+            assert "★" in tbl.get_cell("model-a", "default").plain
+            await pilot.press("m")
+            await pilot.pause(0.2)
+            assert reg.default_model is None
+            assert "★" not in tbl.get_cell("model-a", "default").plain
+            assert "★" not in tbl.get_cell("model-b", "default").plain
+            loaded = Registry(path=reg._path)
+            assert loaded.default_model is None
+            assert loaded.model_order == ["model-a", "model-b"]
+
+            # The same key on a model that is not the default sets it again.
+            await pilot.press("m")
+            await pilot.pause(0.2)
+            assert reg.default_model == "model-a"
+            assert "★" in tbl.get_cell("model-a", "default").plain
+
+            await pilot.press("down")
+            await pilot.pause(0.05)
+            await pilot.press("m")
+            await pilot.pause(0.2)
+            assert reg.default_model == "model-b"
+            assert "★" not in tbl.get_cell("model-a", "default").plain
+            assert "★" in tbl.get_cell("model-b", "default").plain
+
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            assert app.focused is app.query_one("#access-table"), app.focused
+            await pilot.press("m")
+            await pilot.pause(0.2)
+            assert reg.default_model == "model-b"
+
+            await pilot.press("h")
+            await pilot.pause(0.2)
+            body = app.screen.query_one(".help-body").render().plain
+            assert "clear it if it already is" in body
+    _run(go())
+
+
 def test_footer_general_legend_lists_navigation_first(tmp_path):
     """The on-screen general legend (footer) leads with Tab and the cursor
     keys, and still lists the bound commands after them."""

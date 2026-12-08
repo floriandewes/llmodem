@@ -328,8 +328,10 @@ class WebServer:
     async def _default_model(self, request: web.Request) -> web.Response:
         try:
             data = await self._json(request)
+            if "model" not in data:
+                raise ValueError("model is required")
             return web.json_response(self.service.set_default_model(
-                str(data.get("model", ""))))
+                data.get("model")))
         except ValueError as e:
             return _error(str(e), status=400, code="invalid_model")
         except ControlError as e:

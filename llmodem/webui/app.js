@@ -297,7 +297,7 @@ function renderDashboard() {
   $("#dash-requests").textContent = String(requests);
   const policy = reg.unavailable_model_policy === "error"
     ? "A missing model returns 404."
-    : "A missing model falls back to the default, then the next model in order.";
+    : "A missing model falls back to the default model only.";
   const def = reg.default_model
     ? `Default model is ${reg.default_model}.`
     : "No default model is set.";
@@ -393,8 +393,8 @@ function renderModels() {
   const reg = state.data.registry || {};
   const models = collectModels(reg);
   $("#default-model-line").textContent = reg.default_model
-    ? `Default is ${reg.default_model}. Order below is the fallback sequence after it.`
-    : "No default model yet. Pick one once an endpoint is online.";
+    ? `Default is ${reg.default_model}. A missing model falls back to this model only.`
+    : "No default model. A request is served only by the model the client asked for.";
   const body = $("#models-table tbody");
   clear(body);
   if (!models.length) {
@@ -413,13 +413,15 @@ function renderModels() {
       b.dataset.model = m.model;
       return b;
     };
-    if (m.model !== reg.default_model) {
+    if (m.model === reg.default_model) {
+      wrap.append(addBtn("Clear default", "clear-default", "btn btn-quiet"));
+    } else {
       wrap.append(addBtn("Set default", "default", "btn btn-quiet"));
     }
     const up = addBtn("Up", "up", "btn btn-quiet");
     const down = addBtn("Down", "down", "btn btn-quiet");
-    up.title = "Move up in fallback order";
-    down.title = "Move down in fallback order";
+    up.title = "Move up";
+    down.title = "Move down";
     if (index === 0) up.disabled = true;
     if (index === models.length - 1) down.disabled = true;
     wrap.append(up, down);
@@ -812,6 +814,13 @@ function bindEvents() {
         });
         await refreshState();
         showNotice(`Default model set to ${model}`);
+      } else if (btn.dataset.action === "clear-default") {
+        await api("/ui/api/default-model", {
+          method: "POST",
+          body: { model: null },
+        });
+        await refreshState();
+        showNotice("Default model cleared");
       } else {
         await api("/ui/api/models/move", {
           method: "POST",

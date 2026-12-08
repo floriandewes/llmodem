@@ -7,8 +7,8 @@ requested model. Down endpoints never receive traffic.
 The configured default model is reachable under the literal model name
 `default`. When the requested model is not available, behaviour is configured
 in Settings (`unavailable_model_policy`): either an HTTP 404 `model_not_found`
-error, or a fallback onto the default model — and if that is unreachable, the
-next reachable model in the user's model order.
+error, or a fallback onto the default model only. If no default is set, or
+the default cannot serve the request, nothing else is substituted.
 
 Routing is **load-aware** within the eligible set: among online endpoints that
 have the requested model we prefer lowest queue, then lowest running, then the
@@ -381,16 +381,14 @@ class Proxy:
 
     def _pick_fallback_target(self, requested_model: Optional[str], action: str,
                               exclude: Optional[set[str]] = None) -> tuple[Optional[Endpoint], str, str]:
-        """Choose an online endpoint + model for fallback. Never a down box.
+        """Choose the default model for fallback, or none. Never a down box.
 
-        Walks the ordered fallback chain (`fallback_model_order`): the default
-        model first, then the remaining reachable models in the user's model
-        order, serving the first that an online endpoint can carry. Models in
-        `exclude` (e.g. already tried and failed this request) are skipped so a
-        runtime failure advances down the chain instead of re-picking the same
-        model. Models whose detected capabilities do not fit the requested
-        service (`action`) are skipped too, so an audio request never falls
-        back onto a chat model (or vice versa).
+        The only substitute is the configured default (`fallback_model_order`).
+        There is no chain of other models. The default is skipped when it is
+        unset, already excluded (tried and failed this request), or unfit for
+        the requested service (`action`), so an audio request never falls back
+        onto a chat model (or vice versa). When it does not qualify, the
+        requested model is left unchanged.
         """
         excl = set(exclude or ())
         reg = self.registry
@@ -399,15 +397,15 @@ class Proxy:
                 continue
             if not _model_capabilities_allowed(reg.model_capabilities(m), action):
                 continue
-            hosts = reg.find_online_endpoints_with_model(m)
+            hosts = self._eligible_online(m)
             if hosts:
                 note = ""
                 if requested_model and requested_model != m:
                     note = f"fallback -> {m}"
                 return hosts[0], m, note
         if requested_model:
-            return None, requested_model, "no online fallback model"
-        return None, "", "no model available"
+            return None, requested_model, "no default model"
+        return None, "", "no default model"
 
     def _resolve(self, requested_model: Optional[str], action: str) -> RouteDecision:
         """Pick an online endpoint, or a configured short-circuit outcome."""
@@ -430,12 +428,11 @@ class Proxy:
                 return RouteDecision(candidates[0], requested_model, "", "ok",
                                      candidates=candidates)
             return self._apply_unavailable(requested_model, requested_model, action)
-        # Bare request (no model): serve the default model, else the best
-        # reachable model that fits the service. Only errors when nothing is
-        # reachable.
+        # Bare request (no model): serve the default model when it can carry
+        # this service. Do not substitute a different model.
         ep, serve, note = self._pick_fallback_target(None, action)
         if ep is None:
-            return RouteDecision(None, "", note or "no reachable model", "unavailable")
+            return RouteDecision(None, "", note or "no default model", "unavailable")
         return RouteDecision(ep, serve, note, "ok")
 
     def _apply_unavailable(self, requested_model: Optional[str],
@@ -449,8 +446,9 @@ class Proxy:
         request); `eff` is the resolved effective model (used for the
         "default" alias). `runtime_note`, when set, prefixes the message for a
         model whose previously-online host failed mid-flight. `exclude` is the
-        set of models already tried and failed this request, skipped so the
-        fallback chain advances on runtime failure.
+        set of models already tried and failed this request. Fallback never
+        advances to a different model: the default is the only substitute, and
+        a default already in `exclude` means there is nothing left to try.
         """
         policy = self.registry.unavailable_model_policy
         label = requested_model or DEFAULT_MODEL_ALIAS
@@ -461,7 +459,7 @@ class Proxy:
         ep, serve, note = self._pick_fallback_target(requested_model, action, exclude)
         if ep is None:
             return RouteDecision(None, eff or requested_model or "",
-                                 why + "; no reachable fallback model",
+                                 why + "; " + (note or "no default model"),
                                  "unavailable")
         return RouteDecision(ep, serve, note or f"fallback -> {serve}", "fallback")
 
@@ -558,8 +556,8 @@ class Proxy:
         """Execute a resolved decision: short-circuit or forward (with failover).
 
         `_exclude` tracks models already attempted-and-failed for this request
-        so the fallback chain advances on runtime failure rather than re-trying
-        the same model or giving up with a 502 while another model is reachable.
+        so a failed default is not tried again. A different model is never
+        substituted in its place.
         `_relay` carries an already-committed SSE response across retries and
         fallbacks; only empty synthetic frames may have been sent before the
         first real upstream content, so switching hosts remains safe.
@@ -688,7 +686,7 @@ class Proxy:
 
         # All eligible attempts failed at runtime. If this was the direct-match
         # path (we had candidates for the requested model), apply
-        # `unavailable_model_policy` (fallback chain or a 404 not-found).
+        # `unavailable_model_policy` (the default model, or a 404 not-found).
         if decision.candidates:
             ep_names = ", ".join(e.name for e in decision.candidates)
             runtime_note = (f"all {len(decision.candidates)} online endpoint(s) for "
@@ -703,43 +701,29 @@ class Proxy:
                                    payload, is_form, stream, body_bytes,
                                    _exclude=excl, source_ip=source_ip,
                                    _relay=relay, access=access, started=started)
-        # A fallback-model forward failed at runtime (the direct path had no
-        # candidates; this was a fallback). Advance down the model chain —
-        # exclude what already failed so we serve the next reachable model
-        # instead of a 502, per the user's "next reachable in order, and so on".
-        excl = set(_exclude or ())
+        # A fallback forward failed at runtime. That forward was the default
+        # model. Do not substitute a different model.
         failed_model = decision.serve_model
-        if failed_model:
-            excl.add(failed_model)
-        nextep, serve, nnote = self._pick_fallback_target(requested_model, action, excl)
-        if nextep is None:
-            # Chain exhausted at runtime — a genuine upstream outage.
-            fail_note = (note or "upstream forward failed") + \
-                        f"; no further reachable model (tried {len(excl)})"
-            fail_elapsed = (time.time() - started) if started else 0.0
-            self._record(requested_model, failed_model or serve_model, action,
-                         "(llmodem)", 502, fail_elapsed, fail_note, prompt=prompt,
-                         source_ip=source_ip, access=access, final=True)
-            if relay is not None:
-                await self._ensure_relay_prepared(
-                    request, relay, failed_model or serve_model, fail_note,
-                    requested_model, action)
-                await self._finish_relay(relay, failed_model or serve_model, False,
-                                         error={"error": {
-                                             "message": f"llmodem: {fail_note}",
-                                             "type": "proxy_error",
-                                             "code": "proxy_error"}})
-                return relay.resp
-            return web.json_response({
-                "error": {"message": f"llmodem: {fail_note}",
-                          "type": "proxy_error", "code": "proxy_error"},
-            }, status=502)
-        nxt = RouteDecision(nextep, serve, nnote or f"fallback -> {serve}",
-                            "fallback")
-        return await self._run(nxt, request, action, requested_model,
-                               payload, is_form, stream, body_bytes,
-                               _exclude=excl, source_ip=source_ip,
-                               _relay=relay, access=access, started=started)
+        fail_note = (note or "upstream forward failed") + \
+                    "; not substituting another model"
+        fail_elapsed = (time.time() - started) if started else 0.0
+        self._record(requested_model, failed_model or serve_model, action,
+                     "(llmodem)", 502, fail_elapsed, fail_note, prompt=prompt,
+                     source_ip=source_ip, access=access, final=True)
+        if relay is not None:
+            await self._ensure_relay_prepared(
+                request, relay, failed_model or serve_model, fail_note,
+                requested_model, action)
+            await self._finish_relay(relay, failed_model or serve_model, False,
+                                     error={"error": {
+                                         "message": f"llmodem: {fail_note}",
+                                         "type": "proxy_error",
+                                         "code": "proxy_error"}})
+            return relay.resp
+        return web.json_response({
+            "error": {"message": f"llmodem: {fail_note}",
+                      "type": "proxy_error", "code": "proxy_error"},
+        }, status=502)
 
     def _llmodem_headers(self, requested_model: Optional[str],
                          serve_model: str, note: str) -> dict[str, str]:

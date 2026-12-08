@@ -25,7 +25,7 @@ The terminal controls the same service as the [web UI](web.md). Use it when you 
 | `x` | delete (asks first) |
 | Space | enable or disable |
 | `+` / `-` | move the row up or down |
-| `m` | set the default model |
+| `m` | set the highlighted model as the default, or clear it if it already is (Models pane only) |
 | `d` | enable or disable the highlighted model (Models pane only; it stays in the list) |
 | `p` | park the selected model (models window; the model stays listed) |
 | `s` | settings |
