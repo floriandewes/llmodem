@@ -113,9 +113,13 @@ class _UpstreamBusy(_UpstreamFailed):
 
 
 def _spark_park_endpoint(ep) -> bool:
-    """True for the TensorFold ranks. Other upstreams keep normal failover."""
+    """True for the TensorFold ranks. Other upstreams keep normal failover.
+
+    GLM is 8888, Inkling 8889, DeepSeek 8890, Qwen 8891. A 503 from any of
+    these means that model is parked or busy, so the request stays on it.
+    """
     url = getattr(ep, "base_url", "") or ""
-    return ":8888" in url or ":8890" in url
+    return any(port in url for port in (":8888", ":8889", ":8890", ":8891"))
 
 
 class _UpstreamSilentTimeout(_UpstreamFailed):

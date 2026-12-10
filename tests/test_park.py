@@ -249,3 +249,17 @@ def test_request_error_is_not_up(monkeypatch):
     status, text = default_post("http://10.10.1.101:8888/admin/park", BODY,
                                 "tok", 1.0)
     assert status is None and text == ""
+
+
+def test_inkling_and_qwen_ports_stay_on_the_requested_model():
+    from llmodem.proxy import _spark_park_endpoint
+
+    class Ep:
+        def __init__(self, url):
+            self.base_url = url
+
+    assert _spark_park_endpoint(Ep("http://10.10.1.101:8888/v1"))
+    assert _spark_park_endpoint(Ep("http://10.10.1.101:8889/v1"))
+    assert _spark_park_endpoint(Ep("http://10.10.1.101:8890/v1"))
+    assert _spark_park_endpoint(Ep("http://10.10.1.101:8891/v1"))
+    assert not _spark_park_endpoint(Ep("http://10.10.1.11:8002/v1"))
