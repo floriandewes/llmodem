@@ -33,7 +33,7 @@ The terminal controls the same service as the [web UI](web.md). Use it when you 
 | `c` | chat through the proxy |
 | `r` | probe every endpoint now |
 | `l` | show or hide the log |
-| `q` | close the terminal UI (the service keeps running; asks first, `y` to confirm) |
+| `q` | close the terminal UI (`y` keeps the daemon running; `,` stops both the TUI and daemon) |
 
 In the add form, `10.10.1.11:8000` becomes `http://10.10.1.11:8000/v1`, and the suggested name is `10.10.1.11:8000`.
 

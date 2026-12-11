@@ -69,6 +69,11 @@ def test_web_static_assets_and_security_headers(tmp_path):
                 assert "pico.min.css" not in r.text
                 assert "Content-Security-Policy" in r.headers
                 assert r.headers["X-Content-Type-Options"] == "nosniff"
+                assert 'id="endpoint-park-token"' in r.text
+
+                r = await c.get("/static/app.js")
+                assert r.status_code == 200
+                assert "endpoint-park-token" in r.text
 
                 r = await c.get("/static/styles.css")
                 assert r.status_code == 200
@@ -116,10 +121,19 @@ def test_web_login_csrf_and_crud(tmp_path):
 
                 r = await c.post("/ui/api/endpoints", headers={
                     "X-CSRF-Token": csrf}, json={
-                    "name": "mockup", "url": "http://127.0.0.1:1/v1"})
+                    "name": "mockup", "url": "http://127.0.0.1:1/v1",
+                    "park_token": "park-secret-1"})
                 assert r.status_code == 201, r.text
                 ep = r.json()
                 assert ep["name"] == "mockup"
+                assert ep["park_token"] == "park-secret-1"
+
+                r = await c.patch(f"/ui/api/endpoints/{ep['id']}", headers={
+                    "X-CSRF-Token": csrf}, json={
+                    "park_token": "park-secret-2"})
+                assert r.status_code == 200, r.text
+                assert r.json()["park_token"] == "park-secret-2"
+                assert reg.get(ep["id"]).park_token == "park-secret-2"
 
                 r = await c.post("/ui/api/default-model", headers={
                     "X-CSRF-Token": csrf}, json={"model": "model-alpha"})

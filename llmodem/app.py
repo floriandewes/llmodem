@@ -176,40 +176,45 @@ class AddEditModal(ModalScreen[Optional[dict]]):
         url = self.ep.base_url if self.ep else ""
         name = self.ep.name if self.ep else ""
         key = self.ep.api_key if self.ep else ""
-        yield Container(
-            Label(title, classes="modal-title"),
-            Label("URL (e.g. 192.168.1.10:8000 — /v1 added automatically)"),
-            Input(url, placeholder="host:port or url", id="f-url"),
-            Static("", id="f-preview", classes="preview"),
-            Label("Name (optional; defaults to host:port)"),
-            Input(name, placeholder="endpoint name", id="f-name"),
-            Label("API key (optional)"),
-            Input(key, password=True, id="f-key"),
-            Select(
-                [("scrape /metrics on", True), ("scrape /metrics off", False)],
-                value=bool(self.ep.extra.get("scrape_metrics", True)) if self.ep else True,
-                id="f-metrics", prompt="Prometheus /metrics",
-            ),
-            Label("Service (auto detects from the model name)"),
-            Select(
-                [("auto (detect from name)", "auto"),
-                 ("chat", "chat"),
-                 ("audio (speech-to-text)", "audio"),
-                 ("embedding", "embedding"),
-                 ("image", "image")],
-                value=self.ep.service if self.ep else "auto",
-                allow_blank=False,
-                id="f-service", prompt="service",
-            ),
-            Horizontal(
+        park_token = self.ep.park_token if self.ep else ""
+        with Container(classes="modal"):
+            yield Label(title, classes="modal-title")
+            with ScrollableContainer(id="endpoint-form-body"):
+                yield Label("URL (e.g. 192.168.1.10:8000 — /v1 added automatically)")
+                yield Input(url, placeholder="host:port or url", id="f-url")
+                yield Static("", id="f-preview", classes="preview")
+                yield Label("Name (optional; defaults to host:port)")
+                yield Input(name, placeholder="endpoint name", id="f-name")
+                yield Label("API key (optional)")
+                yield Input(key, password=True, id="f-key")
+                yield Label("Park token (optional; for /admin/park)")
+                yield Input(park_token, password=True,
+                            placeholder="falls back to TF_PARK_TOKEN",
+                            id="f-park-token")
+                yield Select(
+                    [("scrape /metrics on", True), ("scrape /metrics off", False)],
+                    value=bool(self.ep.extra.get("scrape_metrics", True)) if self.ep else True,
+                    id="f-metrics", prompt="Prometheus /metrics",
+                )
+                yield Label("Service (auto detects from the model name)")
+                yield Select(
+                    [("auto (detect from name)", "auto"),
+                     ("chat", "chat"),
+                     ("audio (speech-to-text)", "audio"),
+                     ("embedding", "embedding"),
+                     ("image", "image")],
+                    value=self.ep.service if self.ep else "auto",
+                    allow_blank=False,
+                    id="f-service", prompt="service",
+                )
+            yield Horizontal(
                 Static("", classes="spacer"),
                 Static("[b]Enter[/b] save    [dim]Esc[/dim] cancel", id="f-hint"),
                 classes="modal-foot",
-            ),
-            classes="modal",
-        )
+            )
 
     def on_mount(self) -> None:
+        self.query_one("#endpoint-form-body", ScrollableContainer).can_focus = False
         self.query_one("#f-url", Input).focus()
         self.query_one("#f-url", Input).cursor_position = len(self.query_one("#f-url", Input).value)
 
@@ -239,7 +244,7 @@ class AddEditModal(ModalScreen[Optional[dict]]):
             preview.update(f"[red]{e}[/red]")
 
     def on_input_submitted(self, ev: Input.Submitted) -> None:
-        if ev.input.id in ("f-url", "f-name", "f-key"):
+        if ev.input.id in ("f-url", "f-name", "f-key", "f-park-token"):
             self._try_save()
 
     def _try_save(self, *_):
@@ -250,12 +255,14 @@ class AddEditModal(ModalScreen[Optional[dict]]):
             return
         name = self.query_one("#f-name", Input).value.strip()
         key = self.query_one("#f-key", Input).value
+        park_token = self.query_one("#f-park-token", Input).value.strip()
         scrape = self.query_one("#f-metrics", Select).value
         service = self.query_one("#f-service", Select).value
         self._submitted = True
         proposed = name or suggest_name(url)
         self.dismiss({"url": url, "name": proposed,
-                      "api_key": key, "scrape_metrics": bool(scrape),
+                      "api_key": key, "park_token": park_token,
+                      "scrape_metrics": bool(scrape),
                       "service": service if isinstance(service, str) else "auto"})
 
     def action_cancel(self) -> None:
@@ -291,6 +298,43 @@ class ConfirmModal(ModalScreen[bool]):
 
     def action_no(self) -> None:
         self.dismiss(False)
+
+
+class QuitModal(ConfirmModal):
+    """Quit confirmation; `,` stops both TUI and daemon when daemon-backed."""
+
+    BINDINGS = ConfirmModal.BINDINGS + [
+        Binding("comma", "yes_all", "Quit TUI and daemon"),
+    ]
+
+    def __init__(self, message: str, *, allow_daemon_stop: bool = False,
+                 **kw) -> None:
+        super().__init__(message, **kw)
+        self.allow_daemon_stop = allow_daemon_stop
+
+    def compose(self) -> ComposeResult:
+        foot = (
+            "[b]y[/b] = quit TUI    "
+            "[b],[/b] = quit TUI + daemon    "
+            "[b]n[/b] / [b]enter[/b] / [b]esc[/b] = cancel"
+            if self.allow_daemon_stop else
+            "[b]y[/b] = yes    [b]n[/b] / [b]enter[/b] / [b]esc[/b] = no"
+        )
+        yield Container(
+            Label(self.message),
+            Static(foot, classes="modal-foot"),
+            classes="modal confirm",
+        )
+
+    def action_yes(self) -> None:
+        self.dismiss("tui")
+
+    def action_no(self) -> None:
+        self.dismiss(None)
+
+    def action_yes_all(self) -> None:
+        if self.allow_daemon_stop:
+            self.dismiss("all")
 
 
 class ChatModal(ModalScreen):
@@ -467,7 +511,7 @@ def _help_rows(remote: bool) -> "list[tuple[str, str]]":
     """
     rows = list(_HELP_ROWS)
     if remote:
-        quit_desc = "Close this terminal UI only (daemon keeps running)"
+        quit_desc = "Close TUI (y) or quit TUI + daemon (,) after pressing q"
     else:
         quit_desc = "Quit llmodem (embedded proxy stops too)"
     return [(k, quit_desc if k == "q" else d) for k, d in rows]
@@ -498,9 +542,10 @@ class HelpModal(ModalScreen[None]):
         lines = "\n".join(f"{k:<{width}}   {d}" for k, d in rows)
         if self.remote:
             note = (
-                "This is only the terminal UI. Closing it does not stop "
-                "llmodem: the daemon, proxy, checker, and web UI keep "
-                "running. Use `llmodem stop` to shut the daemon down."
+                "This is only the terminal UI. Closing it with `q` -> `y` "
+                "does not stop llmodem: the daemon, proxy, checker, and web UI "
+                "keep running. Press `q` then `,` (or run `llmodem stop`) to "
+                "shut the daemon down."
             )
         else:
             note = (
@@ -824,6 +869,7 @@ class LlmodemApp(App):
     .chat-modal #chat-model { max-width: 60; }
     .help-body { color: $text; }
     #help-body { height: 1fr; }
+    #endpoint-form-body { height: 1fr; }
     .help-note { color: $text-muted; margin-top: 1; }
     #inspect-body { height: 1fr; }
     .inspect-label { margin-top: 1; color: #9aa; }
@@ -1252,6 +1298,7 @@ class LlmodemApp(App):
                 return
             ep = self.backend.add_endpoint(
                 name=res["name"], url=res["url"], api_key=res["api_key"],
+                park_token=res.get("park_token", ""),
                 scrape_metrics=res["scrape_metrics"],
                 service=res.get("service", "auto"))
             self._refresh_all()
@@ -1269,6 +1316,7 @@ class LlmodemApp(App):
             self.backend.update_endpoint(
                 ep.id, name=res["name"], url=res["url"],
                 api_key=res["api_key"],
+                park_token=res.get("park_token", ""),
                 scrape_metrics=res["scrape_metrics"],
                 service=res.get("service", ep.service))
             self._refresh_all()
@@ -1484,19 +1532,33 @@ class LlmodemApp(App):
         """No-op sink for legend-only bindings (never reached in practice)."""
 
     async def action_quit(self) -> None:  # noqa: D102
-        def _done(ok: Optional[bool]) -> None:
-            if ok:
+        is_remote = bool(getattr(self.backend, "is_remote", False))
+
+        def _done(choice: Optional[str]) -> None:
+            if choice == "tui":
                 self.exit()
+            elif choice == "all":
+                async def _stop_both() -> None:
+                    try:
+                        await asyncio.to_thread(self.backend.shutdown_daemon)
+                    except Exception as e:  # noqa: BLE001
+                        log.exception("daemon shutdown failed")
+                        self.notify(f"daemon stop failed: {e}", severity="error")
+                        return
+                    self.exit()
+
+                self.run_worker(_stop_both(), group="quit", exclusive=True)
 
         # Be explicit about what `q` closes: in the production daemon-backed
-        # mode it only detaches this terminal UI; the proxy/checker/web UI are
-        # owned by the separate daemon process and keep running.
-        if getattr(self.backend, "is_remote", False):
+        # mode `y` only detaches this terminal UI (the proxy/checker/web UI
+        # stay running), while `,` stops both the TUI and the daemon.
+        if is_remote:
             message = (
                 "Close the llmodem terminal UI?\n\n"
                 "[dim]The llmodem daemon keeps running: proxy, checker, "
-                "and web UI stay available. Use `llmodem stop` to shut the "
-                "daemon down.[/dim]"
+                "and web UI stay available.[/dim]\n\n"
+                "Press [b]y[/b] to close only the TUI, or [b],[/b] (comma) "
+                "to shut down both the TUI and the daemon (same as `llmodem stop`)."
             )
         else:
             message = (
@@ -1506,8 +1568,9 @@ class LlmodemApp(App):
             )
 
         # Quit confirmation is keyboard-only and defaults to *No* (Enter = no),
-        # so a stray q won't tear the app down; confirm with y.
-        self.push_screen(ConfirmModal(message), _done)
+        # so a stray q won't tear the app down; confirm with y (or `,` for both).
+        self.push_screen(
+            QuitModal(message, allow_daemon_stop=is_remote), _done)
 
 
 def main() -> None:

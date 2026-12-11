@@ -567,6 +567,7 @@ function openEndpointDialog(ep) {
   $("#endpoint-url").value = ep ? ep.base_url : "";
   $("#endpoint-name").value = ep ? ep.name : "";
   $("#endpoint-key").value = ep ? ep.api_key || "" : "";
+  $("#endpoint-park-token").value = ep ? ep.park_token || "" : "";
   $("#endpoint-service").value = ep ? ep.service || "auto" : "auto";
   $("#endpoint-scrape").checked = ep
     ? ep.scrape_metrics !== false
@@ -751,6 +752,7 @@ function bindEvents() {
       url: $("#endpoint-url").value,
       name: $("#endpoint-name").value,
       api_key: $("#endpoint-key").value,
+      park_token: $("#endpoint-park-token").value.trim(),
       service: $("#endpoint-service").value,
       scrape_metrics: $("#endpoint-scrape").checked,
     };
