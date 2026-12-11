@@ -265,6 +265,7 @@ class Endpoint:
         name: str,
         base_url: str,
         api_key: str = "",
+        park_token: str = "",
         enabled: bool = True,
         endpoint_id: Optional[str] = None,
         order: int = 0,
@@ -275,6 +276,7 @@ class Endpoint:
         self.name = name
         self.base_url = normalize_url(base_url)
         self.api_key = api_key
+        self.park_token = park_token
         self.enabled = enabled
         self.order = order
         # Explicit service declaration: "auto" uses the name heuristic, the
@@ -309,6 +311,7 @@ class Endpoint:
             "name": self.name,
             "base_url": self.base_url,
             "api_key": self.api_key,
+            "park_token": self.park_token,
             "enabled": self.enabled,
             "order": self.order,
             "service": self.service,
@@ -323,6 +326,7 @@ class Endpoint:
             name=d.get("name", "unnamed"),
             base_url=d.get("base_url", ""),
             api_key=d.get("api_key", ""),
+            park_token=str(d.get("park_token", "") or ""),
             enabled=d.get("enabled", True),
             endpoint_id=d.get("id"),
             order=d.get("order", 0),
@@ -736,9 +740,10 @@ class Registry:
         return reg
 
     # ---- CRUD ----
-    def add(self, name: str, base_url: str, api_key: str = "") -> Endpoint:
+    def add(self, name: str, base_url: str, api_key: str = "",
+            park_token: str = "") -> Endpoint:
         ep = Endpoint(name=name, base_url=base_url, api_key=api_key,
-                      order=len(self.endpoints))
+                      park_token=park_token, order=len(self.endpoints))
         with self._lock:
             self.endpoints.append(ep)
             self._reindex_orders()

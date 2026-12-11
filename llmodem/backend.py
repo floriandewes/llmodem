@@ -68,9 +68,10 @@ class LocalBackend:
 
     # ---- mutations (same behaviour the TUI used to perform directly) ----
     def add_endpoint(self, *, name: str, url: str, api_key: str = "",
-                     scrape_metrics: bool = True,
+                     park_token: str = "", scrape_metrics: bool = True,
                      service: str = "auto") -> Any:
-        ep = self.reg.add(name, url, api_key)
+        ep = self.reg.add(name, url, api_key,
+                          park_token=(park_token or "").strip())
         ep.extra["scrape_metrics"] = bool(scrape_metrics)
         ep.service = service
         self.reg.save()
@@ -89,6 +90,8 @@ class LocalBackend:
             ep.base_url = str(fields["base_url"])
         if "api_key" in fields:
             ep.api_key = str(fields["api_key"] or "")
+        if "park_token" in fields:
+            ep.park_token = str(fields["park_token"] or "").strip()
         if "enabled" in fields:
             ep.enabled = bool(fields["enabled"])
         if "service" in fields:
@@ -156,6 +159,9 @@ class LocalBackend:
     def access_detail(self, record_id: str) -> Optional[AccessRecord]:
         return self.stats.get_record(record_id)
 
+    def shutdown_daemon(self) -> None:
+        return None
+
     def daemon_logs_since(self, after: int) -> tuple[list[dict], int]:
         # Local mode already displays its own captured log buffer.
         return [], after
@@ -194,9 +200,10 @@ class DaemonBackend:
         self.refresh()
 
     def add_endpoint(self, *, name: str, url: str, api_key: str = "",
-                     scrape_metrics: bool = True,
+                     park_token: str = "", scrape_metrics: bool = True,
                      service: str = "auto") -> Any:
         self.client.add_endpoint(name=name, url=url, api_key=api_key,
+                                 park_token=park_token,
                                  scrape_metrics=scrape_metrics,
                                  service=service)
         self.refresh()
@@ -238,6 +245,9 @@ class DaemonBackend:
     def update_settings(self, values: dict) -> None:
         self.client.update_settings(values)
         self.refresh()
+
+    def shutdown_daemon(self) -> None:
+        self.client.shutdown()
 
     def access_detail(self, record_id: str) -> Optional[AccessRecord]:
         try:

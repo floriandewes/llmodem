@@ -112,11 +112,12 @@ class ControlClient:
 
     # ---- commands ----
     def add_endpoint(self, *, name: str, url: str, api_key: str = "",
-                     scrape_metrics: bool = True,
+                     park_token: str = "", scrape_metrics: bool = True,
                      service: str = "auto") -> dict:
         return self._request("POST", "/endpoints", json_body={
             "name": name, "url": url, "api_key": api_key,
-            "scrape_metrics": scrape_metrics, "service": service,
+            "park_token": park_token, "scrape_metrics": scrape_metrics,
+            "service": service,
         })
 
     def update_endpoint(self, ep_id: str, **fields: Any) -> dict:

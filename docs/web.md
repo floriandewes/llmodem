@@ -28,6 +28,8 @@ Closing the tab leaves the proxy running.
 
 An API key is optional. When set, that backend receives it instead of the key your client sent.
 
+A **Park token** is optional. When set, parking a model on that backend sends it as the `Authorization: Bearer` token to `/admin/park` instead of `TF_PARK_TOKEN`.
+
 **Service** stays on **Auto** unless the server is unusual. Set it to **Audio** for a speech-to-text checkpoint whose name does not look like Whisper. Chat stays on chat models. Transcriptions stay on audio models.
 
 **Up** and **Down** set priority. When two backends are equally busy, the one higher in the list is used.
