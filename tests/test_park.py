@@ -263,3 +263,36 @@ def test_inkling_and_qwen_ports_stay_on_the_requested_model():
     assert _spark_park_endpoint(Ep("http://10.10.1.101:8890/v1"))
     assert _spark_park_endpoint(Ep("http://10.10.1.101:8891/v1"))
     assert not _spark_park_endpoint(Ep("http://10.10.1.11:8002/v1"))
+
+
+def test_endpoint_park_token_per_endpoint_and_env_fallback(tmp_path, monkeypatch):
+    cfg = Path(tmp_path) / "config.json"
+    reg = Registry(path=cfg)
+    ep1 = reg.add("glm", "http://10.10.1.101:8888/v1", park_token="tok-glm")
+    ep1.models = ["GLM-5.3"]
+    ep2 = reg.add("ds", "http://10.10.1.101:8890/v1")
+    ep2.models = ["GLM-5.3"]
+
+    reloaded = Registry(path=cfg)
+    assert reloaded.get(ep1.id).park_token == "tok-glm"
+    assert reloaded.get(ep2.id).park_token == ""
+
+    monkeypatch.setenv("TF_PARK_TOKEN", "tok-env")
+    seen = []
+
+    def post(url, body, token, timeout):
+        seen.append((url, token))
+        return 200, OK
+
+    park_model(reg, "GLM-5.3", post=post)
+    assert seen == [
+        ("http://10.10.1.101:8888/admin/park", "tok-glm"),
+        ("http://10.10.1.101:8890/admin/park", "tok-env"),
+    ]
+
+    seen.clear()
+    park_model(reg, "GLM-5.3", token="override", post=post)
+    assert seen == [
+        ("http://10.10.1.101:8888/admin/park", "override"),
+        ("http://10.10.1.101:8890/admin/park", "override"),
+    ]

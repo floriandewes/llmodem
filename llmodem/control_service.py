@@ -81,11 +81,12 @@ class ControlService:
             url = normalize_url(str(data.get("url", "")))
             name = str(data.get("name", "")).strip() or suggest_name(url)
             api_key = str(data.get("api_key", "") or "")
+            park_token = str(data.get("park_token", "") or "").strip()
             service = str(data.get("service", "auto") or "auto")
             if service not in ENDPOINT_SERVICES:
                 raise ValueError(f"invalid service: {service!r}")
             scrape = bool(data.get("scrape_metrics", True))
-            ep = self.registry.add(name, url, api_key)
+            ep = self.registry.add(name, url, api_key, park_token=park_token)
             ep.extra["scrape_metrics"] = scrape
             ep.service = service
             self.registry.save()
@@ -111,6 +112,8 @@ class ControlService:
                 ep.base_url = normalize_url(str(data["base_url"]))
             if "api_key" in data:
                 ep.api_key = str(data["api_key"] or "")
+            if "park_token" in data:
+                ep.park_token = str(data["park_token"] or "").strip()
             if "enabled" in data:
                 ep.enabled = bool(data["enabled"])
             if "service" in data:

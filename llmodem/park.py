@@ -135,13 +135,14 @@ def park_model(registry, model: str, *, token: Optional[str] = None,
                sleep: Optional[SleepFn] = None) -> dict:
     """Shed the ranks of every enabled endpoint that serves ``model``.
 
-    The registry is not modified: the model stays listed.
+    The registry is not modified: the model stays listed. An endpoint's
+    configured ``park_token`` takes precedence over ``TF_PARK_TOKEN`` unless
+    an explicit ``token`` override is passed.
     """
     model = (model or "").strip()
     if not model:
         raise ParkError("model is required", status=400, code="invalid_model")
-    if token is None:
-        token = os.environ.get("TF_PARK_TOKEN", "")
+    env_token = os.environ.get("TF_PARK_TOKEN", "")
     if post is None:
         post = default_post
     if sleep is None:
@@ -153,6 +154,9 @@ def park_model(registry, model: str, *, token: Optional[str] = None,
     parked = []
     for ep in endpoints:
         url = admin_park_url(ep.base_url)
-        detail = park_admin(url, token=token, post=post, sleep=sleep)
+        ep_token = token if token is not None else (
+            (getattr(ep, "park_token", "") or "").strip() or env_token
+        )
+        detail = park_admin(url, token=ep_token, post=post, sleep=sleep)
         parked.append({"endpoint": ep.name, "url": url, **detail})
     return {"model": model, "parked": parked}

@@ -185,8 +185,10 @@ def test_daemon_endpoint_crud_probe_and_access(tmp_path):
 
     try:
         with _daemon(tmp_path) as (proc, client, health, proxy_port, mgmt_port):
-            ep = client.add_endpoint(name="mockup", url=base + "/v1")
+            ep = client.add_endpoint(name="mockup", url=base + "/v1",
+                                     park_token="daemon-park-1")
             assert ep["name"] == "mockup"
+            assert ep["park_token"] == "daemon-park-1"
             assert ep["runtime"]["online"] is None
 
             probe = client.check_now()
@@ -229,8 +231,10 @@ def test_daemon_endpoint_crud_probe_and_access(tmp_path):
 
             # edit / disable / delete
             upd = client.update_endpoint(ep["id"], name="renamed",
+                                         park_token="daemon-park-2",
                                          enabled=False)
             assert upd["name"] == "renamed" and upd["enabled"] is False
+            assert upd["park_token"] == "daemon-park-2"
             client.delete_endpoint(ep["id"])
             assert client.state()["registry"]["endpoints"] == []
     finally:
@@ -420,3 +424,38 @@ def test_management_toggle_model_keeps_config(tmp_path):
             await server.stop()
 
     asyncio.run(go())
+
+
+def test_remote_tui_comma_on_quit_stops_both_tui_and_daemon(tmp_path):
+    with _daemon(tmp_path) as (proc, client, health, proxy_port, mgmt_port):
+        async def go():
+            app = LlmodemApp(client=client)
+            async with app.run_test(size=(140, 40)) as pilot:
+                await pilot.pause(0.4)
+                # Comma on the main screen must NOT quit or stop the daemon.
+                await pilot.press("comma")
+                await pilot.pause(0.2)
+                assert getattr(app, "_exit", False) is False
+                assert client.health()["status"] == "ok"
+
+                # Press q to open the quit modal; verify instructions mention `,`.
+                await pilot.press("q")
+                await pilot.pause(0.2)
+                assert "comma" in app.screen.message
+                foot = app.screen.query_one(".modal-foot").render().plain
+                assert "," in foot and "daemon" in foot
+
+                # Press comma inside the quit modal -> exits TUI and daemon.
+                await pilot.press("comma")
+                await pilot.pause(0.5)
+                assert getattr(app, "_exit", False) is True
+
+        asyncio.run(go())
+        rc = proc.wait(timeout=10)
+        assert rc == 0
+        fresh = ControlClient("127.0.0.1", mgmt_port, timeout=1.0)
+        try:
+            with pytest.raises(ControlError):
+                fresh.health()
+        finally:
+            fresh.close()

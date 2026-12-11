@@ -138,6 +138,9 @@ def test_tui_smoke_and_r_probes_and_chat(tmp_path):
                 assert reg.unavailable_model_policy == "error"
 
                 # ---- quit: keyboard-only, no buttons, Enter = No ----
+                await pilot.press("comma")  # ignored outside quit modal
+                await pilot.pause(0.1)
+                assert getattr(app, "_exit", False) is False
                 await pilot.press("q")
                 await pilot.pause(0.3)
                 from llmodem.app import ConfirmModal
@@ -145,6 +148,9 @@ def test_tui_smoke_and_r_probes_and_chat(tmp_path):
                 assert not app.screen.query("Button")
                 # Embedded mode must not claim the daemon keeps running.
                 assert "Embedded mode" in app.screen.message
+                await pilot.press("comma")  # no-op in embedded mode
+                await pilot.pause(0.2)
+                assert getattr(app, "_exit", False) is False
                 await pilot.press("enter")  # No -> stays alive
                 await pilot.pause(0.3)
                 assert getattr(app, "_exit", False) is False
@@ -1425,4 +1431,54 @@ def test_p_parks_only_in_models_window_and_keeps_the_model(tmp_path, monkeypatch
             body = app.screen.query_one(".help-body").render().plain
             assert ("p", "Park the selected model (MODELS window)") in _HELP_ROWS
             assert "p" in body and "Park the selected model (MODELS window)" in body
+    _run(go())
+
+
+def test_add_and_edit_modal_park_token_saves(tmp_path):
+    """The TUI add/edit endpoint modal creates and updates per-endpoint park_token."""
+    from llmodem.app import AddEditModal, LlmodemApp
+
+    async def go():
+        cfg = Path(tmp_path) / "config.json"
+        reg = Registry(path=cfg)
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            modal = app.screen
+            assert isinstance(modal, AddEditModal)
+            modal.query_one("#f-url").value = "10.0.0.10:8888"
+            await pilot.pause(0.15)
+            modal.query_one("#f-name").value = "spark-glm"
+            park_in = modal.query_one("#f-park-token")
+            park_in.value = "  ep-park-1  "
+            park_in.focus()
+            await pilot.pause(0.1)
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+
+            ep = reg.get_by_name("spark-glm")
+            assert ep is not None
+            assert ep.park_token == "ep-park-1"
+            assert Registry(path=cfg).get(ep.id).park_token == "ep-park-1"
+
+            # Edit the endpoint and verify the existing park token is populated
+            # and can be updated.
+            await pilot.press("e")
+            await pilot.pause(0.2)
+            edit_modal = app.screen
+            assert isinstance(edit_modal, AddEditModal)
+            edit_park = edit_modal.query_one("#f-park-token")
+            assert edit_park.value == "ep-park-1"
+            edit_park.value = "ep-park-2"
+            edit_park.focus()
+            await pilot.pause(0.1)
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+
+            assert reg.get(ep.id).park_token == "ep-park-2"
+            assert Registry(path=cfg).get(ep.id).park_token == "ep-park-2"
     _run(go())
