@@ -150,6 +150,7 @@ class WebServer:
         app.router.add_post("/ui/api/endpoints/{ep_id}/move",
                             self._move_endpoint)
         app.router.add_post("/ui/api/models/move", self._move_model)
+        app.router.add_post("/ui/api/models/park", self._park_model)
         app.router.add_post("/ui/api/models/enabled", self._model_enabled)
         app.router.add_post("/ui/api/default-model", self._default_model)
         app.router.add_patch("/ui/api/settings", self._settings)
@@ -311,6 +312,17 @@ class WebServer:
             return web.json_response(self.service.move_model(
                 str(data.get("model", "")), int(data.get("delta", 0))))
         except (ValueError, TypeError) as e:
+            return _error(str(e), status=400, code="invalid_model")
+        except ControlError as e:
+            return self._service_error(e)
+
+    async def _park_model(self, request: web.Request) -> web.Response:
+        try:
+            data = await self._json(request)
+            result = await asyncio.to_thread(
+                self.service.park_model, str(data.get("model", "")))
+            return web.json_response(result)
+        except ValueError as e:
             return _error(str(e), status=400, code="invalid_model")
         except ControlError as e:
             return self._service_error(e)

@@ -19,6 +19,8 @@
   --ok-bg: rgba(27, 127, 74, 0.1);
   --bad: #c43832;
   --bad-bg: rgba(196, 56, 50, 0.08);
+  --warn: #a66000;
+  --warn-bg: rgba(180, 105, 14, 0.12);
   --shadow: 0 16px 48px rgba(20, 20, 24, 0.12);
   --radius: 12px;
   --sans: "SF Pro Text", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
@@ -621,6 +623,11 @@ tr.access-done td {
 .status-accent {
   color: var(--accent);
   background: rgba(60, 110, 224, 0.1);
+}
+
+.status-parked {
+  color: var(--warn);
+  background: var(--warn-bg);
 }
 
 .tag {

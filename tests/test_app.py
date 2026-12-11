@@ -1482,3 +1482,69 @@ def test_add_and_edit_modal_park_token_saves(tmp_path):
             assert reg.get(ep.id).park_token == "ep-park-2"
             assert Registry(path=cfg).get(ep.id).park_token == "ep-park-2"
     _run(go())
+
+
+def test_models_window_shows_park_state(tmp_path, monkeypatch):
+    """MODELS and ENDPOINTS tables display parked / partial / active / disabled states."""
+    from llmodem.app import LlmodemApp
+
+    def fake_park(registry, model, **_kwargs):
+        for ep in registry.find_endpoints_with_model(model):
+            ep.park_state = "parked"
+        return {"model": model, "parked": []}
+
+    async def fake_check(self, ep):
+        return None
+
+    monkeypatch.setattr("llmodem.backend.run_park", fake_park)
+    monkeypatch.setattr("llmodem.checker.Checker._check", fake_check)
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        e1 = reg.add("glm-1", "http://127.0.0.1:18888/v1")
+        e2 = reg.add("glm-2", "http://127.0.0.1:18890/v1")
+        e1.online = True
+        e2.online = True
+        e1.models = ["GLM-5.3"]
+        e2.models = ["GLM-5.3"]
+        e1.park_state = "active"
+        e2.park_state = "active"
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            mt = app.query_one("#models-table")
+            et = app.query_one("#endpoints-table")
+            cols = [c.label.plain if hasattr(c.label, "plain") else str(c.label)
+                    for c in mt.ordered_columns]
+            assert any("STATE" in c for c in cols), cols
+
+            def row_text(tbl, key):
+                idx = tbl.get_row_index(key)
+                return " ".join(c.plain if hasattr(c, "plain") else str(c)
+                                for c in tbl.get_row_at(idx))
+
+            assert "active" in row_text(mt, "GLM-5.3")
+
+            # Partial park (1 of 2 endpoints)
+            e1.park_state = "parked"
+            app._refresh_all()
+            await pilot.pause(0.1)
+            assert "parked (1/2)" in row_text(mt, "GLM-5.3")
+            assert "parked" in row_text(et, e1.id)
+
+            # Pressing p in MODELS parks all endpoints serving the model
+            await pilot.press("tab")
+            await pilot.pause(0.1)
+            await pilot.press("p")
+            await pilot.pause(0.3)
+            assert "parked" in row_text(mt, "GLM-5.3")
+            assert "parked (1/2)" not in row_text(mt, "GLM-5.3")
+            assert "parked" in row_text(et, e2.id)
+
+            # Disabling takes precedence and shows disabled
+            await pilot.press("d")
+            await pilot.pause(0.2)
+            assert "disabled" in row_text(mt, "GLM-5.3")
+    _run(go())

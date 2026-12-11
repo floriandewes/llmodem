@@ -296,3 +296,174 @@ def test_endpoint_park_token_per_endpoint_and_env_fallback(tmp_path, monkeypatch
         ("http://10.10.1.101:8888/admin/park", "override"),
         ("http://10.10.1.101:8890/admin/park", "override"),
     ]
+
+
+def test_park_state_tracks_park_and_restores_on_error(tmp_path):
+    reg, ep = _registry(tmp_path)
+    ep.park_state = "active"
+    seen_during = []
+
+    def post_ok(url, body, token, timeout):
+        seen_during.append(ep.park_state)
+        return 200, OK
+
+    park_model(reg, "GLM-5.3", token="tok", post=post_ok)
+    assert seen_during == ["parking"]
+    assert ep.park_state == "parked"
+    assert reg.model_park_state("GLM-5.3") == "parked"
+
+    def post_fail(url, body, token, timeout):
+        return 500, '{"error":{"message":"boom"}}'
+
+    with pytest.raises(ParkError):
+        park_model(reg, "GLM-5.3", token="tok", post=post_fail)
+    assert ep.park_state == "parked"
+
+
+def test_model_park_state_aggregation(tmp_path):
+    reg = Registry(path=Path(tmp_path) / "config.json")
+    e1 = reg.add("ep1", "http://127.0.0.1:8888/v1")
+    e2 = reg.add("ep2", "http://127.0.0.1:8890/v1")
+    e1.models = ["GLM"]
+    e2.models = ["GLM"]
+    assert reg.model_park_state("GLM") is None
+
+    e1.park_state = "active"
+    assert reg.model_park_state("GLM") == "active"
+
+    e1.park_state = "parked"
+    assert reg.model_park_state("GLM") == "parked (1/2)"
+
+    e2.park_state = "parked"
+    assert reg.model_park_state("GLM") == "parked"
+
+    e2.park_state = "loading"
+    assert reg.model_park_state("GLM") == "loading"
+
+    e1.park_state = "parking"
+    assert reg.model_park_state("GLM") == "parking"
+
+    reg.set_model_enabled("GLM", False)
+    assert reg.model_park_state("GLM") == "disabled"
+
+
+def test_checker_updates_park_state_from_metrics_and_get_admin_park(tmp_path):
+    from aiohttp import web
+    from _helpers import serve
+    from llmodem.checker import Checker
+
+    state = {"mode": "metrics", "resident_mask": 0, "admin_gets": 0}
+
+    async def models_h(_req):
+        return web.json_response({"object": "list", "data": [{"id": "GLM-5.3"}]})
+
+    async def metrics_h(_req):
+        if state["mode"] == "metrics":
+            return web.Response(
+                text=f"tensorfold:resident_mask {state['resident_mask']}\n")
+        return web.Response(text="vllm:num_requests_running 0\n")
+
+    async def admin_park_h(_req):
+        state["admin_gets"] += 1
+        if state["mode"] == "unsupported":
+            return web.Response(status=404)
+        return web.json_response({"resident_mask": state["resident_mask"]})
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models_h)
+    app.router.add_get("/metrics", metrics_h)
+    app.router.add_get("/admin/park", admin_park_h)
+
+    async def go():
+        async with serve(app) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            ep = reg.add("glm", base + "/v1", park_token="tok")
+            checker = Checker(reg)
+            try:
+                # 1) Metrics exposes resident_mask=0 -> parked (no GET /admin/park needed)
+                await checker._check(ep)
+                assert ep.park_state == "parked"
+                assert state["admin_gets"] == 0
+
+                # 2) Metrics exposes resident_mask=3 -> active
+                state["resident_mask"] = 3
+                await checker._check(ep)
+                assert ep.park_state == "active"
+
+                # 3) No metric -> falls back to GET /admin/park
+                state["mode"] = "admin"
+                state["resident_mask"] = 0
+                await checker._check(ep)
+                assert ep.park_state == "parked"
+                assert state["admin_gets"] == 1
+
+                # 4) 404 on GET /admin/park caches unsupported so it stops polling
+                state["mode"] = "unsupported"
+                await checker._check(ep)
+                await checker._check(ep)
+                assert state["admin_gets"] == 2
+            finally:
+                await checker.stop()
+
+    asyncio.run(go())
+
+
+def test_proxy_updates_park_state_on_503_and_200(tmp_path, monkeypatch):
+    from aiohttp import web
+    from _helpers import free_port, serve
+    from llmodem.proxy import Proxy
+    from llmodem.stats import Stats
+
+    monkeypatch.setattr("llmodem.proxy._spark_park_endpoint", lambda _ep: True)
+    calls = {"n": 0}
+    seen_during_503 = []
+    ep_ref = []
+
+    async def models_h(_req):
+        return web.json_response({"object": "list", "data": [{"id": "GLM-5.3"}]})
+
+    async def chat_h(_req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return web.json_response(
+                {"error": {"message": "parked; loading"}},
+                status=503,
+                headers={"Retry-After": "0.05"},
+            )
+        seen_during_503.append(ep_ref[0].park_state)
+        return web.json_response({
+            "id": "1",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+        })
+
+    upstream = web.Application()
+    upstream.router.add_get("/v1/models", models_h)
+    upstream.router.add_post("/v1/chat/completions", chat_h)
+
+    async def go():
+        async with serve(upstream) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            reg.proxy_host = "127.0.0.1"
+            reg.proxy_port = free_port()
+            ep = reg.add("glm", base + "/v1", park_token="tok")
+            ep.online = True
+            ep.models = ["GLM-5.3"]
+            ep.park_state = "parked"
+            ep_ref.append(ep)
+
+            proxy = Proxy(reg, Stats(), reg.proxy_host, reg.proxy_port)
+            await proxy.start()
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as c:
+                    r = await c.post(
+                        f"http://127.0.0.1:{reg.proxy_port}/v1/chat/completions",
+                        json={"model": "GLM-5.3", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    assert r.status_code == 200, r.text
+            finally:
+                await proxy.stop()
+            assert seen_during_503 == ["loading"]
+            assert ep.park_state == "active"
+
+    asyncio.run(go())

@@ -76,10 +76,12 @@ def test_web_static_assets_and_security_headers(tmp_path):
                 assert "Content-Security-Policy" in r.headers
                 assert r.headers["X-Content-Type-Options"] == "nosniff"
                 assert 'id="endpoint-park-token"' in r.text
+                assert "<th>State</th>" in r.text
 
                 r = await c.get("/static/app.js")
                 assert r.status_code == 200
                 assert "endpoint-park-token" in r.text
+                assert "modelParkState" in r.text
 
                 r = await c.get("/static/styles.css")
                 assert r.status_code == 200
@@ -174,6 +176,14 @@ def test_web_login_csrf_and_crud(tmp_path):
                 assert r.status_code == 200, r.text
                 assert r.json()["disabled_models"] == []
                 assert r.json()["default_model"] == "model-alpha"
+
+                # Web UI /ui/api/models/park endpoint
+                r = await c.post("/ui/api/models/park", json={
+                    "model": "model-alpha"})
+                assert r.status_code == 403  # CSRF enforced
+                r = await c.post("/ui/api/models/park", headers={
+                    "X-CSRF-Token": csrf}, json={"model": ""})
+                assert r.status_code == 400
 
                 r = await c.patch("/ui/api/settings", headers={
                     "X-CSRF-Token": csrf}, json={

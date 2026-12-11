@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from typing import Callable, Optional
 
@@ -20,6 +21,8 @@ import httpx
 from .endpoints import (Endpoint, Registry, DEFAULT_CHECK_INTERVAL,
                         detect_capabilities, SERVICE_CAPABILITIES)
 from . import metrics as metrics_mod
+from .park import (admin_park_url, is_park_endpoint, parse_park_status,
+                   request_headers as park_request_headers)
 
 log = logging.getLogger("llmodem.checker")
 
@@ -154,6 +157,7 @@ class Checker:
                     except Exception as e:  # noqa: BLE001
                         ep.metrics_error = str(e)
                         ep.metrics = {}
+                await self._update_park_state(ep)
                 return
             # non-200: reachable but not serving /models. A 5xx may just be a
             # busy worker, so treat it as soft; a 4xx is a hard misconfig.
@@ -185,6 +189,38 @@ class Checker:
                 and ep._probe_fail_streak < _PROBE_FAILURES_BEFORE_DOWN):
             return
         ep.online = False
+        if ep.park_state in ("loading", "parking"):
+            ep.park_state = None
+
+    async def _update_park_state(self, ep: Endpoint) -> None:
+        """Refresh ``ep.park_state`` from /metrics or GET /admin/park."""
+        m = (ep.metrics.get("metrics") or {})
+        state = parse_park_status(m)
+        if (state is None and is_park_endpoint(ep)
+                and not getattr(ep, "_park_probe_unsupported", False)):
+            token = (getattr(ep, "park_token", "") or "").strip() or os.environ.get(
+                "TF_PARK_TOKEN", "")
+            try:
+                r = await self._http().get(
+                    admin_park_url(ep.base_url),
+                    headers=park_request_headers(token),
+                    timeout=5.0,
+                )
+                if r.status_code == 200:
+                    try:
+                        state = parse_park_status(r.json())
+                    except Exception:  # noqa: BLE001
+                        state = None
+                elif r.status_code in (404, 405):
+                    ep._park_probe_unsupported = True
+            except Exception:  # noqa: BLE001 - optional probe; never fail health check
+                pass
+        if state == "active":
+            if ep.park_state != "parking":
+                ep.park_state = "active"
+        elif state == "parked":
+            if ep.park_state not in ("parking", "loading"):
+                ep.park_state = "parked"
 
     def _derive_tokens_rate(self, ep: Endpoint) -> None:
         """Convert a cumulative token counter into a tokens/s rate.

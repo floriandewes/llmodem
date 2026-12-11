@@ -293,6 +293,9 @@ class Endpoint:
         self.capabilities: dict[str, list[str]] = {}   # capability -> model ids
         self.metrics: dict[str, Any] = {}
         self.metrics_error: Optional[str] = None
+        # Runtime park status: None (unknown), "active", "parking", "parked", "loading".
+        self.park_state: Optional[str] = None
+        self._park_probe_unsupported: bool = False
         # Runtime token-counter state for deriving a tokens/s rate from
         # cumulative vLLM counters across check intervals. Not persisted.
         self._tokens_prev_total: Optional[float] = None
@@ -347,6 +350,7 @@ class Endpoint:
             "capabilities": {k: list(v) for k, v in self.capabilities.items()},
             "metrics": dict(self.metrics),
             "metrics_error": self.metrics_error,
+            "park_state": self.park_state,
         }
         return d
 
@@ -367,6 +371,9 @@ class Endpoint:
         metrics = runtime.get("metrics")
         self.metrics = dict(metrics) if isinstance(metrics, dict) else {}
         self.metrics_error = runtime.get("metrics_error")
+        ps = runtime.get("park_state")
+        self.park_state = (ps if ps in ("active", "parking", "parked", "loading")
+                           else None)
 
     @classmethod
     def from_snapshot(cls, d: dict[str, Any]) -> "Endpoint":
@@ -811,6 +818,27 @@ class Registry:
 
     def model_disabled(self, model: str) -> bool:
         return bool(model) and model in self.disabled_models
+
+    def model_park_state(self, model: str) -> Optional[str]:
+        """Aggregate parked/loading/active state for ``model`` across endpoints."""
+        if self.model_disabled(model):
+            return "disabled"
+        eps = self.find_endpoints_with_model(model)
+        if not eps:
+            return None
+        states = [getattr(ep, "park_state", None) for ep in eps]
+        if any(s == "parking" for s in states):
+            return "parking"
+        if any(s == "loading" for s in states):
+            return "loading"
+        parked_n = sum(1 for s in states if s == "parked")
+        if parked_n == len(eps):
+            return "parked"
+        if parked_n > 0:
+            return f"parked ({parked_n}/{len(eps)})"
+        if any(s == "active" for s in states):
+            return "active"
+        return None
 
     def set_model_enabled(self, model: str, enabled: bool) -> None:
         """Turn a model on or off without removing it.
