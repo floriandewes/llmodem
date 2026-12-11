@@ -23,6 +23,7 @@ import httpx
 
 # Whole-model shed: every rank the two recipes list in TF_PARK_NODES.
 PARK_NODES = ("spark-sgta", "spark-s0")
+SPARK_PARK_PORTS = (":8888", ":8889", ":8890", ":8891")
 # This process's lock name. The handler releases it before it answers.
 PARK_HOLDER = "llmodem"
 PARK_ATTEMPTS = 100
@@ -31,6 +32,28 @@ PARK_TIMEOUT_S = 1800.0
 
 PostFn = Callable[[str, bytes, str, float], tuple[Optional[int], str]]
 SleepFn = Callable[[float], None]
+
+
+def is_park_endpoint(ep) -> bool:
+    """True when ``ep`` is a Spark rank-park host or has a park token set."""
+    if (getattr(ep, "park_token", "") or "").strip():
+        return True
+    url = getattr(ep, "base_url", "") or ""
+    return any(port in url for port in SPARK_PARK_PORTS)
+
+
+def parse_park_status(data: object) -> Optional[str]:
+    """Derive ``'parked'`` or ``'active'`` from status/metrics fields."""
+    if not isinstance(data, dict):
+        return None
+    if data.get("parked") is not None:
+        return "parked" if bool(data["parked"]) else "active"
+    if data.get("resident_mask") is not None:
+        try:
+            return "parked" if int(data["resident_mask"]) == 0 else "active"
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 class ParkError(Exception):
@@ -157,6 +180,13 @@ def park_model(registry, model: str, *, token: Optional[str] = None,
         ep_token = token if token is not None else (
             (getattr(ep, "park_token", "") or "").strip() or env_token
         )
-        detail = park_admin(url, token=ep_token, post=post, sleep=sleep)
+        prev_state = getattr(ep, "park_state", None)
+        ep.park_state = "parking"
+        try:
+            detail = park_admin(url, token=ep_token, post=post, sleep=sleep)
+        except Exception:
+            ep.park_state = None if prev_state == "parking" else prev_state
+            raise
+        ep.park_state = parse_park_status(detail) or "parked"
         parked.append({"endpoint": ep.name, "url": url, **detail})
     return {"model": model, "parked": parked}

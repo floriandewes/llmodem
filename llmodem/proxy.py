@@ -34,6 +34,7 @@ from aiohttp import (web, ClientSession, ClientTimeout, ServerTimeoutError)
 
 from .endpoints import (Registry, Endpoint, DEFAULT_MODEL_ALIAS,
                         DEFAULT_PROXY_SOCK_READ_S, DEFAULT_PROXY_TOTAL_S)
+from .park import is_park_endpoint
 from .stats import Stats, AccessRecord
 
 log = logging.getLogger("llmodem.proxy")
@@ -665,10 +666,14 @@ class Proxy:
                             "retrying the same endpoint before changing model",
                             cand.name, self.registry.proxy_sock_read_s)
                         continue
+                    if cand.park_state == "loading":
+                        cand.park_state = None
                     break
                 except _UpstreamBusy as busy:
                     waited = (time.time() - started) if started else 0.0
                     if (relay is not None and relay.content_sent) or waited >= _PARK_WAIT_S:
+                        if is_park_endpoint(cand):
+                            cand.park_state = "parked"
                         return await self._park_still_busy(
                             request, requested_model, serve_model, action,
                             access, started, relay)
@@ -686,6 +691,8 @@ class Proxy:
                     attempts -= 1
                     continue
                 except _UpstreamFailed:
+                    if cand.park_state == "loading":
+                        cand.park_state = None
                     break
 
         # All eligible attempts failed at runtime. If this was the direct-match
@@ -997,6 +1004,8 @@ class Proxy:
                                  prompt=prompt, source_ip=source_ip,
                                  access=access, final=False)
                     if status == 503 and _spark_park_endpoint(ep):
+                        if ep.park_state != "parking":
+                            ep.park_state = "loading"
                         retry_after = 5.0
                         ra = up.headers.get("Retry-After", "")
                         try:
@@ -1025,6 +1034,11 @@ class Proxy:
                         requested_model, serve_model, note))
                     return web.Response(status=status, body=raw.encode("utf-8"),
                                         headers=resp_headers)
+
+                if (ep.park_state in ("parked", "loading")
+                        or is_park_endpoint(ep)):
+                    if ep.park_state != "parking":
+                        ep.park_state = "active"
 
                 up_sse = (up.headers.get("content-type") or "").startswith(
                     "text/event-stream")

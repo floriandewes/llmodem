@@ -201,7 +201,58 @@ function collectModels(reg) {
     model,
     endpoints: models.get(model),
     service: serviceLabel(reg, model),
+    state: modelParkState(reg, model),
   }));
+}
+
+function modelParkState(reg, model) {
+  if ((reg.disabled_models || []).includes(model)) return "disabled";
+  const states = [];
+  for (const ep of reg.endpoints || []) {
+    if (!ep.enabled) continue;
+    const runtime = ep.runtime || {};
+    if ((runtime.models || []).includes(model)) {
+      states.push(runtime.park_state || null);
+    }
+  }
+  if (!states.length) return null;
+  if (states.includes("parking")) return "parking";
+  if (states.includes("loading")) return "loading";
+  const parkedN = states.filter((s) => s === "parked").length;
+  if (parkedN === states.length) return "parked";
+  if (parkedN > 0) return `parked (${parkedN}/${states.length})`;
+  if (states.includes("active")) return "active";
+  return null;
+}
+
+function modelStateCell(stateText) {
+  const td = el("td");
+  if (!stateText) {
+    td.textContent = "—";
+    return td;
+  }
+  let label = stateText;
+  let cls = "status-up";
+  if (stateText === "disabled") {
+    label = "Disabled";
+    cls = "status-disabled";
+  } else if (stateText === "parking") {
+    label = "Parking…";
+    cls = "status-parked";
+  } else if (stateText === "loading") {
+    label = "Loading…";
+    cls = "status-accent";
+  } else if (stateText.startsWith("parked")) {
+    label = stateText === "parked" ? "Parked" : stateText.replace("parked", "Parked");
+    cls = "status-parked";
+  } else if (stateText === "active") {
+    label = "Active";
+    cls = "status-up";
+  }
+  const badge = el("span", null, `badge ${cls}`);
+  badge.append(el("span", "", "dot"), document.createTextNode(label));
+  td.append(badge);
+  return td;
 }
 
 function serviceLabel(reg, model) {
@@ -225,6 +276,15 @@ function endpointStatus(ep) {
     return { text: "Checking", cls: "status-checking", title: "Waiting for the first probe" };
   }
   if (runtime.online) {
+    if (runtime.park_state === "parking") {
+      return { text: "Parking", cls: "status-parked", title: "Parking ranks" };
+    }
+    if (runtime.park_state === "loading") {
+      return { text: "Loading", cls: "status-accent", title: "Reloading weights" };
+    }
+    if (runtime.park_state === "parked") {
+      return { text: "Parked", cls: "status-parked", title: "Weights shed; reloads on next request" };
+    }
     if ((runtime.metrics || {}).ok) {
       return { text: "Up", cls: "status-up", title: "Reachable, metrics live" };
     }
@@ -398,7 +458,7 @@ function renderModels() {
   const body = $("#models-table tbody");
   clear(body);
   if (!models.length) {
-    emptyRow(body, 5, "No models discovered. Endpoints advertise them once they are online.");
+    emptyRow(body, 6, "No models discovered. Endpoints advertise them once they are online.");
     return;
   }
   models.forEach((m, index) => {
@@ -418,6 +478,11 @@ function renderModels() {
     } else {
       wrap.append(addBtn("Set default", "default", "btn btn-quiet"));
     }
+    if (m.state !== "disabled") {
+      const parkBtn = addBtn("Park", "park", "btn btn-quiet");
+      if (m.state === "parking") parkBtn.disabled = true;
+      wrap.append(parkBtn);
+    }
     const up = addBtn("Up", "up", "btn btn-quiet");
     const down = addBtn("Down", "down", "btn btn-quiet");
     up.title = "Move up";
@@ -434,6 +499,7 @@ function renderModels() {
       el("td", m.model, "mono"),
       service,
       el("td", m.endpoints.join(", ")),
+      modelStateCell(m.state),
       flag,
       actions,
     );
@@ -823,6 +889,15 @@ function bindEvents() {
         });
         await refreshState();
         showNotice("Default model cleared");
+      } else if (btn.dataset.action === "park") {
+        btn.disabled = true;
+        showNotice(`Parking ${model}…`);
+        await api("/ui/api/models/park", {
+          method: "POST",
+          body: { model },
+        });
+        await refreshState();
+        showNotice(`Parked ${model}`);
       } else {
         await api("/ui/api/models/move", {
           method: "POST",

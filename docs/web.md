@@ -40,7 +40,9 @@ A server needs to expose `/v1/models`. That is how llmodem discovers models and 
 
 ## Models
 
-Models appear here once an endpoint is online. Each row is labelled with its service: chat, audio, embedding, image, or chat with vision.
+Models appear here once an endpoint is online. Each row is labelled with its service (`chat`, `audio`, `embedding`, `image`, or `chat (vision)`) and its runtime state (`Active`, `Parking…`, `Parked`, `Loading…`, or `Disabled`).
+
+**Park** sheds a TensorFold model's ranks (`POST /admin/park`) while keeping it listed so the next request can reload it.
 
 **Set default** chooses the model clients get when they ask for `default`, and the only model used when fallback is on. **Clear default** leaves no default: a request is then served only by the model the client asked for.
 

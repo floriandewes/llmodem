@@ -926,7 +926,7 @@ class LlmodemApp(App):
         self._log_expanded = True
         self._log_shown = 0
         self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
-        self._models_cols = ["model", "service", "endpoints", "default"]
+        self._models_cols = ["model", "service", "endpoints", "state", "default"]
         self._access_cols = ["time", "source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
@@ -1137,10 +1137,30 @@ class LlmodemApp(App):
         if ep.online is None:
             return Text("checking…", style="yellow")
         if ep.online:
+            if ep.park_state == "parking":
+                return Text("parking…", style="bold yellow")
+            if ep.park_state == "loading":
+                return Text("loading…", style="bold cyan")
+            if ep.park_state == "parked":
+                return Text("parked", style="bold yellow")
             if ep.metrics.get("ok"):
                 return Text("UP", style="bold green")
             return Text("online", style="green")
         return Text("DOWN", style="bold red")
+
+    def _model_state_text(self, model: str) -> Text:
+        state = self.reg.model_park_state(model)
+        if state == "disabled":
+            return Text("disabled", style="dim")
+        if state == "parking":
+            return Text("parking…", style="bold yellow")
+        if state == "loading":
+            return Text("loading…", style="bold cyan")
+        if state and state.startswith("parked"):
+            return Text(state, style="bold yellow")
+        if state == "active":
+            return Text("active", style="green")
+        return Text("—", style="dim")
 
     def _load_text(self, ep: Endpoint) -> Text:
         m = (ep.metrics.get("metrics") or {})
@@ -1172,6 +1192,7 @@ class LlmodemApp(App):
                 self.reg.model_capabilities(m, online_only=False))
             rows.append([Text(m), Text(service, style="cyan"),
                          Text(",".join(eps), style="dim"),
+                         self._model_state_text(m),
                          Text(sel, style="bold yellow")])
             ids.append(m)
         widths = self._target_widths("#models-table", rows)
@@ -1378,11 +1399,16 @@ class LlmodemApp(App):
                 await asyncio.to_thread(self.backend.park_model, model)
             except Exception as e:  # noqa: BLE001
                 log.exception("park failed for %s", model)
+                await asyncio.to_thread(self.backend.refresh)
+                self._refresh_all()
                 self.notify(f"park failed: {e}", severity="error")
                 return
             self._refresh_all()
             self.notify(f"parked {model}")
 
+        for ep in self.reg.find_endpoints_with_model(model):
+            ep.park_state = "parking"
+        self._refresh_all()
         self.notify(f"parking {model}")
         self.run_worker(_park(), group="park", exclusive=True)
 
