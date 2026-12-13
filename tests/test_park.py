@@ -12,8 +12,9 @@ import pytest
 
 from llmodem.control import ControlClient, ControlError
 from llmodem.endpoints import Registry
-from llmodem.park import (PARK_TIMEOUT_S, ParkError, admin_park_url, default_post,
-                          park_admin, park_body, park_model)
+from llmodem.park import (PARK_TIMEOUT_S, ParkError, admin_park_url,
+                          admin_resident_url, default_post, park_admin,
+                          park_body, park_model)
 
 BODY = b'{"nodes":["spark-sgta","spark-s0"],"holder":"llmodem"}'
 OK = '{"ok":true,"mask":3,"resident_mask":0,"mem_available":9}'
@@ -30,6 +31,8 @@ def _registry(tmp_path) -> tuple[Registry, object]:
 def test_admin_url_strips_v1():
     assert admin_park_url("http://10.10.1.101:8888/v1") == (
         "http://10.10.1.101:8888/admin/park")
+    assert admin_resident_url("http://10.10.1.101:8888/v1") == (
+        "http://10.10.1.101:8888/admin/resident")
     assert park_body() == BODY
 
 
@@ -347,61 +350,143 @@ def test_model_park_state_aggregation(tmp_path):
     assert reg.model_park_state("GLM") == "disabled"
 
 
-def test_checker_updates_park_state_from_metrics_and_get_admin_park(tmp_path):
+def test_checker_polls_get_admin_resident_for_parked_models(tmp_path):
+    """Status is GET /admin/resident. GET /admin/park is not a route."""
     from aiohttp import web
     from _helpers import serve
     from llmodem.checker import Checker
 
-    state = {"mode": "metrics", "resident_mask": 0, "admin_gets": 0}
+    state = {
+        "body": {"resident_mask": 0, "generating": 0, "lock": False},
+        "status": 200,
+        "resident_gets": 0,
+        "park_gets": 0,
+        "auth": None,
+    }
 
     async def models_h(_req):
         return web.json_response({"object": "list", "data": [{"id": "GLM-5.3"}]})
 
     async def metrics_h(_req):
-        if state["mode"] == "metrics":
-            return web.Response(
-                text=f"tensorfold:resident_mask {state['resident_mask']}\n")
         return web.Response(text="vllm:num_requests_running 0\n")
 
+    async def resident_h(req):
+        state["resident_gets"] += 1
+        state["auth"] = req.headers.get("Authorization")
+        if state["status"] != 200:
+            return web.Response(status=state["status"])
+        return web.json_response(state["body"])
+
     async def admin_park_h(_req):
-        state["admin_gets"] += 1
-        if state["mode"] == "unsupported":
-            return web.Response(status=404)
-        return web.json_response({"resident_mask": state["resident_mask"]})
+        state["park_gets"] += 1
+        return web.Response(status=500, text="GET /admin/park must not be polled")
 
     app = web.Application()
     app.router.add_get("/v1/models", models_h)
     app.router.add_get("/metrics", metrics_h)
+    app.router.add_get("/admin/resident", resident_h)
     app.router.add_get("/admin/park", admin_park_h)
 
     async def go():
         async with serve(app) as (base, _runner):
             reg = Registry(path=Path(tmp_path) / "config.json")
             ep = reg.add("glm", base + "/v1", park_token="tok")
+            other = reg.add("cloud", "http://127.0.0.1:9/v1")
             checker = Checker(reg)
             try:
-                # 1) Metrics exposes resident_mask=0 -> parked (no GET /admin/park needed)
-                await checker._check(ep)
+                # GLM shape: mask 0 is parked, even with generating and lock.
+                assert await checker._poll_resident(ep) is True
                 assert ep.park_state == "parked"
-                assert state["admin_gets"] == 0
+                assert state["auth"] == "Bearer tok"
+                assert state["park_gets"] == 0
 
-                # 2) Metrics exposes resident_mask=3 -> active
-                state["resident_mask"] = 3
-                await checker._check(ep)
+                # A non-park endpoint is not polled.
+                assert await checker._poll_resident(other) is False
+                assert state["resident_gets"] == 1
+
+                # Non-zero mask is active. Resident status wins over metrics.
+                ep.metrics = {"metrics": {"resident_mask": 0}}
+                state["body"] = {"resident_mask": 3, "generating": 1, "lock": True}
+                assert await checker._poll_resident(ep) is True
                 assert ep.park_state == "active"
 
-                # 3) No metric -> falls back to GET /admin/park
-                state["mode"] = "admin"
-                state["resident_mask"] = 0
-                await checker._check(ep)
+                # DeepSeek omits generating. Mask 0 is still parked.
+                state["body"] = {"resident_mask": 0, "lock": False}
+                assert await checker._poll_resident(ep) is True
                 assert ep.park_state == "parked"
-                assert state["admin_gets"] == 1
 
-                # 4) 404 on GET /admin/park caches unsupported so it stops polling
-                state["mode"] = "unsupported"
-                await checker._check(ep)
-                await checker._check(ep)
-                assert state["admin_gets"] == 2
+                # 404 does not stop the next poll, and does not clear a known state.
+                ep.metrics = {}
+                state["status"] = 404
+                assert await checker._poll_resident(ep) is False
+                assert ep.park_state == "parked"
+                state["status"] = 200
+                state["body"] = {"resident_mask": 3, "lock": False}
+                assert await checker._poll_resident(ep) is True
+                assert ep.park_state == "active"
+                assert state["park_gets"] == 0
+
+                # No resident body: fall back to a scraped resident_mask.
+                state["status"] = 404
+                ep.metrics = {"metrics": {"resident_mask": 0}}
+                assert await checker._poll_resident(ep) is True
+                assert ep.park_state == "parked"
+
+                # A reload in flight stays "loading" until the request finishes.
+                ep.park_state = "loading"
+                state["status"] = 200
+                state["body"] = {"resident_mask": 0, "lock": False}
+                assert await checker._poll_resident(ep) is False
+                assert ep.park_state == "loading"
+            finally:
+                await checker.stop()
+
+    asyncio.run(go())
+
+
+def test_resident_poll_repeats_on_the_check_interval(tmp_path):
+    from aiohttp import web
+    from _helpers import serve
+    from llmodem.checker import Checker
+
+    hits = {"resident": 0, "park": 0}
+
+    async def resident_h(_req):
+        hits["resident"] += 1
+        return web.json_response({"resident_mask": 0, "generating": 0, "lock": False})
+
+    async def admin_park_h(_req):
+        hits["park"] += 1
+        return web.Response(status=404)
+
+    async def models_h(_req):
+        return web.json_response({"object": "list", "data": [{"id": "GLM-5.3"}]})
+
+    app = web.Application()
+    app.router.add_get("/admin/resident", resident_h)
+    app.router.add_get("/admin/park", admin_park_h)
+    app.router.add_get("/v1/models", models_h)
+
+    async def metrics_h(_req):
+        return web.Response(text="\n")
+
+    app.router.add_get("/metrics", metrics_h)
+
+    async def go():
+        async with serve(app) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            ep = reg.add("glm", base + "/v1", park_token="tok")
+            ep.extra["check_interval_s"] = 0.05
+            checker = Checker(reg)
+            await checker.start()
+            try:
+                for _ in range(50):
+                    if hits["resident"] >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                assert hits["resident"] >= 2
+                assert hits["park"] == 0
+                assert ep.park_state == "parked"
             finally:
                 await checker.stop()
 
