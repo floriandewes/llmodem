@@ -5,6 +5,13 @@ GLM ``patches/engine/0017-rank-park.patch`` and DeepSeek
 with ``reload`` false sheds the named ranks (drops that rank's weights) and
 leaves the process and the rank link up. It does not delete the model.
 
+Status is ``GET /admin/resident``. There is no ``GET /admin/park`` route.
+GLM answers ``{"resident_mask":N,"generating":N,"lock":true|false}``.
+DeepSeek's handler answers ``{"resident_mask":N,"lock":true|false}``.
+``resident_mask`` 0 means every rank is parked. A non-zero mask means weights
+are still resident. The park POST still returns
+``{"ok":true,"mask":N,"resident_mask":N,"mem_available":N}``.
+
 Both recipes map ranks as ``0=spark-sgta,1=spark-s0`` and set
 ``TF_PARK_NODES=spark-sgta,spark-s0``. The body is that node list plus a
 holder. The caller sends ``Authorization: Bearer $TF_PARK_TOKEN``. A peer that
@@ -29,6 +36,8 @@ PARK_HOLDER = "llmodem"
 PARK_ATTEMPTS = 100
 PARK_RETRY_S = 3.0
 PARK_TIMEOUT_S = 1800.0
+# park-peers.sh caps the resident read at 15 seconds.
+RESIDENT_TIMEOUT_S = 15.0
 
 PostFn = Callable[[str, bytes, str, float], tuple[Optional[int], str]]
 SleepFn = Callable[[float], None]
@@ -64,12 +73,22 @@ class ParkError(Exception):
         self.code = code
 
 
-def admin_park_url(base_url: str) -> str:
-    """Server root plus ``/admin/park``. Endpoint URLs end in ``/v1``."""
+def admin_root(base_url: str) -> str:
+    """Server root. Endpoint URLs end in ``/v1``."""
     base = (base_url or "").rstrip("/")
     if base.endswith("/v1"):
         base = base[:-3].rstrip("/")
-    return base + "/admin/park"
+    return base
+
+
+def admin_park_url(base_url: str) -> str:
+    """Server root plus ``/admin/park`` (POST only)."""
+    return admin_root(base_url) + "/admin/park"
+
+
+def admin_resident_url(base_url: str) -> str:
+    """Server root plus ``/admin/resident`` (GET status)."""
+    return admin_root(base_url) + "/admin/resident"
 
 
 def park_body(nodes: tuple[str, ...] = PARK_NODES,
