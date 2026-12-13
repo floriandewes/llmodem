@@ -187,7 +187,7 @@ class AddEditModal(ModalScreen[Optional[dict]]):
                 yield Input(name, placeholder="endpoint name", id="f-name")
                 yield Label("API key (optional)")
                 yield Input(key, password=True, id="f-key")
-                yield Label("Park token (optional; for /admin/park)")
+                yield Label("Park token (optional; for /admin/park and /admin/resident)")
                 yield Input(park_token, password=True,
                             placeholder="falls back to TF_PARK_TOKEN",
                             id="f-park-token")

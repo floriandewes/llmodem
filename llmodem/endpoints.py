@@ -294,8 +294,8 @@ class Endpoint:
         self.metrics: dict[str, Any] = {}
         self.metrics_error: Optional[str] = None
         # Runtime park status: None (unknown), "active", "parking", "parked", "loading".
+        # Filled by the resident poll (GET /admin/resident), not by GET /admin/park.
         self.park_state: Optional[str] = None
-        self._park_probe_unsupported: bool = False
         # Runtime token-counter state for deriving a tokens/s rate from
         # cumulative vLLM counters across check intervals. Not persisted.
         self._tokens_prev_total: Optional[float] = None
