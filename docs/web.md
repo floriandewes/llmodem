@@ -28,7 +28,7 @@ Closing the tab leaves the proxy running.
 
 An API key is optional. When set, that backend receives it instead of the key your client sent.
 
-A **Park token** is optional. When set, parking a model on that backend sends it as the `Authorization: Bearer` token to `/admin/park` instead of `TF_PARK_TOKEN`.
+A **Park token** is optional. When set, it is sent as `Authorization: Bearer` instead of `TF_PARK_TOKEN`: on `POST /admin/park` when you park, and on `GET /admin/resident` while llmodem polls whether that model is parked.
 
 **Service** stays on **Auto** unless the server is unusual. Set it to **Audio** for a speech-to-text checkpoint whose name does not look like Whisper. Chat stays on chat models. Transcriptions stay on audio models.
 
@@ -42,7 +42,7 @@ A server needs to expose `/v1/models`. That is how llmodem discovers models and 
 
 Models appear here once an endpoint is online. Each row is labelled with its service (`chat`, `audio`, `embedding`, `image`, or `chat (vision)`) and its runtime state (`Active`, `Parking…`, `Parked`, `Loading…`, or `Disabled`).
 
-**Park** sheds a TensorFold model's ranks (`POST /admin/park`) while keeping it listed so the next request can reload it.
+**Park** sheds a TensorFold model's ranks (`POST /admin/park`) while keeping it listed so the next request can reload it. Parked and active come from polling `GET /admin/resident` on each park endpoint (a Spark port, or any endpoint with a park token). The poll uses that endpoint's check interval, 30 seconds by default. `resident_mask` 0 is Parked. llmodem does not call `GET /admin/park`.
 
 **Set default** chooses the model clients get when they ask for `default`, and the only model used when fallback is on. **Clear default** leaves no default: a request is then served only by the model the client asked for.
 
