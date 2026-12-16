@@ -567,6 +567,11 @@ tr.access-done td {
   color: var(--faint);
 }
 
+/* Disabled models, and models whose endpoint is down, stay listed in gray. */
+tr.row-inactive td {
+  color: var(--faint);
+}
+
 .badge.access-active-badge {
   color: var(--text);
   font-weight: 650;
