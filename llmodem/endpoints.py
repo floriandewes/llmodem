@@ -385,6 +385,25 @@ class Endpoint:
         return f"<Endpoint {self.name} {self.base_url} online={self.online}>"
 
 
+def _aggregate_park_states(eps: list["Endpoint"]) -> Optional[str]:
+    """Combine per-endpoint park states into one models-window label."""
+    if not eps:
+        return None
+    states = [getattr(ep, "park_state", None) for ep in eps]
+    if any(s == "parking" for s in states):
+        return "parking"
+    if any(s == "loading" for s in states):
+        return "loading"
+    parked_n = sum(1 for s in states if s == "parked")
+    if parked_n == len(eps):
+        return "parked"
+    if parked_n > 0:
+        return f"parked ({parked_n}/{len(eps)})"
+    if any(s == "active" for s in states):
+        return "active"
+    return None
+
+
 class Registry:
     """Owning store for endpoints. Thread-safe-ish (callers hold _lock)."""
 
@@ -823,22 +842,24 @@ class Registry:
         """Aggregate parked/loading/active state for ``model`` across endpoints."""
         if self.model_disabled(model):
             return "disabled"
+        return _aggregate_park_states(self.find_endpoints_with_model(model))
+
+    def model_window_state(self, model: str) -> Optional[str]:
+        """State shown in the models window.
+
+        A listed model is active when an endpoint that serves it is up, and
+        inactive when every such endpoint is down. Park labels (parked,
+        parking, loading) still come from those up endpoints. A down host's
+        last park flag cannot keep the model looking active. A model the
+        user disabled stays disabled either way.
+        """
+        if self.model_disabled(model):
+            return "disabled"
         eps = self.find_endpoints_with_model(model)
-        if not eps:
-            return None
-        states = [getattr(ep, "park_state", None) for ep in eps]
-        if any(s == "parking" for s in states):
-            return "parking"
-        if any(s == "loading" for s in states):
-            return "loading"
-        parked_n = sum(1 for s in states if s == "parked")
-        if parked_n == len(eps):
-            return "parked"
-        if parked_n > 0:
-            return f"parked ({parked_n}/{len(eps)})"
-        if any(s == "active" for s in states):
-            return "active"
-        return None
+        online = [ep for ep in eps if ep.online is True]
+        if not online:
+            return "inactive" if eps else None
+        return _aggregate_park_states(online) or "active"
 
     def set_model_enabled(self, model: str, enabled: bool) -> None:
         """Turn a model on or off without removing it.
