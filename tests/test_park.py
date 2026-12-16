@@ -350,6 +350,51 @@ def test_model_park_state_aggregation(tmp_path):
     assert reg.model_park_state("GLM") == "disabled"
 
 
+def test_model_window_state_follows_endpoint_health(tmp_path):
+    """Window state is active only while an endpoint serving the model is up.
+
+    An available model on an online endpoint is active even when no resident
+    probe has set park_state. A stale park_state of "active" does not keep a
+    model active after that endpoint goes down.
+    """
+    reg = Registry(path=Path(tmp_path) / "config.json")
+    down = reg.add("down", "http://127.0.0.1:8888/v1")
+    up = reg.add("up", "http://127.0.0.1:8890/v1")
+    down.models = ["only-down", "shared"]
+    up.models = ["only-up", "shared"]
+    down.park_state = "active"
+    up.park_state = None
+    down.online = False
+    up.online = True
+
+    assert reg.model_window_state("only-down") == "inactive"
+    assert reg.model_window_state("only-up") == "active"
+    assert reg.model_window_state("shared") == "active"
+    assert down.models == ["only-down", "shared"]
+
+    up.park_state = "parked"
+    assert reg.model_window_state("only-up") == "parked"
+    up.park_state = None
+    assert reg.model_window_state("only-up") == "active"
+
+    down.park_state = None
+    down.online = True
+    assert reg.model_window_state("only-down") == "active"
+
+    up.online = False
+    down.online = False
+    assert reg.model_window_state("shared") == "inactive"
+    assert reg.model_window_state("only-up") == "inactive"
+
+    # Still checking, or not yet up, is not active either.
+    down.online = None
+    assert reg.model_window_state("only-down") == "inactive"
+
+    reg.set_model_enabled("only-down", False)
+    down.online = False
+    assert reg.model_window_state("only-down") == "disabled"
+
+
 def test_checker_polls_get_admin_resident_for_parked_models(tmp_path):
     """Status is GET /admin/resident. GET /admin/park is not a route."""
     from aiohttp import web

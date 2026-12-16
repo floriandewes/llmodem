@@ -284,14 +284,20 @@ def test_plus_minus_moves_model_in_models_window(tmp_path):
     _run(go())
 
 
-def test_d_disables_model_only_in_models_window(tmp_path):
+def test_d_disables_model_only_in_models_window(tmp_path, monkeypatch):
     """`d` grays out the highlighted model without deleting it, and only there.
 
     The same key turns it back on. Endpoints and access ignore `d`. The model
-    stays in the list, in model order, and as the default.
+    stays in the list, in model order, and as the default. The endpoint stays
+    up so a down host is not what grays the row.
     """
     from llmodem.app import LlmodemApp
     from _helpers import free_port
+
+    async def fake_check(self, ep):
+        return None
+
+    monkeypatch.setattr("llmodem.checker.Checker._check", fake_check)
 
     cols = ("model", "service", "endpoints", "default")
 
@@ -303,7 +309,8 @@ def test_d_disables_model_only_in_models_window(tmp_path):
         reg.proxy_host = "127.0.0.1"
         reg.proxy_port = free_port()
         ep = reg.add("mockup", "http://127.0.0.1:1/v1")
-        ep.online = False
+        ep.online = True
+        ep.park_state = "active"
         ep.models = ["model-a", "model-b"]
         reg.default_model = "model-a"
         reg.model_order = ["model-a", "model-b"]
@@ -1547,4 +1554,97 @@ def test_models_window_shows_park_state(tmp_path, monkeypatch):
             await pilot.press("d")
             await pilot.pause(0.2)
             assert "disabled" in row_text(mt, "GLM-5.3")
+    _run(go())
+
+
+def test_models_window_state_follows_endpoint_health(tmp_path, monkeypatch):
+    """The models-window state column follows endpoint health.
+
+    An available model on an online endpoint is shown as active even when
+    park state was never set. A model on a down endpoint stays listed and
+    is shown inactive (same dim treatment as a disabled model), including
+    when that endpoint's last park state was still "active". It is active
+    again only once an endpoint that serves it is up.
+    """
+    from llmodem.app import LlmodemApp
+
+    async def fake_check(self, ep):
+        return None
+
+    monkeypatch.setattr("llmodem.checker.Checker._check", fake_check)
+
+    cols = ("model", "service", "endpoints", "state", "default")
+
+    def cell_styles(tbl, model: str) -> list[str]:
+        return [str(tbl.get_cell(model, col).style) for col in cols]
+
+    def state_plain(tbl, model: str) -> str:
+        return tbl.get_cell(model, "state").plain.strip()
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        up = reg.add("up", "http://127.0.0.1:18888/v1")
+        down = reg.add("down", "http://127.0.0.1:18890/v1")
+        up.online = True
+        down.online = False
+        # No resident flag: being listed on an up endpoint is what makes it active.
+        up.park_state = None
+        # Stale flag from before the health check marked this host down.
+        down.park_state = "active"
+        up.models = ["only-up", "shared"]
+        down.models = ["only-down", "shared"]
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            mt = app.query_one("#models-table")
+
+            assert set(app._table_row_keys(mt)) == {"only-down", "only-up", "shared"}
+            assert down.models == ["only-down", "shared"]
+            assert up.models == ["only-up", "shared"]
+
+            assert state_plain(mt, "only-down") == "inactive"
+            assert state_plain(mt, "only-down") != "active"
+            assert cell_styles(mt, "only-down") == ["dim", "dim", "dim", "dim", "dim"]
+            assert mt.get_cell("only-down", "model").plain == "only-down"
+
+            assert state_plain(mt, "only-up") == "active"
+            assert cell_styles(mt, "only-up")[0] != "dim"
+            assert "green" in str(mt.get_cell("only-up", "state").style) or any(
+                "green" in str(span.style) for span in mt.get_cell("only-up", "state").spans)
+            # Shared is still served by the endpoint that is up.
+            assert state_plain(mt, "shared") == "active"
+            assert cell_styles(mt, "shared")[0] != "dim"
+
+            down.park_state = None
+            down.online = True
+            app._refresh_all()
+            await pilot.pause(0.1)
+            assert state_plain(mt, "only-down") == "active"
+            assert cell_styles(mt, "only-down")[0] != "dim"
+            assert "green" in str(mt.get_cell("only-down", "state").style) or any(
+                "green" in str(span.style)
+                for span in mt.get_cell("only-down", "state").spans)
+            assert set(app._table_row_keys(mt)) == {"only-down", "only-up", "shared"}
+            assert down.models == ["only-down", "shared"]
+
+            down.online = False
+            up.online = False
+            app._refresh_all()
+            await pilot.pause(0.1)
+            for model in ("only-down", "only-up", "shared"):
+                assert state_plain(mt, model) == "inactive", model
+                assert state_plain(mt, model) != "active"
+                assert cell_styles(mt, model) == ["dim"] * 5
+            assert set(app._table_row_keys(mt)) == {"only-down", "only-up", "shared"}
+
+            up.online = True
+            app._refresh_all()
+            await pilot.pause(0.1)
+            assert state_plain(mt, "only-up") == "active"
+            assert state_plain(mt, "shared") == "active"
+            assert state_plain(mt, "only-down") == "inactive"
+            assert cell_styles(mt, "only-down")[0] == "dim"
+            assert cell_styles(mt, "only-up")[0] != "dim"
     _run(go())
