@@ -208,21 +208,25 @@ function collectModels(reg) {
 function modelParkState(reg, model) {
   if ((reg.disabled_models || []).includes(model)) return "disabled";
   const states = [];
+  let listed = false;
   for (const ep of reg.endpoints || []) {
     if (!ep.enabled) continue;
     const runtime = ep.runtime || {};
-    if ((runtime.models || []).includes(model)) {
-      states.push(runtime.park_state || null);
-    }
+    if (!(runtime.models || []).includes(model)) continue;
+    listed = true;
+    // Last-known models stay listed after a failed health check, but a
+    // model is not active unless an endpoint that serves it is up.
+    if (runtime.online === true) states.push(runtime.park_state || null);
   }
-  if (!states.length) return null;
+  if (!listed) return null;
+  if (!states.length) return "inactive";
   if (states.includes("parking")) return "parking";
   if (states.includes("loading")) return "loading";
   const parkedN = states.filter((s) => s === "parked").length;
   if (parkedN === states.length) return "parked";
   if (parkedN > 0) return `parked (${parkedN}/${states.length})`;
-  if (states.includes("active")) return "active";
-  return null;
+  // Online and not parked, parking, or loading: the model is available.
+  return "active";
 }
 
 function modelStateCell(stateText) {
@@ -233,8 +237,8 @@ function modelStateCell(stateText) {
   }
   let label = stateText;
   let cls = "status-up";
-  if (stateText === "disabled") {
-    label = "Disabled";
+  if (stateText === "disabled" || stateText === "inactive") {
+    label = stateText === "disabled" ? "Disabled" : "Inactive";
     cls = "status-disabled";
   } else if (stateText === "parking") {
     label = "Parking…";
@@ -464,6 +468,9 @@ function renderModels() {
   models.forEach((m, index) => {
     const tr = el("tr");
     tr.dataset.model = m.model;
+    if (m.state === "disabled" || m.state === "inactive") {
+      tr.classList.add("row-inactive");
+    }
     const actions = el("td");
     const wrap = el("div", null, "row-actions");
     const addBtn = (label, action, className) => {
