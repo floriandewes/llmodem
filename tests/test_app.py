@@ -1485,7 +1485,7 @@ def test_add_and_edit_modal_park_token_saves(tmp_path):
 
 
 def test_models_window_shows_park_state(tmp_path, monkeypatch):
-    """MODELS and ENDPOINTS tables display parked / partial / active / disabled states."""
+    """MODELS shows active/parked/offline/disabled; ENDPOINTS always shows UP/DOWN."""
     from llmodem.app import LlmodemApp
 
     def fake_park(registry, model, **_kwargs):
@@ -1509,8 +1509,6 @@ def test_models_window_shows_park_state(tmp_path, monkeypatch):
         e2.online = True
         e1.models = ["GLM-5.3"]
         e2.models = ["GLM-5.3"]
-        e1.park_state = "active"
-        e2.park_state = "active"
         app = LlmodemApp(reg)
         async with app.run_test(size=(140, 40)) as pilot:
             await pilot.pause(0.3)
@@ -1525,14 +1523,18 @@ def test_models_window_shows_park_state(tmp_path, monkeypatch):
                 return " ".join(c.plain if hasattr(c, "plain") else str(c)
                                 for c in tbl.get_row_at(idx))
 
+            # Online endpoints default to active in MODELS and UP in ENDPOINTS.
             assert "active" in row_text(mt, "GLM-5.3")
+            assert "UP" in row_text(et, e1.id)
+            assert "UP" in row_text(et, e2.id)
 
-            # Partial park (1 of 2 endpoints)
+            # Partial park (1 of 2 online endpoints); ENDPOINTS still says UP.
             e1.park_state = "parked"
             app._refresh_all()
             await pilot.pause(0.1)
             assert "parked (1/2)" in row_text(mt, "GLM-5.3")
-            assert "parked" in row_text(et, e1.id)
+            assert "UP" in row_text(et, e1.id)
+            assert "parked" not in row_text(et, e1.id)
 
             # Pressing p in MODELS parks all endpoints serving the model
             await pilot.press("tab")
@@ -1541,7 +1543,16 @@ def test_models_window_shows_park_state(tmp_path, monkeypatch):
             await pilot.pause(0.3)
             assert "parked" in row_text(mt, "GLM-5.3")
             assert "parked (1/2)" not in row_text(mt, "GLM-5.3")
-            assert "parked" in row_text(et, e2.id)
+            assert "UP" in row_text(et, e2.id)
+
+            # Both endpoints down while model is known -> ENDPOINTS DOWN, MODELS offline.
+            e1.online = False
+            e2.online = False
+            app._refresh_all()
+            await pilot.pause(0.1)
+            assert "DOWN" in row_text(et, e1.id)
+            assert "DOWN" in row_text(et, e2.id)
+            assert "offline" in row_text(mt, "GLM-5.3")
 
             # Disabling takes precedence and shows disabled
             await pilot.press("d")
