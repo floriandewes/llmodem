@@ -926,7 +926,7 @@ class LlmodemApp(App):
         self._log_expanded = True
         self._log_shown = 0
         self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
-        self._models_cols = ["model", "service", "endpoints", "state", "default"]
+        self._models_cols = ["model", "service", "state", "endpoints", "default"]
         self._access_cols = ["time", "source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
@@ -1146,10 +1146,6 @@ class LlmodemApp(App):
             return Text("disabled", style="dim")
         if state == "offline":
             return Text("offline", style="bold red")
-        if state == "parking":
-            return Text("parking…", style="bold yellow")
-        if state == "loading":
-            return Text("loading…", style="bold cyan")
         if state and state.startswith("parked"):
             return Text(state, style="bold yellow")
         if state == "active":
@@ -1185,8 +1181,8 @@ class LlmodemApp(App):
             service = _service_label(
                 self.reg.model_capabilities(m, online_only=False))
             rows.append([Text(m), Text(service, style="cyan"),
-                         Text(",".join(eps), style="dim"),
                          self._model_state_text(m),
+                         Text(",".join(eps), style="dim"),
                          Text(sel, style="bold yellow")])
             ids.append(m)
         widths = self._target_widths("#models-table", rows)
