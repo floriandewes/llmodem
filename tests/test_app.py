@@ -1514,9 +1514,9 @@ def test_models_window_shows_park_state(tmp_path, monkeypatch):
             await pilot.pause(0.3)
             mt = app.query_one("#models-table")
             et = app.query_one("#endpoints-table")
-            cols = [c.label.plain if hasattr(c.label, "plain") else str(c.label)
+            cols = [c.label.plain.strip() if hasattr(c.label, "plain") else str(c.label).strip()
                     for c in mt.ordered_columns]
-            assert any("STATE" in c for c in cols), cols
+            assert [c for c in cols if "STATE" in c or "ENDPOINTS" in c] == ["STATE", "ENDPOINTS"], cols
 
             def row_text(tbl, key):
                 idx = tbl.get_row_index(key)
@@ -1544,6 +1544,16 @@ def test_models_window_shows_park_state(tmp_path, monkeypatch):
             assert "parked" in row_text(mt, "GLM-5.3")
             assert "parked (1/2)" not in row_text(mt, "GLM-5.3")
             assert "UP" in row_text(et, e2.id)
+
+            # Loading state in backend still displays as parked in MODELS (never loading).
+            e1.park_state = "loading"
+            e2.park_state = "loading"
+            app._refresh_all()
+            await pilot.pause(0.1)
+            assert "parked" in row_text(mt, "GLM-5.3")
+            assert "loading" not in row_text(mt, "GLM-5.3")
+            assert "UP" in row_text(et, e1.id)
+            assert "loading" not in row_text(et, e1.id)
 
             # Both endpoints down while model is known -> ENDPOINTS DOWN, MODELS offline.
             e1.online = False

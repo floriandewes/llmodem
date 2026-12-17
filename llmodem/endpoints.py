@@ -832,11 +832,7 @@ class Registry:
                 return "offline"
             return None
         states = [getattr(ep, "park_state", None) for ep in online_eps]
-        if any(s == "parking" for s in states):
-            return "parking"
-        if any(s == "loading" for s in states):
-            return "loading"
-        parked_n = sum(1 for s in states if s == "parked")
+        parked_n = sum(1 for s in states if s in ("parked", "loading"))
         if parked_n == len(online_eps):
             return "parked"
         if parked_n > 0:

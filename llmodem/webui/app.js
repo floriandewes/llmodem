@@ -221,9 +221,7 @@ function modelParkState(reg, model) {
     return eps.some((r) => r.online === false) ? "offline" : null;
   }
   const states = online.map((r) => r.park_state || null);
-  if (states.includes("parking")) return "parking";
-  if (states.includes("loading")) return "loading";
-  const parkedN = states.filter((s) => s === "parked").length;
+  const parkedN = states.filter((s) => s === "parked" || s === "loading").length;
   if (parkedN === online.length) return "parked";
   if (parkedN > 0) return `parked (${parkedN}/${online.length})`;
   return "active";
@@ -243,12 +241,6 @@ function modelStateCell(stateText) {
   } else if (stateText === "offline") {
     label = "Offline";
     cls = "status-down";
-  } else if (stateText === "parking") {
-    label = "Parking…";
-    cls = "status-parked";
-  } else if (stateText === "loading") {
-    label = "Loading…";
-    cls = "status-accent";
   } else if (stateText.startsWith("parked")) {
     label = stateText === "parked" ? "Parked" : stateText.replace("parked", "Parked");
     cls = "status-parked";
@@ -494,8 +486,8 @@ function renderModels() {
     tr.append(
       el("td", m.model, "mono"),
       service,
-      el("td", m.endpoints.join(", ")),
       modelStateCell(m.state),
+      el("td", m.endpoints.join(", ")),
       flag,
       actions,
     );

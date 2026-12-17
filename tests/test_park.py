@@ -353,10 +353,10 @@ def test_model_park_state_aggregation(tmp_path):
     assert reg.model_park_state("GLM") == "parked"
 
     e2.park_state = "loading"
-    assert reg.model_park_state("GLM") == "loading"
+    assert reg.model_park_state("GLM") == "parked"
 
     e1.park_state = "parking"
-    assert reg.model_park_state("GLM") == "parking"
+    assert reg.model_park_state("GLM") == "parked (1/2)"
 
     reg.set_model_enabled("GLM", False)
     assert reg.model_park_state("GLM") == "disabled"
