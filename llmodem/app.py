@@ -1141,11 +1141,11 @@ class LlmodemApp(App):
         return Text("DOWN", style="bold red")
 
     def _model_state_text(self, model: str) -> Text:
-        state = self.reg.model_park_state(model)
-        if state == "disabled":
-            return Text("disabled", style="dim")
-        if state == "offline":
-            return Text("offline", style="bold red")
+        # Health (`online`) decides whether a listed model can be active.
+        # A down endpoint keeps its last models; those rows stay, in gray.
+        state = self.reg.model_window_state(model)
+        if state in ("disabled", "offline"):
+            return Text(state, style="dim")
         if state and state.startswith("parked"):
             return Text(state, style="bold yellow")
         if state == "active":
@@ -1188,9 +1188,10 @@ class LlmodemApp(App):
         widths = self._target_widths("#models-table", rows)
         rows = _right_justify(rows, widths)
         for m, cells in zip(ids, rows):
-            if self.reg.model_disabled(m):
+            if self.reg.model_window_state(m) in ("disabled", "offline"):
                 # Same gray the ACCESS window uses for a finished request:
                 # the row stays, and every cell is dimmer than an active model.
+                # A down endpoint cannot leave its models looking active.
                 cells = [Text(_cell_text(c).plain, style="dim") for c in cells]
             tbl.add_row(*cells, key=m)
         self._align_headers(tbl, "#models-table", widths)

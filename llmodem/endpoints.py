@@ -385,6 +385,19 @@ class Endpoint:
         return f"<Endpoint {self.name} {self.base_url} online={self.online}>"
 
 
+def _aggregate_park_states(eps: list["Endpoint"]) -> Optional[str]:
+    """Combine per-endpoint park states into one models-window label."""
+    if not eps:
+        return None
+    states = [getattr(ep, "park_state", None) for ep in eps]
+    parked_n = sum(1 for s in states if s in ("parked", "loading"))
+    if parked_n == len(eps):
+        return "parked"
+    if parked_n > 0:
+        return f"parked ({parked_n}/{len(eps)})"
+    return "active"
+
+
 class Registry:
     """Owning store for endpoints. Thread-safe-ish (callers hold _lock)."""
 
@@ -821,23 +834,24 @@ class Registry:
 
     def model_park_state(self, model: str) -> Optional[str]:
         """Aggregate online/parked/active/offline state for ``model``."""
+        return self.model_window_state(model)
+
+    def model_window_state(self, model: str) -> Optional[str]:
+        """State shown in the models window.
+
+        A listed model is active (or parked) when an endpoint serving it is up,
+        and offline when no such endpoint is up. A model the user disabled
+        stays disabled either way.
+        """
         if self.model_disabled(model):
             return "disabled"
         eps = self.find_endpoints_with_model(model)
         if not eps:
             return None
-        online_eps = [ep for ep in eps if ep.online is True]
-        if not online_eps:
-            if any(ep.online is False for ep in eps):
-                return "offline"
-            return None
-        states = [getattr(ep, "park_state", None) for ep in online_eps]
-        parked_n = sum(1 for s in states if s in ("parked", "loading"))
-        if parked_n == len(online_eps):
-            return "parked"
-        if parked_n > 0:
-            return f"parked ({parked_n}/{len(online_eps)})"
-        return "active"
+        online = [ep for ep in eps if ep.online is True]
+        if not online:
+            return "offline"
+        return _aggregate_park_states(online) or "active"
 
     def set_model_enabled(self, model: str, enabled: bool) -> None:
         """Turn a model on or off without removing it.

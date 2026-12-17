@@ -207,23 +207,23 @@ function collectModels(reg) {
 
 function modelParkState(reg, model) {
   if ((reg.disabled_models || []).includes(model)) return "disabled";
-  const eps = [];
+  const states = [];
+  let listed = false;
   for (const ep of reg.endpoints || []) {
     if (!ep.enabled) continue;
     const runtime = ep.runtime || {};
-    if ((runtime.models || []).includes(model)) {
-      eps.push(runtime);
-    }
+    if (!(runtime.models || []).includes(model)) continue;
+    listed = true;
+    // Last-known models stay listed after a failed health check, but a
+    // model is not active unless an endpoint that serves it is up.
+    if (runtime.online === true) states.push(runtime.park_state || null);
   }
-  if (!eps.length) return null;
-  const online = eps.filter((r) => r.online === true);
-  if (!online.length) {
-    return eps.some((r) => r.online === false) ? "offline" : null;
-  }
-  const states = online.map((r) => r.park_state || null);
+  if (!listed) return null;
+  if (!states.length) return "offline";
   const parkedN = states.filter((s) => s === "parked" || s === "loading").length;
-  if (parkedN === online.length) return "parked";
-  if (parkedN > 0) return `parked (${parkedN}/${online.length})`;
+  if (parkedN === states.length) return "parked";
+  if (parkedN > 0) return `parked (${parkedN}/${states.length})`;
+  // Online and not parked: the model is available.
   return "active";
 }
 
@@ -452,6 +452,9 @@ function renderModels() {
   models.forEach((m, index) => {
     const tr = el("tr");
     tr.dataset.model = m.model;
+    if (m.state === "disabled" || m.state === "offline") {
+      tr.classList.add("row-inactive");
+    }
     const actions = el("td");
     const wrap = el("div", null, "row-actions");
     const addBtn = (label, action, className) => {
