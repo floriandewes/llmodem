@@ -210,8 +210,7 @@ class Checker:
                 and ep._probe_fail_streak < _PROBE_FAILURES_BEFORE_DOWN):
             return
         ep.online = False
-        if ep.park_state in ("loading", "parking"):
-            ep.park_state = None
+        ep.park_state = None
 
     async def _park_loop(self, ep: Endpoint) -> None:
         """Poll ``GET /admin/resident`` on the endpoint's check interval.

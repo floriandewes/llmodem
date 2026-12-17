@@ -820,25 +820,28 @@ class Registry:
         return bool(model) and model in self.disabled_models
 
     def model_park_state(self, model: str) -> Optional[str]:
-        """Aggregate parked/loading/active state for ``model`` across endpoints."""
+        """Aggregate online/parked/active/offline state for ``model``."""
         if self.model_disabled(model):
             return "disabled"
         eps = self.find_endpoints_with_model(model)
         if not eps:
             return None
-        states = [getattr(ep, "park_state", None) for ep in eps]
+        online_eps = [ep for ep in eps if ep.online is True]
+        if not online_eps:
+            if any(ep.online is False for ep in eps):
+                return "offline"
+            return None
+        states = [getattr(ep, "park_state", None) for ep in online_eps]
         if any(s == "parking" for s in states):
             return "parking"
         if any(s == "loading" for s in states):
             return "loading"
         parked_n = sum(1 for s in states if s == "parked")
-        if parked_n == len(eps):
+        if parked_n == len(online_eps):
             return "parked"
         if parked_n > 0:
-            return f"parked ({parked_n}/{len(eps)})"
-        if any(s == "active" for s in states):
-            return "active"
-        return None
+            return f"parked ({parked_n}/{len(online_eps)})"
+        return "active"
 
     def set_model_enabled(self, model: str, enabled: bool) -> None:
         """Turn a model on or off without removing it.

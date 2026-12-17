@@ -207,22 +207,26 @@ function collectModels(reg) {
 
 function modelParkState(reg, model) {
   if ((reg.disabled_models || []).includes(model)) return "disabled";
-  const states = [];
+  const eps = [];
   for (const ep of reg.endpoints || []) {
     if (!ep.enabled) continue;
     const runtime = ep.runtime || {};
     if ((runtime.models || []).includes(model)) {
-      states.push(runtime.park_state || null);
+      eps.push(runtime);
     }
   }
-  if (!states.length) return null;
+  if (!eps.length) return null;
+  const online = eps.filter((r) => r.online === true);
+  if (!online.length) {
+    return eps.some((r) => r.online === false) ? "offline" : null;
+  }
+  const states = online.map((r) => r.park_state || null);
   if (states.includes("parking")) return "parking";
   if (states.includes("loading")) return "loading";
   const parkedN = states.filter((s) => s === "parked").length;
-  if (parkedN === states.length) return "parked";
-  if (parkedN > 0) return `parked (${parkedN}/${states.length})`;
-  if (states.includes("active")) return "active";
-  return null;
+  if (parkedN === online.length) return "parked";
+  if (parkedN > 0) return `parked (${parkedN}/${online.length})`;
+  return "active";
 }
 
 function modelStateCell(stateText) {
@@ -236,6 +240,9 @@ function modelStateCell(stateText) {
   if (stateText === "disabled") {
     label = "Disabled";
     cls = "status-disabled";
+  } else if (stateText === "offline") {
+    label = "Offline";
+    cls = "status-down";
   } else if (stateText === "parking") {
     label = "Parking…";
     cls = "status-parked";
@@ -276,19 +283,8 @@ function endpointStatus(ep) {
     return { text: "Checking", cls: "status-checking", title: "Waiting for the first probe" };
   }
   if (runtime.online) {
-    if (runtime.park_state === "parking") {
-      return { text: "Parking", cls: "status-parked", title: "Parking ranks" };
-    }
-    if (runtime.park_state === "loading") {
-      return { text: "Loading", cls: "status-accent", title: "Reloading weights" };
-    }
-    if (runtime.park_state === "parked") {
-      return { text: "Parked", cls: "status-parked", title: "Weights shed; reloads on next request" };
-    }
-    if ((runtime.metrics || {}).ok) {
-      return { text: "Up", cls: "status-up", title: "Reachable, metrics live" };
-    }
-    return { text: "Online", cls: "status-up", title: "Reachable" };
+    const title = (runtime.metrics || {}).ok ? "Reachable, metrics live" : "Reachable";
+    return { text: "Up", cls: "status-up", title };
   }
   return { text: "Down", cls: "status-down", title: runtime.last_error || "Unreachable" };
 }
@@ -480,7 +476,7 @@ function renderModels() {
     }
     if (m.state !== "disabled") {
       const parkBtn = addBtn("Park", "park", "btn btn-quiet");
-      if (m.state === "parking") parkBtn.disabled = true;
+      if (m.state === "parking" || m.state === "offline") parkBtn.disabled = true;
       wrap.append(parkBtn);
     }
     const up = addBtn("Up", "up", "btn btn-quiet");

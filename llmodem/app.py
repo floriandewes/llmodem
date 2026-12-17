@@ -1137,21 +1137,15 @@ class LlmodemApp(App):
         if ep.online is None:
             return Text("checking…", style="yellow")
         if ep.online:
-            if ep.park_state == "parking":
-                return Text("parking…", style="bold yellow")
-            if ep.park_state == "loading":
-                return Text("loading…", style="bold cyan")
-            if ep.park_state == "parked":
-                return Text("parked", style="bold yellow")
-            if ep.metrics.get("ok"):
-                return Text("UP", style="bold green")
-            return Text("online", style="green")
+            return Text("UP", style="bold green")
         return Text("DOWN", style="bold red")
 
     def _model_state_text(self, model: str) -> Text:
         state = self.reg.model_park_state(model)
         if state == "disabled":
             return Text("disabled", style="dim")
+        if state == "offline":
+            return Text("offline", style="bold red")
         if state == "parking":
             return Text("parking…", style="bold yellow")
         if state == "loading":
@@ -1407,7 +1401,8 @@ class LlmodemApp(App):
             self.notify(f"parked {model}")
 
         for ep in self.reg.find_endpoints_with_model(model):
-            ep.park_state = "parking"
+            if ep.online is True:
+                ep.park_state = "parking"
         self._refresh_all()
         self.notify(f"parking {model}")
         self.run_worker(_park(), group="park", exclusive=True)

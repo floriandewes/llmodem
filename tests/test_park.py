@@ -331,12 +331,24 @@ def test_model_park_state_aggregation(tmp_path):
     e2.models = ["GLM"]
     assert reg.model_park_state("GLM") is None
 
-    e1.park_state = "active"
+    e1.online = True
+    e2.online = True
+    # Online endpoints that are not parked default to active.
     assert reg.model_park_state("GLM") == "active"
 
     e1.park_state = "parked"
     assert reg.model_park_state("GLM") == "parked (1/2)"
 
+    # Down endpoint is ignored when aggregating online endpoints -> all online parked.
+    e2.online = False
+    assert reg.model_park_state("GLM") == "parked"
+
+    # Both endpoints down while model is still known -> offline.
+    e1.online = False
+    assert reg.model_park_state("GLM") == "offline"
+
+    e1.online = True
+    e2.online = True
     e2.park_state = "parked"
     assert reg.model_park_state("GLM") == "parked"
 
