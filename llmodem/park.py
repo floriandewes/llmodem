@@ -51,15 +51,32 @@ def is_park_endpoint(ep) -> bool:
     return any(port in url for port in SPARK_PARK_PORTS)
 
 
+def _mask_is_parked(mask: int) -> bool:
+    """True when all active TP ranks in ``resident_mask`` are shed.
+
+    Standard rank-park clears ``resident_mask`` to 0. Some GLM builds
+    initialize unused upper bits of the u32 bitmask to 1, leaving
+    ``0xfffffffc`` (4294967292) once ranks 0..1 are parked.
+    """
+    return mask == 0 or ((mask & 0x3) == 0 and (mask & 0xFFFFFFF0) == 0xFFFFFFF0)
+
+
 def parse_park_status(data: object) -> Optional[str]:
     """Derive ``'parked'`` or ``'active'`` from status/metrics fields."""
     if not isinstance(data, dict):
         return None
     if data.get("parked") is not None:
-        return "parked" if bool(data["parked"]) else "active"
+        raw = data["parked"]
+        if isinstance(raw, bool):
+            return "parked" if raw else "active"
+        try:
+            return "parked" if float(raw) != 0.0 else "active"
+        except (TypeError, ValueError):
+            return "parked" if bool(raw) else "active"
     if data.get("resident_mask") is not None:
         try:
-            return "parked" if int(data["resident_mask"]) == 0 else "active"
+            mask = int(data["resident_mask"])
+            return "parked" if _mask_is_parked(mask) else "active"
         except (TypeError, ValueError):
             return None
     return None

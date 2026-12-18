@@ -131,6 +131,7 @@ class Daemon:
         await self.proxy.start()
         try:
             self.checker = Checker(reg)
+            self.proxy.on_park_activity = self.checker.trigger_park_refresh
             await self.checker.start()
             self.service = ControlService(
                 reg, self.stats, self.proxy, self.checker, self.log_buffer,

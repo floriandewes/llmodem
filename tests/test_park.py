@@ -607,3 +607,79 @@ def test_proxy_updates_park_state_on_503_and_200(tmp_path, monkeypatch):
             assert ep.park_state == "active"
 
     asyncio.run(go())
+
+
+def test_parse_park_status_handles_glm_high_bits_and_metric_floats():
+    from llmodem.park import parse_park_status
+
+    assert parse_park_status({"resident_mask": 0}) == "parked"
+    # GLM initializes unused upper bits of u32 to 1 -> 0xfffffffc when ranks 0..1 parked.
+    assert parse_park_status({"resident_mask": 4294967292}) == "parked"
+    assert parse_park_status({"resident_mask": 3}) == "active"
+    assert parse_park_status({"resident_mask": 1}) == "active"
+    assert parse_park_status({"resident_mask": 4}) == "active"
+    assert parse_park_status({"parked": True}) == "parked"
+    assert parse_park_status({"parked": False}) == "active"
+    assert parse_park_status({"parked": 1.0}) == "parked"
+    assert parse_park_status({"parked": 0.0}) == "active"
+    assert parse_park_status({"parked": 1.0, "resident_mask": 3}) == "parked"
+
+
+def test_checker_falls_back_to_metrics_on_401_without_spam(tmp_path):
+    """When /admin/resident returns 401 and no park_token is set, /v1/metrics
+    propagates tensorfold:parked on the fast park cadence without 401 spam."""
+    from aiohttp import web
+    from _helpers import serve
+    from llmodem.checker import Checker
+
+    hits = {"resident": 0, "metrics": 0, "parked": 1}
+
+    async def models_h(_req):
+        return web.json_response({"object": "list", "data": [{"id": "DeepSeek"}]})
+
+    async def metrics_h(_req):
+        hits["metrics"] += 1
+        val = hits["parked"]
+        mask = 0 if val else 3
+        return web.Response(
+            text=(
+                "tensorfold:requests_running 0\n"
+                f"tensorfold:parked {val}\n"
+                f"tensorfold:resident_mask {mask}\n"
+            )
+        )
+
+    async def resident_h(_req):
+        hits["resident"] += 1
+        return web.json_response({"error": {"message": "park token required"}}, status=401)
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models_h)
+    app.router.add_get("/v1/metrics", metrics_h)
+    app.router.add_get("/admin/resident", resident_h)
+
+    async def go():
+        async with serve(app) as (base, _runner):
+            reg = Registry(path=Path(tmp_path) / "config.json")
+            ep = reg.add("dsv41", base + "/v1")
+            # Force park-endpoint recognition for ephemeral test port
+            ep.extra["park_check_interval_s"] = 0.05
+            from unittest.mock import patch
+            checker = Checker(reg)
+            try:
+                with patch("llmodem.checker.is_park_endpoint", return_value=True):
+                    assert await checker._poll_resident(ep) is True
+                    assert ep.park_state == "parked"
+                    assert hits["resident"] == 1
+                    assert hits["metrics"] == 1
+
+                    # Second poll within 30s backoff uses /v1/metrics without hitting /admin/resident again.
+                    hits["parked"] = 0
+                    assert await checker._poll_resident(ep) is True
+                    assert ep.park_state == "active"
+                    assert hits["resident"] == 1
+                    assert hits["metrics"] == 2
+            finally:
+                await checker.stop()
+
+    asyncio.run(go())

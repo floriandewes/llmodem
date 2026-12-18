@@ -45,6 +45,7 @@ class LocalBackend:
         self.proxy = Proxy(registry, self.stats, registry.proxy_host,
                            registry.proxy_port)
         self.checker = Checker(registry)
+        self.proxy.on_park_activity = self.checker.trigger_park_refresh
 
     async def start(self) -> None:
         await self.proxy.start()
