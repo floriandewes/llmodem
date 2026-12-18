@@ -21,6 +21,7 @@ from typing import Callable, Optional
 import httpx
 
 from .endpoints import (Endpoint, Registry, DEFAULT_CHECK_INTERVAL,
+                        DEFAULT_PARK_CHECK_INTERVAL,
                         detect_capabilities, SERVICE_CAPABILITIES)
 from . import metrics as metrics_mod
 from .park import (RESIDENT_TIMEOUT_S, admin_resident_url, is_park_endpoint,
@@ -49,6 +50,9 @@ class Checker:
         self.on_update = on_update
         self._tasks: dict[str, asyncio.Task] = {}
         self._park_tasks: dict[str, asyncio.Task] = {}
+        self._resident_unauth_until: dict[str, float] = {}
+        self._park_refresh_task: Optional[asyncio.Task] = None
+        self._loop_ref: Optional[asyncio.AbstractEventLoop] = None
         self._stop = False
         # One httpx.AsyncClient for the process lifetime (reused for every
         # probe and /metrics scrape), closed on shutdown.
@@ -64,6 +68,7 @@ class Checker:
 
     async def start(self) -> None:
         self._stop = False
+        self._loop_ref = asyncio.get_running_loop()
         for ep in self.registry.ordered():
             if ep.enabled:
                 self._spawn(ep)
@@ -101,17 +106,60 @@ class Checker:
                 if p:
                     p.cancel()
         for ep in live.values():
+            self._resident_unauth_until.pop(ep.id, None)
             if ep.id not in self._tasks:
                 self._spawn(ep)
             else:
                 self._spawn_park(ep)
 
+    def trigger_park_refresh(self) -> None:
+        """Thread-safely schedule an immediate re-poll of all park endpoints."""
+        loop = self._loop_ref
+        if self._stop or loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._schedule_park_refresh)
+        except RuntimeError:
+            pass
+
+    def _schedule_park_refresh(self) -> None:
+        if self._stop:
+            return
+        if self._park_refresh_task is not None and not self._park_refresh_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._park_refresh_task = loop.create_task(
+            self._refresh_all_park_states(), name="park-refresh-now")
+
+    async def _refresh_all_park_states(self) -> None:
+        changed = False
+        for ep in self.registry.ordered():
+            if not ep.enabled or not is_park_endpoint(ep):
+                continue
+            try:
+                if await self._poll_resident(ep):
+                    changed = True
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.debug("immediate resident refresh failed for %s",
+                          ep.name, exc_info=True)
+        if changed:
+            self._emit()
+
     async def stop(self) -> None:
         self._stop = True
+        if self._park_refresh_task is not None:
+            self._park_refresh_task.cancel()
+            self._park_refresh_task = None
         for t in list(self._tasks.values()) + list(self._park_tasks.values()):
             t.cancel()
         self._tasks.clear()
         self._park_tasks.clear()
+        self._resident_unauth_until.clear()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -176,6 +224,10 @@ class Checker:
                             ep.base_url, ep.api_key, client=self._http())
                         ep.metrics_error = None
                         self._derive_tokens_rate(ep)
+                        m_state = parse_park_status(
+                            (ep.metrics.get("metrics") or {}))
+                        if m_state is not None:
+                            self._apply_park_state(ep, m_state)
                     except Exception as e:  # noqa: BLE001
                         ep.metrics_error = str(e)
                         ep.metrics = {}
@@ -212,15 +264,29 @@ class Checker:
         ep.online = False
         ep.park_state = None
 
-    async def _park_loop(self, ep: Endpoint) -> None:
-        """Poll ``GET /admin/resident`` on the endpoint's check interval.
+    def _park_interval(self, ep: Endpoint) -> float:
+        check_interval = float(ep.extra.get("check_interval_s", DEFAULT_CHECK_INTERVAL))
+        env_raw = os.environ.get("LLMODEM_PARK_CHECK_INTERVAL", "").strip()
+        default_park = DEFAULT_PARK_CHECK_INTERVAL
+        if env_raw:
+            try:
+                v = float(env_raw)
+                if v > 0:
+                    default_park = v
+            except ValueError:
+                pass
+        park_interval = float(ep.extra.get("park_check_interval_s", default_park))
+        return max(0.01, min(park_interval, check_interval))
 
-        The first poll runs immediately, then again every
-        ``check_interval_s`` seconds (default 30). A slow ``/v1/models``
-        probe does not delay this. A 404 is not cached: ``/admin/resident``
-        is retried on the next interval. ``GET /admin/park`` is not called.
+    async def _park_loop(self, ep: Endpoint) -> None:
+        """Poll resident/parked status frequently for park-capable endpoints.
+
+        The first poll runs immediately, then again on the fast park interval
+        (default 3 s, or ``check_interval_s`` when smaller). A slow
+        ``/v1/models`` probe does not delay this. A 404 is not cached:
+        ``/admin/resident`` is retried on the next interval. ``GET /admin/park``
+        is not called.
         """
-        interval = float(ep.extra.get("check_interval_s", DEFAULT_CHECK_INTERVAL))
         while not self._stop:
             try:
                 if await self._poll_resident(ep):
@@ -229,25 +295,51 @@ class Checker:
                 break
             except Exception:  # noqa: BLE001
                 log.exception("resident poll error for %s", ep.name)
-            await asyncio.sleep(interval)
+            await asyncio.sleep(self._park_interval(ep))
 
     async def _poll_resident(self, ep: Endpoint) -> bool:
-        """Refresh ``ep.park_state`` from ``GET /admin/resident``.
+        """Refresh ``ep.park_state`` from ``GET /admin/resident`` or ``/metrics``.
 
-        Returns true when the displayed state changes. A missing resident
-        body falls back to a ``resident_mask`` already scraped from
-        ``/metrics``. The park action itself stays ``POST /admin/park``.
+        Returns true when the displayed state changes. When ``/admin/resident``
+        returns 401/404 or is unavailable, falls back to ``tensorfold:parked`` /
+        ``tensorfold:resident_mask`` from ``/v1/metrics`` (scraping fresh
+        metrics on the fast park cadence when needed). The park action itself
+        stays ``POST /admin/park``.
         """
         if not is_park_endpoint(ep):
             return False
-        state = await self._fetch_resident(ep)
-        if state is None:
-            state = parse_park_status((ep.metrics.get("metrics") or {}))
-        return self._apply_park_state(ep, state)
-
-    async def _fetch_resident(self, ep: Endpoint) -> Optional[str]:
+        now = time.monotonic()
         token = (getattr(ep, "park_token", "") or "").strip() or os.environ.get(
             "TF_PARK_TOKEN", "")
+        skip_resident = (not token and now < self._resident_unauth_until.get(ep.id, 0.0))
+        state: Optional[str] = None
+        status_code: Optional[int] = None
+        if not skip_resident:
+            state, status_code = await self._fetch_resident(ep, token)
+            if status_code == 401 and not token:
+                # Back off unauthenticated 401s for 30s while scraping /metrics
+                # on the fast park interval instead of spamming 401 in the log.
+                self._resident_unauth_until[ep.id] = now + float(DEFAULT_CHECK_INTERVAL)
+            elif status_code == 200:
+                self._resident_unauth_until.pop(ep.id, None)
+        if state is None:
+            cached = parse_park_status((ep.metrics.get("metrics") or {}))
+            if (status_code == 401 or skip_resident) and ep.extra.get("scrape_metrics", True):
+                try:
+                    scraped = await metrics_mod.scrape_endpoint(
+                        ep.base_url, ep.api_key, client=self._http())
+                    ep.metrics = scraped
+                    ep.metrics_error = None
+                    state = parse_park_status((scraped.get("metrics") or {}))
+                except Exception:  # noqa: BLE001
+                    state = cached
+            else:
+                state = cached
+        return self._apply_park_state(ep, state)
+
+    async def _fetch_resident(
+        self, ep: Endpoint, token: str
+    ) -> tuple[Optional[str], Optional[int]]:
         try:
             response = await self._http().get(
                 admin_resident_url(ep.base_url),
@@ -256,13 +348,13 @@ class Checker:
             )
         except Exception:  # noqa: BLE001 - status poll must not take the host down
             log.debug("resident poll failed for %s", ep.name, exc_info=True)
-            return None
+            return None, None
         if response.status_code != 200:
-            return None
+            return None, response.status_code
         try:
-            return parse_park_status(response.json())
+            return parse_park_status(response.json()), 200
         except Exception:  # noqa: BLE001
-            return None
+            return None, 200
 
     def _apply_park_state(self, ep: Endpoint, state: Optional[str]) -> bool:
         previous = ep.park_state

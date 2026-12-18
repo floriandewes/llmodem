@@ -180,7 +180,18 @@ class Proxy:
         # caller's loop (the Textual TUI loop in app.py). See start().
         self._thread: Optional[threading.Thread] = None
         self._srv_loop: Optional[asyncio.AbstractEventLoop] = None
+        # Optional thread-safe hook invoked when a Spark park endpoint wakes
+        # or reports 503 loading, so sibling park endpoints refresh immediately.
+        self.on_park_activity: Optional[Callable[[], None]] = None
         self._setup_routes()
+
+    def _notify_park_activity(self) -> None:
+        cb = self.on_park_activity
+        if cb is not None:
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                log.debug("on_park_activity callback failed", exc_info=True)
 
     def _setup_routes(self) -> None:
         app = self._app
@@ -1006,6 +1017,7 @@ class Proxy:
                     if status == 503 and _spark_park_endpoint(ep):
                         if ep.park_state != "parking":
                             ep.park_state = "loading"
+                        self._notify_park_activity()
                         retry_after = 5.0
                         ra = up.headers.get("Retry-After", "")
                         try:
@@ -1037,8 +1049,11 @@ class Proxy:
 
                 if (ep.park_state in ("parked", "loading")
                         or is_park_endpoint(ep)):
+                    prev_ps = ep.park_state
                     if ep.park_state != "parking":
                         ep.park_state = "active"
+                    if prev_ps != "active":
+                        self._notify_park_activity()
 
                 up_sse = (up.headers.get("content-type") or "").startswith(
                     "text/event-stream")

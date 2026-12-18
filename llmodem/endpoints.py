@@ -23,6 +23,7 @@ CONFIG_PATH = APP_DIR / "config.json"
 DEFAULT_PROXY_HOST = "0.0.0.0"  # bind all interfaces: reachable from outside
 DEFAULT_PROXY_PORT = 8000
 DEFAULT_CHECK_INTERVAL = 30  # seconds
+DEFAULT_PARK_CHECK_INTERVAL = 3.0  # seconds: frequent active/parked state refresh
 
 # Upstream stall handling. A queued request behind a long cold prefill can be
 # byte-silent for minutes while the engine works through the prompt pass. The
