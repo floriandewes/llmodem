@@ -13,9 +13,9 @@ If a web token is required, the first screen asks for it. That token is only for
 ## Pages
 
 - **Overview** — the proxy address, with a button to copy it, plus how many endpoints are up, how many models were found, and the latest requests.
-- **Endpoints** — the servers llmodem can route to.
-- **Models** — what those servers advertise, and which model is the default.
-- **Access** — requests the proxy has handled. Open a row to read the prompt, the reply, latency, token counts, and how it was routed.
+- **Endpoints** — the servers llmodem can route to, showing `Up`, `Down`, `Disabled`, or `Checking`.
+- **Models** — discovered models with their service, state (`Active`, `Parked`, `Offline`, `Disabled`), endpoints, default flag, and actions.
+- **Access** — requests the proxy has handled (newest first; active requests appear immediately). Open a row to read the prompt, the reply, latency, token counts, and how it was routed.
 - **Logs** — the service log as it arrives. Clearing the view only clears the page.
 - **Chat** — a short chat that goes through the proxy, so it is routed and recorded like any other client. Pick the model in the header.
 - **Settings** — missing-model behaviour, the proxy token, upload limits, upstream timeouts, and the web token.
@@ -40,9 +40,9 @@ A server needs to expose `/v1/models`. That is how llmodem discovers models and 
 
 ## Models
 
-Models appear here once an endpoint is online. Each row is labelled with its service (`chat`, `audio`, `embedding`, `image`, or `chat (vision)`) and its runtime state (`Active`, `Parked`, `Offline`, or `Disabled`).
+Models appear here once an endpoint is online (and remain listed in gray as `Offline` when their endpoints go down, or `Disabled` when turned off). Columns are `Model`, `Service` (`chat`, `chat (vision)`, `audio`, `embedding`, or `image`), `State` (`Active`, `Parked`, `Parked (k/n)`, `Offline`, or `Disabled`), `Endpoints`, `Default`, and `Actions`.
 
-**Park** sheds a TensorFold model's ranks (`POST /admin/park`) while keeping it listed so the next request can reload it. Parked and active come from polling `GET /admin/resident` on each park endpoint (a Spark port, or any endpoint with a park token). The poll uses that endpoint's check interval, 30 seconds by default. `resident_mask` 0 is Parked. llmodem does not call `GET /admin/park`.
+**Park** sheds a TensorFold model's ranks (`POST /admin/park`) while keeping it listed so the next request can reload it. Parked and active states come from polling `GET /admin/resident` (falling back to `tensorfold:parked` / `tensorfold:resident_mask` in `/v1/metrics` on 401/404) on each park endpoint (Spark ports `8888`–`8891`, or any endpoint with a park token). The poll uses `LLMODEM_PARK_CHECK_INTERVAL` (3 seconds by default) and also refreshes immediately when a Spark request wakes or finishes. llmodem does not call `GET /admin/park`.
 
 **Set default** chooses the model clients get when they ask for `default`, and the only model used when fallback is on. **Clear default** leaves no default: a request is then served only by the model the client asked for.
 
