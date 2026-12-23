@@ -593,13 +593,23 @@ async function fetchLogs() {
   if (!state.authenticated) return;
   try {
     const data = await api(`/ui/api/logs?after=${state.logsSeq}&limit=500`);
-    const pre = $("#logs");
-    for (const entry of data.entries || []) {
-      const when = fmtTime(entry.ts);
-      pre.textContent += `${when} ${entry.level} ${entry.logger}: ${entry.message}\n`;
-    }
+    const entries = data.entries || [];
     state.logsSeq = data.last_seq || state.logsSeq;
-    pre.scrollTop = pre.scrollHeight;
+    if (!entries.length) return;
+    const pre = $("#logs");
+    const prevScrollTop = pre.scrollTop;
+    const prevScrollHeight = pre.scrollHeight;
+    let chunk = "";
+    for (const entry of entries.slice().reverse()) {
+      const when = fmtTime(entry.ts);
+      chunk += `${when} ${entry.level} ${entry.logger}: ${entry.message}\n`;
+    }
+    pre.textContent = chunk + pre.textContent;
+    if (prevScrollTop > 0) {
+      pre.scrollTop = prevScrollTop + (pre.scrollHeight - prevScrollHeight);
+    } else {
+      pre.scrollTop = 0;
+    }
   } catch (err) {
     if (err.status === 401) showLogin();
   }

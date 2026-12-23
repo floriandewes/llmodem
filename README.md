@@ -1,17 +1,18 @@
 # llmodem
 
-llmodem (buzzard) is a local switch for OpenAI-compatible model servers. Point your tools at one address. llmodem forwards each request to a backend that is online and serves that model.
+llmodem is a local switch and router for OpenAI-compatible model servers. Point your tools at one address (`http://127.0.0.1:8000/v1`); llmodem checks backend health, tracks load and parked status, and routes each request to an online backend that serves that model.
 
-There are two ways to control it. Most people use the **web UI** at [http://127.0.0.1:8080/](http://127.0.0.1:8080/). The same controls are in the **terminal**, with `llmodem tui`. Closing the browser or the terminal leaves the proxy running.
+Control it through the **web UI** at [http://127.0.0.1:8080/](http://127.0.0.1:8080/) or the **terminal UI** (`llmodem tui`). Closing the browser or quitting the TUI leaves the background daemon and proxy running.
 
 - Web UI — [guide](docs/web.md)
 - Terminal — [guide](docs/terminal.md)
+- Docker — [guide](docs/docker.md)
 
-Your tools use the proxy at `http://127.0.0.1:8000/v1`.
+## Quickstart
 
-## Run it
+### 1. Install and start
 
-Python 3.11 or newer:
+Requires Python 3.11 or newer:
 
 ```bash
 git clone https://github.com/floriandewes/llmodem.git
@@ -21,27 +22,43 @@ uv pip install --python .venv/bin/python -e .
 .venv/bin/llmodem start
 ```
 
-Open [http://127.0.0.1:8080/](http://127.0.0.1:8080/) and add your servers.
+- **Proxy:** `http://127.0.0.1:8000/v1`
+- **Web UI:** [http://127.0.0.1:8080/](http://127.0.0.1:8080/)
+- **Terminal UI:** `.venv/bin/llmodem tui` (or `./run.sh`, which starts the daemon if needed)
 
 ```bash
-.venv/bin/llmodem tui
+.venv/bin/llmodem status    # URLs, PID, and health
+.venv/bin/llmodem stop      # stop the background daemon
 ```
 
-`llmodem tui` starts the service if it is not already running. `./run.sh` opens the terminal the same way.
+### 2. Essential keyboard commands (TUI)
 
-```bash
-.venv/bin/llmodem status    # URLs and whether it is up
-.venv/bin/llmodem stop      # shut the service down
-```
+| Key | Where | Action |
+| --- | --- | --- |
+| `Tab` / `Shift+Tab` | Anywhere | Switch between Endpoints, Models, and Access panes |
+| `↑` / `↓` | Anywhere | Move selection up / down inside the active pane |
+| `n` | Anywhere | Add an endpoint (`host:port` expands to `http://host:port/v1`) |
+| `e` or `Enter` | Endpoints | Edit the selected endpoint (press `Enter` in a text input to save) |
+| `Space` | Endpoints | Enable / disable the selected endpoint |
+| `m` | Models | Set the highlighted model as default, or clear it if already default |
+| `p` | Models | Park the selected model (`POST /admin/park`; stays listed) |
+| `d` | Models | Enable / disable the highlighted model without deleting it |
+| `r` | Anywhere | Probe all enabled endpoints now |
+| `c` | Anywhere | Open the built-in chat window (pre-selects highlighted model) |
+| `s` | Anywhere | Open settings (fallback policy, proxy token, audio limits, timeouts) |
+| `h` | Anywhere | Show full keyboard reference |
+| `q` → `y` | Anywhere | Close only the TUI (daemon keeps running) |
+| `q` → `,` | Anywhere | Quit both the TUI and the background daemon |
 
-To run it in a container, see [Docker](docs/docker.md).
+See [Terminal guide](docs/terminal.md) for the complete key list (`+`/`-`, `x`, `i`, `l`, `Ctrl+P`).
 
-## What your tools should use
+## How routing and status work
 
-Set the OpenAI base URL to `http://127.0.0.1:8000/v1`. Chat, embeddings, images, and speech-to-text all go through that listener.
+Set your clients' OpenAI base URL to `http://127.0.0.1:8000/v1`. Chat, completions, embeddings, image generation, and speech-to-text (`/v1/audio/*`) all route through that listener.
 
-llmodem picks an online backend that lists the requested model. If several do, it prefers the least busy. If that backend fails, it tries one other. Backends that are down are left alone.
-
-In Settings you choose what happens when the model is not available: return a 404, or fall back to the default model. If no default is set, llmodem serves only the model the client requested. A client can also ask for the model name `default`. The same screen sets the upstream read and whole-request timeouts; a slow prefill is retried on the same host before llmodem considers the default model.
-
-Settings live in `config.json` next to the checkout, or under `$LLMODEM_DIR` if you set it. The file is gitignored. Change it from the web UI or the terminal.
+- **Endpoint selection:** llmodem picks an online enabled backend serving the requested model, preferring the lowest load (queue / running count) and then endpoint priority order. On a 5xx or transport failure, it tries the next eligible online backend. Offline endpoints are skipped.
+- **Endpoints window:** shows `UP` or `DOWN` for enabled probed hosts (`disabled` when off, `checking…` before the first probe).
+- **Models window:** lists discovered models as `model | service | state | endpoints | default`. State is `active` when an online endpoint serves it, `parked` (or `parked (k/n)`) when TensorFold ranks are shed, `offline` when its endpoints are down, or `disabled` when toggled off with `d`.
+- **Spark rank-park & resident polling:** pressing `p` (or **Park** in the web UI) sends `POST /admin/park` with the endpoint's **Park token** (or `TF_PARK_TOKEN` fallback). Resident status is polled via `GET /admin/resident` (falling back to `/v1/metrics`) every 3 s (`LLMODEM_PARK_CHECK_INTERVAL`). Requests hitting a parked Spark (`503` on ports `8888`–`8891`) wait up to 600 s for reload rather than switching models.
+- **Fallback & timeouts (Settings):** choose whether missing models return HTTP 404 or fall back to the configured **default** model (if no default is set, only the requested model is served). Slow cold prefills retry once on the same host before falling back.
+- **Config location:** persisted in `config.json` in the repo root (gitignored), or under `$LLMODEM_DIR` when set. Manage it from the web UI or the TUI.

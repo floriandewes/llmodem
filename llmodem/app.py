@@ -56,23 +56,31 @@ def _chat_bind(proxy_host: Optional[str]) -> str:
 # the collapsible bottom window instead of (only) printing them to the
 # terminal, which would otherwise overlay the TUI's top of screen.
 _LOG_BUFFER_MAX = 500
-_log_buffer: "deque[str]" = deque(maxlen=_LOG_BUFFER_MAX)
+_log_buffer: "deque[tuple[int, str]]" = deque(maxlen=_LOG_BUFFER_MAX)
+_log_seq = 0
 _log_lock = threading.Lock()
 
 
 class TuiLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
+        global _log_seq
         try:
             msg = self.format(record)
         except Exception:  # noqa: BLE001
             return
         with _log_lock:
-            _log_buffer.append(msg)
+            _log_seq += 1
+            _log_buffer.append((_log_seq, msg))
 
 
 def _drain_log_buffer() -> "list[str]":
     with _log_lock:
-        return list(_log_buffer)
+        return [msg for _seq, msg in _log_buffer]
+
+
+def _drain_log_since(after: int) -> "tuple[list[str], int]":
+    with _log_lock:
+        return [msg for seq, msg in _log_buffer if seq > after], _log_seq
 
 
 def install_tui_logging() -> None:
@@ -925,6 +933,7 @@ class LlmodemApp(App):
         self._refresh_task = None
         self._log_expanded = True
         self._log_shown = 0
+        self._log_entries: "deque[str]" = deque(maxlen=300)
         self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
         self._models_cols = ["model", "service", "state", "endpoints", "default"]
         self._access_cols = ["time", "source", "requested", "served"]
@@ -961,7 +970,7 @@ class LlmodemApp(App):
                     Label("[b]l[/b] collapse", id="log-toggle-hint", classes="log-hint"),
                     classes="log-bar",
                 ),
-                Log(id="log-widget", highlight=True, max_lines=300, auto_scroll=True),
+                Log(id="log-widget", highlight=True, max_lines=None, auto_scroll=False),
                 id="log-panel",
             ),
             id="root",
@@ -989,6 +998,7 @@ class LlmodemApp(App):
         self._log_widget.can_focus = False
         self._log_widget.clear()
         self._log_shown = 0
+        self._log_entries.clear()
         self._refresh_task = self.set_interval(2.0, self._refresh_all)
         await self.backend.start()
         self._refresh_all()
@@ -1069,18 +1079,11 @@ class LlmodemApp(App):
         self._refresh_logs()
 
     def _refresh_logs(self) -> None:
-        if not getattr(self, "_log_widget", None):
+        log_w = getattr(self, "_log_widget", None)
+        if not log_w:
             return
-        buf = _drain_log_buffer()
-        if self._log_shown > len(buf):
-            self._log_shown = 0  # buffer was overwritten; restart at the tail
-        for m in buf[self._log_shown:]:
-            # Log.write() appends to the current line unless the entry ends in
-            # a newline, which would concatenate all entries onto one line.
-            # Terminate each entry so it lands on its own line.
-            self._log_widget.write(m + "\n")
-        self._log_shown = len(buf)
-        # In daemon mode, also show the daemon's own log stream (proxy/checker
+        new_entries, self._log_shown = _drain_log_since(self._log_shown)
+        # In daemon mode, also collect the daemon's own log stream (proxy/checker
         # errors) so the debug panel has parity with the old single process.
         if getattr(self.backend, "is_remote", False):
             entries, last_seq = self.backend.daemon_logs_since(
@@ -1089,9 +1092,29 @@ class LlmodemApp(App):
             for e in entries:
                 when = time.strftime("%Y-%m-%d %H:%M:%S",
                                      time.localtime(e.get("ts", time.time())))
-                self._log_widget.write(
+                new_entries.append(
                     f"{when} {e.get('level', 'INFO')} "
-                    f"{e.get('logger', 'daemon')}: {e.get('message', '')}\n")
+                    f"{e.get('logger', 'daemon')}: {e.get('message', '')}"
+                )
+        if not new_entries:
+            return
+
+        scroll_x = log_w.scroll_target_x
+        scroll_y = log_w.scroll_target_y
+        self._log_entries.extend(new_entries)
+        added_lines = sum(len(m.splitlines()) for m in new_entries)
+        # Newer entries are rendered at the top. If the user has scrolled down
+        # to read earlier messages, shift by the prepended lines so the lines
+        # in view stay put; if at the top, stay at 0 to show the newest logs.
+        target_y = (scroll_y + added_lines) if scroll_y > 0 else 0
+        log_w.clear()
+        log_w.write_lines(reversed(self._log_entries), scroll_end=False)
+
+        def _pin() -> None:
+            log_w.scroll_to(scroll_x, target_y, animate=False, immediate=True)
+
+        _pin()
+        log_w.call_after_refresh(_pin)
 
     def _cursor_key(self, tbl: DataTable) -> Optional[str]:
         try:

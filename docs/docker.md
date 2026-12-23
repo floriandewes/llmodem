@@ -49,3 +49,5 @@ Publish **8765** only when a terminal on another machine must attach. Set `LLMOD
 `LLMODEM_PROXY_PORT` and `LLMODEM_WEB_PORT` change the ports inside the container. Publish the same numbers on the host. The image already listens on all interfaces.
 
 `LLMODEM_PROXY_SOCK_READ_S` and `LLMODEM_PROXY_TOTAL_S` override the upstream read and whole-request timeouts. Both have a 120 s floor; the defaults are 600 s and 1800 s.
+
+`TF_PARK_TOKEN` sets a default Bearer token for `POST /admin/park` and `GET /admin/resident` when an endpoint does not define its own **Park token**. `LLMODEM_PARK_CHECK_INTERVAL` overrides the resident-state poll interval (default `3.0` s).

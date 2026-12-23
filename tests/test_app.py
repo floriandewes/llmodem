@@ -1669,3 +1669,60 @@ def test_models_window_state_follows_endpoint_health(tmp_path, monkeypatch):
             assert cell_styles(mt, "only-down")[0] == "dim"
             assert cell_styles(mt, "only-up")[0] != "dim"
     _run(go())
+
+
+def test_debug_log_newest_first_and_keeps_scroll_position(tmp_path):
+    """DEBUG LOG shows newest entries at the top and preserves scroll offset."""
+    import logging
+    from llmodem.app import LlmodemApp
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        app = LlmodemApp(reg)
+        test_log = logging.getLogger("llmodem.test.debug_log")
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.2)
+            log_w = app.query_one("#log-widget")
+
+            for i in range(60):
+                test_log.info("entry-%03d", i)
+            app._refresh_logs()
+            await pilot.pause(0.1)
+
+            # Newest entries are at the top; older entries are at the bottom.
+            idx_59 = next(i for i, l in enumerate(log_w.lines) if "entry-059" in l)
+            idx_00 = next(i for i, l in enumerate(log_w.lines) if "entry-000" in l)
+            assert idx_59 < idx_00
+            assert log_w.scroll_y == 0
+
+            # Multi-line entry keeps its internal lines top-to-bottom while newer than prior entries.
+            test_log.info("trace-head\ntrace-tail")
+            app._refresh_logs()
+            await pilot.pause(0.1)
+            idx_head = next(i for i, l in enumerate(log_w.lines) if "trace-head" in l)
+            idx_tail = next(i for i, l in enumerate(log_w.lines) if "trace-tail" in l)
+            idx_59 = next(i for i, l in enumerate(log_w.lines) if "entry-059" in l)
+            assert idx_head < idx_tail < idx_59
+            assert log_w.scroll_y == 0
+
+            # Scroll down to read earlier entries.
+            log_w.scroll_to(0, 20, animate=False, immediate=True)
+            await pilot.pause(0.1)
+            saved_y = log_w.scroll_y
+            assert saved_y > 0
+
+            # No new logs -> viewport does not move.
+            app._refresh_logs()
+            await pilot.pause(0.1)
+            assert log_w.scroll_y == saved_y
+
+            # New logs arrive while scrolled down -> viewport shifts by prepended lines
+            # so earlier messages stay pinned in view instead of jumping to top/bottom.
+            for j in range(5):
+                test_log.info("newer-%02d", j)
+            app._refresh_logs()
+            await pilot.pause(0.1)
+            assert log_w.scroll_y == saved_y + 5, (log_w.scroll_y, saved_y)
+    _run(go())
