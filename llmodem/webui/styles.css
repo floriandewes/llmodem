@@ -202,6 +202,13 @@ h1, h2, h3, p {
   text-transform: uppercase;
 }
 
+.brand-text small.app-version {
+  font-family: var(--mono);
+  letter-spacing: 0.02em;
+  text-transform: none;
+  margin-top: 2px;
+}
+
 /* ---- login ---- */
 
 .login-screen {

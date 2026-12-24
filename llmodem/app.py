@@ -27,6 +27,7 @@ from textual.widgets._footer import FooterKey
 from textual.screen import ModalScreen
 from rich.text import Text
 
+from . import __version__
 from .endpoints import (Registry, Endpoint, normalize_url, expand_endpoint_urls,
                         suggest_name, get_host_ip, MIN_PROXY_SOCK_READ_S,
                         MIN_PROXY_TOTAL_S)
@@ -858,7 +859,7 @@ class EndpointTable(DataTable):
         self.app.action_edit()
 
 class LlmodemApp(App):
-    TITLE = "llmodem v0.1.17"
+    TITLE = f"llmodem v{__version__}"
     CSS = """
     Screen { background: #171717; }
     #root { height: 1fr; }

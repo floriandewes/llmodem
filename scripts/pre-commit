@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+set -eu
+
+exec python3 scripts/bump_version.py --check --staged --require-bump
