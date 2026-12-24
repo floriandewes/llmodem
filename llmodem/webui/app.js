@@ -345,9 +345,20 @@ function endpointDisplayName(ep) {
   return isUnresolvedAutoName(ep) ? "—" : ep.name;
 }
 
+function setAppVersion(version) {
+  if (!version) return;
+  const label = `v${version}`;
+  for (const node of $$(".app-version")) {
+    node.textContent = label;
+    node.hidden = false;
+  }
+  document.title = `llmodem ${label}`;
+}
+
 function renderDashboard() {
   if (!state.data) return;
   const health = state.data.health || {};
+  setAppVersion(health.version);
   const reg = state.data.registry || {};
   const stats = state.data.stats || {};
   const eps = reg.endpoints || [];
@@ -1027,6 +1038,9 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  api("/ui/health")
+    .then((h) => setAppVersion(h && h.version))
+    .catch(() => {});
   try {
     const ok = await loadSession();
     if (!ok) setConn("signed out", false);

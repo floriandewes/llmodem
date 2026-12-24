@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode
 
 from aiohttp import (web, ClientSession, ClientTimeout, ServerTimeoutError)
 
+from . import __version__
 from .endpoints import (Registry, Endpoint, DEFAULT_MODEL_ALIAS,
                         DEFAULT_PROXY_SOCK_READ_S, DEFAULT_PROXY_TOTAL_S)
 from .park import is_park_endpoint
@@ -339,7 +340,11 @@ class Proxy:
 
     # ---- handlers ----
     async def _health(self, request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok", "uptime_s": int(self.stats.uptime)})
+        return web.json_response({
+            "status": "ok",
+            "version": __version__,
+            "uptime_s": int(self.stats.uptime),
+        })
 
     async def _models(self, request: web.Request) -> web.Response:
         err = self._check_token(request)
