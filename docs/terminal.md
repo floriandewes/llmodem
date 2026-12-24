@@ -8,7 +8,7 @@ The terminal controls the same service as the [web UI](web.md). Use it when you 
 .venv/bin/llmodem tui            # open the TUI (starts the daemon if needed)
 ```
 
-1. Press `n` to add an endpoint (for example `10.10.1.11:8000` → `http://10.10.1.11:8000/v1`) and press `Enter` inside a text input to save.
+1. Press `n` to add an endpoint (for example `10.10.1.11:8000` → `http://10.10.1.11:8000/v1`, or a port range like `10.10.1.101:8888-8899` to spawn one endpoint per port) and press `Enter` inside a text input to save. Leave **Name** blank to auto-probe the model name when an endpoint serves a single model.
 2. Press `Tab` to move to **MODELS**, then:
    - `m` to set (or clear) the default model,
    - `p` to park a TensorFold model's ranks (`POST /admin/park`),
@@ -43,7 +43,7 @@ The terminal controls the same service as the [web UI](web.md). Use it when you 
 | --- | --- |
 | `Tab` / `Shift+Tab` | switch to next / previous window |
 | `↑` / `↓` / `←` / `→` | move selection within the focused window |
-| `n` | add an endpoint |
+| `n` | add an endpoint (or port range `host:start-end`) |
 | `e` or `Enter` | edit the selected endpoint (Endpoints pane) |
 | `x` | delete the selected endpoint (asks first) |
 | `Space` | enable or disable the selected endpoint |
@@ -60,6 +60,6 @@ The terminal controls the same service as the [web UI](web.md). Use it when you 
 | `Ctrl+P` | command palette |
 | `q` | open quit prompt (`y` closes TUI only; `,` stops TUI + daemon; `n`/`Enter`/`Esc` cancels) |
 
-In the add/edit endpoint form, `10.10.1.11:8000` becomes `http://10.10.1.11:8000/v1`, the name defaults to `10.10.1.11:8000`, and **Park token** (optional) sets the per-endpoint `Authorization: Bearer` token for `/admin/park` and `/admin/resident` (falling back to `TF_PARK_TOKEN`). Press `Enter` while focused on any text field (`URL`, `Name`, `API key`, `Park token`) to save.
+In the add/edit endpoint form, `10.10.1.11:8000` becomes `http://10.10.1.11:8000/v1`, and a port range like `10.10.1.101:8888-8899` creates one endpoint per port (`8888` through `8899`). Leaving **Name** blank lets llmodem auto-probe the name from the served model whenever an endpoint serves only one model (showing `—` in `NAME` otherwise, while `ADDRESS` always shows `host:port`). **Park token** (optional) sets the per-endpoint `Authorization: Bearer` token for `/admin/park` and `/admin/resident` (falling back to `TF_PARK_TOKEN`). Press `Enter` while focused on any text field (`URL`, `Name`, `API key`, `Park token`) to save.
 
 Settings (`s`) match the web UI: missing-model routing policy, proxy token, audio upload/concurrency limits, and upstream read/whole-request timeouts. See the [web guide](web.md) for details on each setting.

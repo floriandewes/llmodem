@@ -24,7 +24,7 @@ Closing the tab leaves the proxy running.
 
 ## Endpoints
 
-**Add endpoint.** A host and port is enough, for example `192.168.1.10:8000`. llmodem turns that into an OpenAI base URL. The name defaults to `host:port`. Two servers on the same machine with different ports stay distinct. Change the name if you want something else.
+**Add endpoint.** A host and port is enough, for example `192.168.1.10:8000`, or enter a port range like `10.10.1.101:8888-8899` to create one endpoint per port. llmodem turns each address into an OpenAI base URL. Leaving **Name** blank lets llmodem auto-probe the endpoint name from the model name whenever it serves only one model (displaying `—` otherwise; the host and port stay visible in **Address**). Enter a custom name if you want to override auto-naming.
 
 An API key is optional. When set, that backend receives it instead of the key your client sent.
 

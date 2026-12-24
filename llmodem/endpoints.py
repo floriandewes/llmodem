@@ -197,6 +197,40 @@ _AUDIO_HINTS = re.compile(
 )
 
 
+MAX_PORT_RANGE = 256
+
+
+def _parse_url_parts(raw: str) -> tuple[str, str, str]:
+    s = (raw or "").strip().rstrip("/")
+    if not s:
+        raise ValueError("empty endpoint")
+    if "://" not in s:
+        s = "http://" + s
+    m = re.match(r"^(https?)://([^/]+)(/.*)?$", s, re.I)
+    if not m:
+        raise ValueError(f"unrecognized endpoint format: {raw!r}")
+    scheme, hostport, path = m.groups()
+    suffix = path.rstrip("/") if (path and path != "/") else "/v1"
+    return scheme, hostport, suffix
+
+
+def expand_endpoint_urls(raw: str) -> list[str]:
+    """Normalize a single URL or expand a ``host:start-end`` port range."""
+    scheme, hostport, suffix = _parse_url_parts(raw)
+    rm = re.match(r"^([^\s/:]+):(\d+)-(\d+)$", hostport)
+    if rm:
+        host, start_s, end_s = rm.groups()
+        start, end = int(start_s), int(end_s)
+        if not (1 <= start <= 65535 and 1 <= end <= 65535):
+            raise ValueError(f"port must be between 1 and 65535: {raw!r}")
+        if start > end:
+            raise ValueError(f"port range start must be <= end: {raw!r}")
+        if end - start + 1 > MAX_PORT_RANGE:
+            raise ValueError(f"port range too large (max {MAX_PORT_RANGE}): {raw!r}")
+        return [f"{scheme}://{host}:{port}{suffix}" for port in range(start, end + 1)]
+    return [normalize_url(raw)]
+
+
 def normalize_url(raw: str) -> str:
     """Normalize a user-entered endpoint into http(s)://host[:port]/v1 form.
 
@@ -206,27 +240,16 @@ def normalize_url(raw: str) -> str:
         "http://192.168.1.10:8000/v1" -> unchanged
         "https://x.ai/v1"         -> unchanged
     """
-    s = (raw or "").strip().rstrip("/")
-    if not s:
-        raise ValueError("empty endpoint")
-    if "://" not in s:
-        s = "http://" + s
-    # Now parse out scheme://host:port[/path...]
-    m = re.match(r"^(https?)://([^/]+)(/.*)?$", s, re.I)
-    if not m:
-        raise ValueError(f"unrecognized endpoint format: {raw!r}")
-    scheme, hostport, path = m.groups()
+    scheme, hostport, suffix = _parse_url_parts(raw)
     # hostport must have a host (and optional :port)
     hm = re.match(r"^([^\s/:]+)(?::(\d+))?$", hostport)
     if not hm:
         raise ValueError(f"bad host/port in: {raw!r}")
-    host = hm.group(1)
-    port = hm.group(2)
+    host, port = hm.groups()
+    if port is not None and not (1 <= int(port) <= 65535):
+        raise ValueError(f"port must be between 1 and 65535: {raw!r}")
     netloc = f"{host}:{port}" if port else host
-    if path and path != "/":
-        p = path.rstrip("/")  # trust an explicit path (e.g. already /v1, or a proxy path)
-        return f"{scheme}://{netloc}{p}"
-    return f"{scheme}://{netloc}/v1"
+    return f"{scheme}://{netloc}{suffix}"
 
 
 def suggest_name(raw: str) -> str:
@@ -243,6 +266,71 @@ def suggest_name(raw: str) -> str:
     norm = normalize_url(raw)
     # netloc is the host[:port] portion between the scheme and the first "/".
     return norm.split("//", 1)[1].split("/", 1)[0]
+
+
+def prepare_endpoint_specs(
+    raw_url: str,
+    raw_name: str = "",
+    *,
+    auto_name: Optional[bool] = None,
+) -> tuple[list[tuple[str, str]], bool]:
+    """Expand a URL or port range into ``[(name, normalized_url), ...]``."""
+    urls = expand_endpoint_urls(raw_url)
+    name = (raw_name or "").strip()
+    if auto_name is None:
+        auto_name = (not name) or (len(urls) == 1 and name == suggest_name(urls[0]))
+    else:
+        auto_name = bool(auto_name)
+    if len(urls) == 1:
+        return [(name or suggest_name(urls[0]), urls[0])], auto_name
+    specs: list[tuple[str, str]] = []
+    for url in urls:
+        netloc = suggest_name(url)
+        if name and not auto_name:
+            port = netloc.rsplit(":", 1)[1]
+            specs.append((f"{name}-{port}", url))
+        else:
+            specs.append((netloc, url))
+    return specs, auto_name
+
+
+def apply_endpoint_update(ep: "Endpoint", data: dict[str, Any]) -> None:
+    """Validate and apply partial endpoint updates consistently."""
+    url_changed = False
+    if "url" in data:
+        ep.base_url = normalize_url(str(data["url"]))
+        url_changed = True
+    if "base_url" in data:
+        ep.base_url = normalize_url(str(data["base_url"]))
+        url_changed = True
+    has_auto = "auto_name" in data and data["auto_name"] is not None
+    if has_auto:
+        ep.auto_name = bool(data["auto_name"])
+    if "name" in data:
+        name = str(data["name"] or "").strip()
+        if not name:
+            ep.auto_name = True
+            ep.name = suggest_name(ep.base_url)
+            ep.sync_auto_name()
+        elif name != ep.name:
+            ep.name = name
+            if not has_auto:
+                ep.auto_name = False
+    if (url_changed or (has_auto and ep.auto_name)) and ep.auto_name:
+        ep.sync_auto_name()
+    if "api_key" in data:
+        ep.api_key = str(data["api_key"] or "")
+    if "park_token" in data:
+        ep.park_token = str(data["park_token"] or "").strip()
+    if "enabled" in data:
+        ep.enabled = bool(data["enabled"])
+    if "service" in data:
+        service = str(data["service"] or "auto")
+        if service not in ENDPOINT_SERVICES:
+            raise ValueError(f"invalid service: {service!r}")
+        ep.service = service
+    if "scrape_metrics" in data:
+        ep.extra["scrape_metrics"] = bool(data["scrape_metrics"])
 
 
 def detect_capabilities(model_id: str) -> set[str]:
@@ -271,11 +359,19 @@ class Endpoint:
         endpoint_id: Optional[str] = None,
         order: int = 0,
         service: str = DEFAULT_ENDPOINT_SERVICE,
+        auto_name: Optional[bool] = None,
         **extra: Any,
     ) -> None:
         self.id = endpoint_id or uuid.uuid4().hex[:12]
-        self.name = name
         self.base_url = normalize_url(base_url)
+        raw_name = (name or "").strip()
+        fallback = suggest_name(self.base_url)
+        self.name = raw_name or fallback
+        if auto_name is None:
+            # Legacy configs with default host:port names opt into auto-naming.
+            self.auto_name = (not raw_name) or (raw_name == fallback)
+        else:
+            self.auto_name = bool(auto_name)
         self.api_key = api_key
         self.park_token = park_token
         self.enabled = enabled
@@ -319,6 +415,7 @@ class Endpoint:
             "enabled": self.enabled,
             "order": self.order,
             "service": self.service,
+            "auto_name": self.auto_name,
             "check_interval_s": self.extra.get("check_interval_s", DEFAULT_CHECK_INTERVAL),
             "scrape_metrics": self.extra.get("scrape_metrics", True),
         }
@@ -335,9 +432,21 @@ class Endpoint:
             endpoint_id=d.get("id"),
             order=d.get("order", 0),
             service=d.get("service", DEFAULT_ENDPOINT_SERVICE),
+            auto_name=d.get("auto_name"),
             check_interval_s=d.get("check_interval_s", DEFAULT_CHECK_INTERVAL),
             scrape_metrics=d.get("scrape_metrics", True),
         )
+
+    def sync_auto_name(self) -> bool:
+        """Update ``self.name`` from discovered models when ``auto_name`` is on."""
+        if not self.auto_name:
+            return False
+        desired = (self.models[0] if len(self.models) == 1
+                   else suggest_name(self.base_url))
+        if self.name != desired:
+            self.name = desired
+            return True
+        return False
 
     def to_snapshot(self) -> dict[str, Any]:
         """Persisted config + live runtime state for the control plane."""
@@ -762,14 +871,42 @@ class Registry:
 
     # ---- CRUD ----
     def add(self, name: str, base_url: str, api_key: str = "",
-            park_token: str = "") -> Endpoint:
+            park_token: str = "",
+            auto_name: Optional[bool] = None) -> Endpoint:
         ep = Endpoint(name=name, base_url=base_url, api_key=api_key,
-                      park_token=park_token, order=len(self.endpoints))
+                      park_token=park_token, auto_name=auto_name,
+                      order=len(self.endpoints))
         with self._lock:
             self.endpoints.append(ep)
             self._reindex_orders()
             self.save()
         return ep
+
+    def add_many(
+        self,
+        specs: list[tuple[str, str]],
+        *,
+        api_key: str = "",
+        park_token: str = "",
+        scrape_metrics: bool = True,
+        service: str = DEFAULT_ENDPOINT_SERVICE,
+        auto_name: Optional[bool] = None,
+    ) -> list[Endpoint]:
+        """Add multiple ``(name, base_url)`` endpoints in one atomic save."""
+        created: list[Endpoint] = []
+        with self._lock:
+            for name, base_url in specs:
+                ep = Endpoint(
+                    name=name, base_url=base_url, api_key=api_key,
+                    park_token=park_token, service=service,
+                    auto_name=auto_name, order=len(self.endpoints),
+                    scrape_metrics=bool(scrape_metrics),
+                )
+                self.endpoints.append(ep)
+                created.append(ep)
+            self._reindex_orders()
+            self.save()
+        return created
 
     def remove(self, ep_id: str) -> bool:
         with self._lock:

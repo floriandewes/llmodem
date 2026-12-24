@@ -328,6 +328,23 @@ function loadText(ep) {
   return parts.length ? parts.join(" · ") : "—";
 }
 
+function hostPortFromUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.host || url;
+  } catch {
+    return url;
+  }
+}
+
+function isUnresolvedAutoName(ep) {
+  return Boolean(ep && ep.auto_name && ep.name === hostPortFromUrl(ep.base_url));
+}
+
+function endpointDisplayName(ep) {
+  return isUnresolvedAutoName(ep) ? "—" : ep.name;
+}
+
 function renderDashboard() {
   if (!state.data) return;
   const health = state.data.health || {};
@@ -359,7 +376,7 @@ function renderDashboard() {
   for (const ep of eps) {
     const tr = el("tr");
     tr.append(
-      el("td", ep.name),
+      el("td", endpointDisplayName(ep)),
       el("td", ep.base_url, "mono"),
       statusCell(ep),
       el("td", fmtMs((ep.runtime || {}).latency_ms), "num"),
@@ -424,7 +441,7 @@ function renderEndpoints() {
     );
     actions.append(wrap);
     tr.append(
-      el("td", ep.name),
+      el("td", endpointDisplayName(ep)),
       el("td", ep.base_url, "mono"),
       statusCell(ep),
       el("td", fmtMs((ep.runtime || {}).latency_ms), "num"),
@@ -631,17 +648,21 @@ function switchView(name) {
 }
 
 function openEndpointDialog(ep) {
+  const dlg = $("#endpoint-dialog");
+  const initialName = ep ? (isUnresolvedAutoName(ep) ? "" : ep.name) : "";
+  dlg.dataset.origName = initialName;
+  dlg.dataset.origAuto = ep ? String(Boolean(ep.auto_name)) : "true";
   $("#endpoint-dialog-title").textContent = ep ? `Edit: ${ep.name}` : "Add endpoint";
   $("#endpoint-id").value = ep ? ep.id : "";
   $("#endpoint-url").value = ep ? ep.base_url : "";
-  $("#endpoint-name").value = ep ? ep.name : "";
+  $("#endpoint-name").value = initialName;
   $("#endpoint-key").value = ep ? ep.api_key || "" : "";
   $("#endpoint-park-token").value = ep ? ep.park_token || "" : "";
   $("#endpoint-service").value = ep ? ep.service || "auto" : "auto";
   $("#endpoint-scrape").checked = ep
     ? ep.scrape_metrics !== false
     : true;
-  $("#endpoint-dialog").showModal();
+  dlg.showModal();
 }
 
 function confirmAction(message, action, options = {}) {
@@ -816,21 +837,40 @@ function bindEvents() {
   $("#endpoint-cancel").addEventListener("click", () => $("#endpoint-dialog").close());
   $("#endpoint-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const dlg = $("#endpoint-dialog");
     const id = $("#endpoint-id").value;
+    const rawName = $("#endpoint-name").value.trim();
+    let autoName;
+    if (!id) {
+      autoName = !rawName;
+    } else if (!rawName) {
+      autoName = true;
+    } else if (rawName === (dlg.dataset.origName || "")) {
+      autoName = dlg.dataset.origAuto === "true";
+    } else {
+      autoName = false;
+    }
     const payload = {
       url: $("#endpoint-url").value,
-      name: $("#endpoint-name").value,
+      name: rawName,
+      auto_name: autoName,
       api_key: $("#endpoint-key").value,
       park_token: $("#endpoint-park-token").value.trim(),
       service: $("#endpoint-service").value,
       scrape_metrics: $("#endpoint-scrape").checked,
     };
     try {
-      if (id) await api(`/ui/api/endpoints/${id}`, { method: "PATCH", body: payload });
-      else await api("/ui/api/endpoints", { method: "POST", body: payload });
-      $("#endpoint-dialog").close();
+      let notice;
+      if (id) {
+        await api(`/ui/api/endpoints/${id}`, { method: "PATCH", body: payload });
+        notice = "Endpoint updated";
+      } else {
+        const res = await api("/ui/api/endpoints", { method: "POST", body: payload });
+        notice = res && res.count > 1 ? `Added ${res.count} endpoints` : "Endpoint added";
+      }
+      dlg.close();
       await refreshState();
-      showNotice(id ? "Endpoint updated" : "Endpoint added");
+      showNotice(notice);
     } catch (err) {
       showNotice(`Save failed: ${err.message}`, true);
     }

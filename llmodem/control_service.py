@@ -16,7 +16,7 @@ from .checker import Checker
 from .control import ControlError
 from .endpoints import (ENDPOINT_SERVICES, MIN_PROXY_SOCK_READ_S,
                         MIN_PROXY_TOTAL_S, UNAVAILABLE_MODEL_POLICIES,
-                        Registry, normalize_url, suggest_name)
+                        Registry, apply_endpoint_update, prepare_endpoint_specs)
 from .logbuf import LogBuffer
 from .park import ParkError, park_model as run_park
 from .proxy import Proxy
@@ -78,20 +78,28 @@ class ControlService:
 
     def add_endpoint(self, data: dict) -> dict:
         try:
-            url = normalize_url(str(data.get("url", "")))
-            name = str(data.get("name", "")).strip() or suggest_name(url)
+            raw_url = str(data.get("url", ""))
+            raw_name = str(data.get("name", "") or "")
+            auto_arg = data.get("auto_name")
+            specs, auto_name = prepare_endpoint_specs(
+                raw_url, raw_name,
+                auto_name=(None if auto_arg is None else bool(auto_arg)),
+            )
             api_key = str(data.get("api_key", "") or "")
             park_token = str(data.get("park_token", "") or "").strip()
             service = str(data.get("service", "auto") or "auto")
             if service not in ENDPOINT_SERVICES:
                 raise ValueError(f"invalid service: {service!r}")
             scrape = bool(data.get("scrape_metrics", True))
-            ep = self.registry.add(name, url, api_key, park_token=park_token)
-            ep.extra["scrape_metrics"] = scrape
-            ep.service = service
-            self.registry.save()
+            eps = self.registry.add_many(
+                specs, api_key=api_key, park_token=park_token,
+                scrape_metrics=scrape, service=service, auto_name=auto_name,
+            )
             self.checker.on_endpoints_changed()
-            return ep.to_snapshot()
+            if len(eps) == 1:
+                return eps[0].to_snapshot()
+            snaps = [e.to_snapshot() for e in eps]
+            return {**snaps[0], "created": snaps, "count": len(snaps)}
         except ValueError as e:
             raise ControlError(str(e), status=400,
                                code="invalid_endpoint") from e
@@ -102,27 +110,7 @@ class ControlService:
             raise ControlError("endpoint not found", status=404,
                                code="not_found")
         try:
-            if "name" in data:
-                name = str(data["name"]).strip()
-                if name:
-                    ep.name = name
-            if "url" in data:
-                ep.base_url = normalize_url(str(data["url"]))
-            if "base_url" in data:
-                ep.base_url = normalize_url(str(data["base_url"]))
-            if "api_key" in data:
-                ep.api_key = str(data["api_key"] or "")
-            if "park_token" in data:
-                ep.park_token = str(data["park_token"] or "").strip()
-            if "enabled" in data:
-                ep.enabled = bool(data["enabled"])
-            if "service" in data:
-                service = str(data["service"] or "auto")
-                if service not in ENDPOINT_SERVICES:
-                    raise ValueError(f"invalid service: {service!r}")
-                ep.service = service
-            if "scrape_metrics" in data:
-                ep.extra["scrape_metrics"] = bool(data["scrape_metrics"])
+            apply_endpoint_update(ep, data)
             self.registry.save()
             self.checker.on_endpoints_changed()
             return ep.to_snapshot()

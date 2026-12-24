@@ -14,7 +14,8 @@ from typing import Any, Optional
 
 from .checker import Checker
 from .control import ControlClient
-from .endpoints import (MIN_PROXY_SOCK_READ_S, MIN_PROXY_TOTAL_S, Registry)
+from .endpoints import (MIN_PROXY_SOCK_READ_S, MIN_PROXY_TOTAL_S, Registry,
+                        apply_endpoint_update, prepare_endpoint_specs)
 from .park import park_model as run_park
 from .proxy import Proxy
 from .stats import AccessRecord, Stats
@@ -70,35 +71,24 @@ class LocalBackend:
     # ---- mutations (same behaviour the TUI used to perform directly) ----
     def add_endpoint(self, *, name: str, url: str, api_key: str = "",
                      park_token: str = "", scrape_metrics: bool = True,
-                     service: str = "auto") -> Any:
-        ep = self.reg.add(name, url, api_key,
-                          park_token=(park_token or "").strip())
-        ep.extra["scrape_metrics"] = bool(scrape_metrics)
-        ep.service = service
-        self.reg.save()
+                     service: str = "auto",
+                     auto_name: Optional[bool] = None) -> Any:
+        specs, effective_auto = prepare_endpoint_specs(
+            url, name, auto_name=auto_name)
+        eps = self.reg.add_many(
+            specs, api_key=api_key,
+            park_token=(park_token or "").strip(),
+            scrape_metrics=bool(scrape_metrics),
+            service=service, auto_name=effective_auto,
+        )
         self.checker.on_endpoints_changed()
-        return ep
+        return eps[0] if len(eps) == 1 else eps
 
     def update_endpoint(self, ep_id: str, **fields: Any) -> None:
         ep = self.reg.get(ep_id)
         if ep is None:
             return
-        if "name" in fields and fields["name"]:
-            ep.name = str(fields["name"]).strip() or ep.name
-        if "url" in fields:
-            ep.base_url = str(fields["url"])
-        if "base_url" in fields:
-            ep.base_url = str(fields["base_url"])
-        if "api_key" in fields:
-            ep.api_key = str(fields["api_key"] or "")
-        if "park_token" in fields:
-            ep.park_token = str(fields["park_token"] or "").strip()
-        if "enabled" in fields:
-            ep.enabled = bool(fields["enabled"])
-        if "service" in fields:
-            ep.service = str(fields["service"] or ep.service)
-        if "scrape_metrics" in fields:
-            ep.extra["scrape_metrics"] = bool(fields["scrape_metrics"])
+        apply_endpoint_update(ep, fields)
         self.reg.save()
         self.checker.on_endpoints_changed()
 
@@ -202,13 +192,20 @@ class DaemonBackend:
 
     def add_endpoint(self, *, name: str, url: str, api_key: str = "",
                      park_token: str = "", scrape_metrics: bool = True,
-                     service: str = "auto") -> Any:
-        self.client.add_endpoint(name=name, url=url, api_key=api_key,
-                                 park_token=park_token,
-                                 scrape_metrics=scrape_metrics,
-                                 service=service)
+                     service: str = "auto",
+                     auto_name: Optional[bool] = None) -> Any:
+        res = self.client.add_endpoint(
+            name=name, url=url, api_key=api_key,
+            park_token=park_token,
+            scrape_metrics=scrape_metrics,
+            service=service, auto_name=auto_name,
+        )
         self.refresh()
-        return self.reg.get_by_name(name)
+        created = res.get("created") if isinstance(res, dict) else None
+        if isinstance(created, list) and len(created) > 1:
+            return [ep for c in created if (ep := self.reg.get(c.get("id", ""))) is not None]
+        ep_id = res.get("id", "") if isinstance(res, dict) else ""
+        return self.reg.get(ep_id) or self.reg.get_by_name(name)
 
     def update_endpoint(self, ep_id: str, **fields: Any) -> None:
         self.client.update_endpoint(ep_id, **fields)

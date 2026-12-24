@@ -235,3 +235,59 @@ def test_successful_probe_resets_fail_streak(tmp_path):
             assert ep._probe_fail_streak == 0
             await checker.stop()
     _run(go())
+
+
+def test_expand_endpoint_urls_and_validation():
+    from llmodem.endpoints import expand_endpoint_urls, MAX_PORT_RANGE
+
+    assert expand_endpoint_urls("10.10.1.101:8888") == ["http://10.10.1.101:8888/v1"]
+    urls = expand_endpoint_urls("10.10.1.101:8888-8890")
+    assert urls == [
+        "http://10.10.1.101:8888/v1",
+        "http://10.10.1.101:8889/v1",
+        "http://10.10.1.101:8890/v1",
+    ]
+    assert expand_endpoint_urls("https://host.local:9000-9001/custom") == [
+        "https://host.local:9000/custom",
+        "https://host.local:9001/custom",
+    ]
+    with pytest.raises(ValueError):
+        expand_endpoint_urls("10.10.1.101:8890-8888")
+    with pytest.raises(ValueError):
+        expand_endpoint_urls("10.10.1.101:0-5")
+    with pytest.raises(ValueError):
+        expand_endpoint_urls("10.10.1.101:65530-65536")
+    with pytest.raises(ValueError):
+        expand_endpoint_urls(f"10.10.1.101:1-{MAX_PORT_RANGE + 1}")
+
+
+def test_check_auto_name_single_and_multi_model(tmp_path):
+    async def go():
+        cfg = Path(tmp_path) / "config.json"
+        models_served = ["Qwen3-Coder"]
+        single_app, _ = make_upstream(models_served)
+        multi_app, _ = make_upstream(["model-a", "model-b"])
+        reg = Registry(path=cfg)
+        checker = Checker(reg)
+
+        async with serve(single_app) as (base1, _r1), serve(multi_app) as (base2, _r2):
+            ep_auto = reg.add("", base1 + "/v1", auto_name=True)
+            ep_manual = reg.add("my-custom", base1 + "/v1", auto_name=False)
+            assert ep_auto.auto_name is True
+            assert ep_manual.auto_name is False
+
+            await checker._check(ep_auto)
+            await checker._check(ep_manual)
+            assert ep_auto.name == "Qwen3-Coder"
+            assert ep_manual.name == "my-custom"
+            assert Registry(path=cfg).get(ep_auto.id).name == "Qwen3-Coder"
+
+            # Moving to a multi-model endpoint reverts auto-probed name to host:port
+            # while keeping auto_name=True.
+            ep_auto.base_url = base2 + "/v1"
+            await checker._check(ep_auto)
+            assert ep_auto.auto_name is True
+            assert ep_auto.name != "Qwen3-Coder"
+            assert ep_auto.name.startswith("127.0.0.1:")
+            await checker.stop()
+    _run(go())

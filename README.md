@@ -37,7 +37,7 @@ uv pip install --python .venv/bin/python -e .
 | --- | --- | --- |
 | `Tab` / `Shift+Tab` | Anywhere | Switch between Endpoints, Models, and Access panes |
 | `↑` / `↓` | Anywhere | Move selection up / down inside the active pane |
-| `n` | Anywhere | Add an endpoint (`host:port` expands to `http://host:port/v1`) |
+| `n` | Anywhere | Add endpoint(s) (`host:port` or port range `host:start-end`, e.g. `10.10.1.101:8888-8899`) |
 | `e` or `Enter` | Endpoints | Edit the selected endpoint (press `Enter` in a text input to save) |
 | `Space` | Endpoints | Enable / disable the selected endpoint |
 | `m` | Models | Set the highlighted model as default, or clear it if already default |
@@ -57,7 +57,7 @@ See [Terminal guide](docs/terminal.md) for the complete key list (`+`/`-`, `x`, 
 Set your clients' OpenAI base URL to `http://127.0.0.1:8000/v1`. Chat, completions, embeddings, image generation, and speech-to-text (`/v1/audio/*`) all route through that listener.
 
 - **Endpoint selection:** llmodem picks an online enabled backend serving the requested model, preferring the lowest load (queue / running count) and then endpoint priority order. On a 5xx or transport failure, it tries the next eligible online backend. Offline endpoints are skipped.
-- **Endpoints window:** shows `UP` or `DOWN` for enabled probed hosts (`disabled` when off, `checking…` before the first probe).
+- **Endpoints window:** shows `UP` or `DOWN` for enabled probed hosts (`disabled` when off, `checking…` before the first probe). When **Name** is left blank, llmodem auto-probes it from the model name if the endpoint serves a single model (showing `—` until resolved).
 - **Models window:** lists discovered models as `model | service | state | endpoints | default`. State is `active` when an online endpoint serves it, `parked` (or `parked (k/n)`) when TensorFold ranks are shed, `offline` when its endpoints are down, or `disabled` when toggled off with `d`.
 - **Spark rank-park & resident polling:** pressing `p` (or **Park** in the web UI) sends `POST /admin/park` with the endpoint's **Park token** (or `TF_PARK_TOKEN` fallback). Resident status is polled via `GET /admin/resident` (falling back to `/v1/metrics`) every 3 s (`LLMODEM_PARK_CHECK_INTERVAL`). Requests hitting a parked Spark (`503` on ports `8888`–`8891`) wait up to 600 s for reload rather than switching models.
 - **Fallback & timeouts (Settings):** choose whether missing models return HTTP 404 or fall back to the configured **default** model (if no default is set, only the requested model is served). Slow cold prefills retry once on the same host before falling back.

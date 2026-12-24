@@ -205,6 +205,8 @@ class Checker:
                 ep.last_error = None
                 ep.last_checked = time.time()
                 ep.models = models
+                if ep.sync_auto_name():
+                    self.registry.save()
                 caps: dict[str, list[str]] = {}
                 declared = ep.service if ep.service != "auto" else None
                 for m in models:
