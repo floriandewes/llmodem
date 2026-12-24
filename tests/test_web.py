@@ -31,6 +31,7 @@ class _StubChecker:
         ep.last_error = None
         ep.models = list(getattr(ep, "models", []) or ["model-alpha"])
         ep.capabilities = {}
+        ep.sync_auto_name()
 
 
 def _service(reg: Registry) -> ControlService:
@@ -314,4 +315,56 @@ def test_web_chat_streams_through_proxy(tmp_path):
             finally:
                 await ws.stop()
                 await proxy.stop()
+    _run(go())
+
+
+def test_web_port_range_and_auto_name(tmp_path):
+    async def go():
+        reg = _make_reg(tmp_path)
+        ws = WebServer(_service(reg), port=0)
+        await ws.start()
+        try:
+            async with httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{ws.port}") as c:
+                html = await c.get("/")
+                assert "10.10.1.101:8888-8899" in html.text
+                js = await c.get("/static/app.js")
+                assert "endpointDisplayName" in js.text
+
+                info = (await c.get("/ui/api/session")).json()
+                csrf = info["csrf_token"]
+                r = await c.post(
+                    "/ui/api/endpoints",
+                    headers={"X-CSRF-Token": csrf},
+                    json={"url": "10.10.1.101:8888-8890", "name": ""})
+                assert r.status_code == 201, r.text
+                body = r.json()
+                assert body["count"] == 3
+                assert [ep["base_url"] for ep in body["created"]] == [
+                    "http://10.10.1.101:8888/v1",
+                    "http://10.10.1.101:8889/v1",
+                    "http://10.10.1.101:8890/v1",
+                ]
+                assert all(ep["auto_name"] is True for ep in body["created"])
+                # Before probe, fallback name is host:port; once probed (1 model), it becomes model-alpha.
+                assert [ep["name"] for ep in body["created"]] == [
+                    "10.10.1.101:8888",
+                    "10.10.1.101:8889",
+                    "10.10.1.101:8890",
+                ]
+                chk = await c.post("/ui/api/check", headers={"X-CSRF-Token": csrf})
+                assert chk.status_code == 200
+                st = (await c.get("/ui/api/state")).json()
+                assert all(ep["name"] == "model-alpha" for ep in st["registry"]["endpoints"])
+
+                first_id = body["created"][0]["id"]
+                r2 = await c.patch(
+                    f"/ui/api/endpoints/{first_id}",
+                    headers={"X-CSRF-Token": csrf},
+                    json={"name": "pinned-name", "auto_name": False})
+                assert r2.status_code == 200
+                assert r2.json()["name"] == "pinned-name"
+                assert r2.json()["auto_name"] is False
+        finally:
+            await ws.stop()
     _run(go())

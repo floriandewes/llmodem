@@ -27,8 +27,9 @@ from textual.widgets._footer import FooterKey
 from textual.screen import ModalScreen
 from rich.text import Text
 
-from .endpoints import (Registry, Endpoint, normalize_url, suggest_name,
-                        get_host_ip, MIN_PROXY_SOCK_READ_S, MIN_PROXY_TOTAL_S)
+from .endpoints import (Registry, Endpoint, normalize_url, expand_endpoint_urls,
+                        suggest_name, get_host_ip, MIN_PROXY_SOCK_READ_S,
+                        MIN_PROXY_TOTAL_S)
 from .stats import Stats, AccessRecord
 from .backend import DaemonBackend, LocalBackend
 from .control import ControlClient
@@ -171,28 +172,29 @@ class AddEditModal(ModalScreen[Optional[dict]]):
         self.mode = mode
         self.ep = endpoint
         self._submitted = False
-        # Whether the name field is still an auto-proposed value (host:port)
-        # that may be refreshed as the URL changes, or a manual edit. Only
-        # "add" starts as auto; an existing endpoint keeps its name.
-        self._name_auto = mode == "add"
-        # Last value we auto-proposed, used to tell an auto-fill apart from a
-        # user edit (both arrive as Input.Changed on the name field).
-        self._last_auto: Optional[str] = None
+        # Track the original name in edit mode so leaving it untouched preserves
+        # ep.auto_name; clearing the field resets auto_name to True.
+        self._orig_name = (
+            ""
+            if (self.ep and self.ep.auto_name
+                and self.ep.name == suggest_name(self.ep.base_url))
+            else (self.ep.name if self.ep else "")
+        )
 
     def compose(self) -> ComposeResult:
         title = "Add endpoint" if self.mode == "add" else f"Edit: {self.ep.name}"
         url = self.ep.base_url if self.ep else ""
-        name = self.ep.name if self.ep else ""
+        name = self._orig_name if self.ep else ""
         key = self.ep.api_key if self.ep else ""
         park_token = self.ep.park_token if self.ep else ""
         with Container(classes="modal"):
             yield Label(title, classes="modal-title")
             with ScrollableContainer(id="endpoint-form-body"):
-                yield Label("URL (e.g. 192.168.1.10:8000 — /v1 added automatically)")
-                yield Input(url, placeholder="host:port or url", id="f-url")
+                yield Label("URL (e.g. 10.10.1.101:8888 or 10.10.1.101:8888-8899)")
+                yield Input(url, placeholder="host:port or host:start-end", id="f-url")
                 yield Static("", id="f-preview", classes="preview")
-                yield Label("Name (optional; defaults to host:port)")
-                yield Input(name, placeholder="endpoint name", id="f-name")
+                yield Label("Name (optional; auto-probed for single-model endpoints)")
+                yield Input(name, placeholder="auto from model name", id="f-name")
                 yield Label("API key (optional)")
                 yield Input(key, password=True, id="f-key")
                 yield Label("Park token (optional; for /admin/park and /admin/resident)")
@@ -229,25 +231,20 @@ class AddEditModal(ModalScreen[Optional[dict]]):
     def on_input_changed(self, ev: Input.Changed) -> None:
         if ev.input.id == "f-url":
             self._preview()
-        elif ev.input.id == "f-name":
-            # Stop auto-proposing only for a genuine edit: an auto-fill we made
-            # ourselves arrives as the same message but matches _last_auto.
-            if ev.value != (self._last_auto or ""):
-                self._name_auto = False
 
     def _preview(self) -> None:
         inp = self.query_one("#f-url", Input).value
         preview = self.query_one("#f-preview", Static)
-        name_inp = self.query_one("#f-name", Input)
         try:
-            norm = normalize_url(inp)
-            preview.update(f"[dim]{norm}[/dim]")
-            # Propose "host:port" while the name is still auto-managed, so a
-            # URL tweak (e.g. changing the port) refreshes the suggestion.
-            if self.mode == "add" and self._name_auto:
-                proposed = suggest_name(norm)
-                self._last_auto = proposed
-                name_inp.value = proposed
+            if self.mode == "add":
+                urls = expand_endpoint_urls(inp)
+                if len(urls) > 1:
+                    preview.update(f"[dim]{len(urls)} endpoints: {urls[0]} … {urls[-1]}[/dim]")
+                else:
+                    preview.update(f"[dim]{urls[0]}[/dim]")
+            else:
+                norm = normalize_url(inp)
+                preview.update(f"[dim]{norm}[/dim]")
         except ValueError as e:
             preview.update(f"[red]{e}[/red]")
 
@@ -256,8 +253,13 @@ class AddEditModal(ModalScreen[Optional[dict]]):
             self._try_save()
 
     def _try_save(self, *_):
+        raw_url = self.query_one("#f-url", Input).value
         try:
-            url = normalize_url(self.query_one("#f-url", Input).value)
+            if self.mode == "add":
+                urls = expand_endpoint_urls(raw_url)
+                url = raw_url.strip() if len(urls) > 1 else urls[0]
+            else:
+                url = normalize_url(raw_url)
         except ValueError as e:
             self.query_one("#f-preview", Static).update(f"[red]{e}[/red]")
             return
@@ -267,8 +269,19 @@ class AddEditModal(ModalScreen[Optional[dict]]):
         scrape = self.query_one("#f-metrics", Select).value
         service = self.query_one("#f-service", Select).value
         self._submitted = True
-        proposed = name or suggest_name(url)
-        self.dismiss({"url": url, "name": proposed,
+        if self.mode == "add":
+            auto_name = not name
+            proposed = name or suggest_name(urls[0])
+        elif not name:
+            auto_name = True
+            proposed = ""
+        elif self.ep and name == self._orig_name:
+            auto_name = self.ep.auto_name
+            proposed = name
+        else:
+            auto_name = False
+            proposed = name
+        self.dismiss({"url": url, "name": proposed, "auto_name": auto_name,
                       "api_key": key, "park_token": park_token,
                       "scrape_metrics": bool(scrape),
                       "service": service if isinstance(service, str) else "auto"})
@@ -1134,8 +1147,12 @@ class LlmodemApp(App):
         tbl.clear()
         rows = []
         for ep in self.reg.ordered():
+            if ep.auto_name and ep.name == suggest_name(ep.base_url):
+                name_cell = Text("—", style="dim")
+            else:
+                name_cell = Text(f"{ep.name}", style="bold")
             rows.append([
-                Text(f"{ep.name}", style="bold"),
+                name_cell,
                 Text(suggest_name(ep.base_url)),
                 self._status_text(ep),
                 Text(f"{ep.latency_ms:.0f}ms" if ep.latency_ms is not None else "—",
@@ -1331,13 +1348,18 @@ class LlmodemApp(App):
         def done(res: Optional[dict]) -> None:
             if not res:
                 return
-            ep = self.backend.add_endpoint(
+            created = self.backend.add_endpoint(
                 name=res["name"], url=res["url"], api_key=res["api_key"],
                 park_token=res.get("park_token", ""),
                 scrape_metrics=res["scrape_metrics"],
-                service=res.get("service", "auto"))
+                service=res.get("service", "auto"),
+                auto_name=res.get("auto_name"))
             self._refresh_all()
-            self.notify(f"added {ep.name if ep else res['name']}")
+            if isinstance(created, list):
+                self.notify(f"added {len(created)} endpoints")
+            else:
+                label = (created.name if created else res["name"])
+                self.notify(f"added {label}")
         self.push_screen(AddEditModal(self.reg, "add"), done)
 
     def action_edit(self) -> None:
@@ -1353,7 +1375,8 @@ class LlmodemApp(App):
                 api_key=res["api_key"],
                 park_token=res.get("park_token", ""),
                 scrape_metrics=res["scrape_metrics"],
-                service=res.get("service", ep.service))
+                service=res.get("service", ep.service),
+                auto_name=res.get("auto_name"))
             self._refresh_all()
         self.push_screen(AddEditModal(self.reg, "edit", ep), done)
 

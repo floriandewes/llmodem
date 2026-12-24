@@ -953,22 +953,20 @@ def test_add_modal_auto_names_with_host_and_port(tmp_path):
             await pilot.press("n")
             await pilot.pause(0.2)
             modal = app.screen
-            # typing host:port auto-proposes host:port
+            # typing host:port leaves Name blank so single-model auto-probing applies
             modal.query_one("#f-url").value = "192.168.5.9:9000"
             await pilot.pause(0.2)
-            assert modal.query_one("#f-name").value == "192.168.5.9:9000", \
+            assert modal.query_one("#f-name").value == "", \
                 modal.query_one("#f-name").value
-            # still auto: changing the port refreshes the proposal
-            modal.query_one("#f-url").value = "192.168.5.9:9001"
-            await pilot.pause(0.2)
-            assert modal.query_one("#f-name").value == "192.168.5.9:9001"
-            # a manual name sticks
+            assert "http://192.168.5.9:9000/v1" in str(modal.query_one("#f-preview").render())
+            # a manual name sticks and disables auto_name
             modal.query_one("#f-name").value = "my-box"
             await pilot.pause(0.1)
             await pilot.press("enter")
             await pilot.pause(0.3)
             assert [e.name for e in reg.ordered()] == ["dummy", "my-box"]
-            # next add: clearing the auto name still saves host:port
+            assert reg.ordered()[1].auto_name is False
+            # next add: leaving Name blank marks auto_name=True and displays "—" until 1 model is probed
             await pilot.press("n")
             await pilot.pause(0.2)
             modal = app.screen
@@ -978,8 +976,13 @@ def test_add_modal_auto_names_with_host_and_port(tmp_path):
             await pilot.pause(0.1)
             await pilot.press("enter")
             await pilot.pause(0.3)
-            assert "192.168.7.7:7000" in [e.name for e in reg.ordered()]
-            print("add modal proposed host:port names")
+            last_ep = reg.ordered()[-1]
+            assert last_ep.auto_name is True
+            assert last_ep.name == "192.168.7.7:7000"
+            et = app.query_one("#endpoints-table")
+            assert et.get_cell(last_ep.id, "name").plain == "—"
+            assert et.get_cell(last_ep.id, "address").plain == "192.168.7.7:7000"
+            print("add modal auto-name defaults to probe")
     _run(go())
 
 
@@ -1725,4 +1728,77 @@ def test_debug_log_newest_first_and_keeps_scroll_position(tmp_path):
             app._refresh_logs()
             await pilot.pause(0.1)
             assert log_w.scroll_y == saved_y + 5, (log_w.scroll_y, saved_y)
+    _run(go())
+
+
+def test_add_modal_port_range_and_auto_probe_name(tmp_path):
+    """Entering host:start-end in Add spawns one endpoint per port and hides
+    host:port in NAME until a single model is discovered."""
+    from llmodem.app import LlmodemApp
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.2)
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            modal = app.screen
+            modal.query_one("#f-url").value = "10.10.1.101:8888-8890"
+            await pilot.pause(0.2)
+            preview = str(modal.query_one("#f-preview").render())
+            assert "3 endpoints" in preview
+            assert modal.query_one("#f-name").value == ""
+            await pilot.press("enter")
+            await pilot.pause(0.3)
+
+            eps = reg.ordered()
+            assert [e.base_url for e in eps] == [
+                "http://10.10.1.101:8888/v1",
+                "http://10.10.1.101:8889/v1",
+                "http://10.10.1.101:8890/v1",
+            ]
+            assert all(e.auto_name is True for e in eps)
+
+            et = app.query_one("#endpoints-table")
+            assert et.get_cell(eps[0].id, "name").plain == "—"
+            assert et.get_cell(eps[0].id, "address").plain == "10.10.1.101:8888"
+
+            # Single-model probe resolves the displayed NAME to the model name.
+            eps[0].online = True
+            eps[0].models = ["Qwen3-Next"]
+            assert eps[0].sync_auto_name() is True
+            app._refresh_all()
+            await pilot.pause(0.1)
+            assert et.get_cell(eps[0].id, "name").plain == "Qwen3-Next"
+            assert et.get_cell(eps[0].id, "address").plain == "10.10.1.101:8888"
+
+            # Multi-model probe reverts NAME to "—" instead of showing the IP.
+            eps[0].models = ["Qwen3-Next", "Other-Model"]
+            assert eps[0].sync_auto_name() is True
+            app._refresh_all()
+            await pilot.pause(0.1)
+            assert et.get_cell(eps[0].id, "name").plain == "—"
+
+            # Edit modal leaves #f-name blank for unresolved auto_name, and setting
+            # a custom name pins auto_name=False; clearing it resets auto_name=True.
+            await pilot.press("e")
+            await pilot.pause(0.2)
+            edit_modal = app.screen
+            assert edit_modal.query_one("#f-name").value == ""
+            edit_modal.query_one("#f-name").value = "custom-ep"
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert eps[0].auto_name is False
+            assert eps[0].name == "custom-ep"
+
+            await pilot.press("e")
+            await pilot.pause(0.2)
+            edit_modal = app.screen
+            edit_modal.query_one("#f-name").value = ""
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert eps[0].auto_name is True
     _run(go())

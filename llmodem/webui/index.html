@@ -342,16 +342,16 @@
     <form id="endpoint-form" class="dialog-body">
       <header class="dialog-head">
         <h2 id="endpoint-dialog-title">Add endpoint</h2>
-        <p>A host:port is enough. llmodem turns it into an OpenAI base URL.</p>
+        <p>A host:port or port range (e.g. 10.10.1.101:8888-8899) is enough. llmodem turns it into OpenAI base URLs.</p>
       </header>
       <input type="hidden" id="endpoint-id">
       <label class="field" for="endpoint-url">
         <span>Address</span>
-        <input id="endpoint-url" required placeholder="192.168.1.10:8000" autocomplete="off">
+        <input id="endpoint-url" required placeholder="10.10.1.101:8888 or 10.10.1.101:8888-8899" autocomplete="off">
       </label>
       <label class="field" for="endpoint-name">
         <span>Name</span>
-        <input id="endpoint-name" placeholder="Defaults to host:port" autocomplete="off">
+        <input id="endpoint-name" placeholder="Auto-probed from single model" autocomplete="off">
       </label>
       <label class="field" for="endpoint-key">
         <span>API key</span>
