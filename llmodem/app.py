@@ -29,8 +29,8 @@ from rich.text import Text
 
 from . import __version__
 from .endpoints import (Registry, Endpoint, normalize_url, expand_endpoint_urls,
-                        suggest_name, get_host_ip, MIN_PROXY_SOCK_READ_S,
-                        MIN_PROXY_TOTAL_S)
+                        suggest_name, get_host_ip, format_context_length,
+                        MIN_PROXY_SOCK_READ_S, MIN_PROXY_TOTAL_S)
 from .stats import Stats, AccessRecord
 from .backend import DaemonBackend, LocalBackend
 from .control import ControlClient
@@ -949,7 +949,7 @@ class LlmodemApp(App):
         self._log_shown = 0
         self._log_entries: "deque[str]" = deque(maxlen=300)
         self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
-        self._models_cols = ["model", "service", "state", "endpoints", "default"]
+        self._models_cols = ["model", "service", "ctx", "state", "endpoints", "default"]
         self._access_cols = ["time", "source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
@@ -1221,7 +1221,9 @@ class LlmodemApp(App):
             sel = "★" if m == self.reg.default_model else ""
             service = _service_label(
                 self.reg.model_capabilities(m, online_only=False))
+            ctx = format_context_length(self.reg.model_context_length(m))
             rows.append([Text(m), Text(service, style="cyan"),
+                         Text(ctx, style="dim" if ctx == "—" else ""),
                          self._model_state_text(m),
                          Text(",".join(eps), style="dim"),
                          Text(sel, style="bold yellow")])

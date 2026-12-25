@@ -368,3 +368,27 @@ def test_web_port_range_and_auto_name(tmp_path):
         finally:
             await ws.stop()
     _run(go())
+
+
+def test_web_context_column_and_model_meta(tmp_path):
+    async def go():
+        reg = _make_reg(tmp_path)
+        ep = reg.add("spark", "http://127.0.0.1:1/v1")
+        ep.online = True
+        ep.models = ["glm-5"]
+        ep.model_meta["glm-5"] = {"max_model_len": 131072}
+        ws = WebServer(_service(reg), port=0)
+        await ws.start()
+        try:
+            async with httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{ws.port}") as c:
+                html = await c.get("/")
+                assert "<th>Context</th>" in html.text
+                js = await c.get("/static/app.js")
+                assert "formatContextLength" in js.text
+                st = (await c.get("/ui/api/state")).json()
+                ep_snap = st["registry"]["endpoints"][0]
+                assert ep_snap["runtime"]["model_meta"]["glm-5"]["max_model_len"] == 131072
+        finally:
+            await ws.stop()
+    _run(go())

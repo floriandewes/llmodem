@@ -83,6 +83,54 @@ SERVICE_CAPABILITIES: dict[str, set[str]] = {
     "image": {"image"},
 }
 
+MODEL_META_RESERVED_KEYS = frozenset({"id", "object", "owned_by", "endpoints"})
+_CTX_TOP_KEYS = (
+    "max_model_len",
+    "n_ctx",
+    "context_length",
+    "max_context_length",
+    "context_window",
+    "max_seq_len",
+)
+_CTX_NESTED_KEYS = ("n_ctx", "context_length", "max_model_len", "n_ctx_train")
+
+
+def _positive_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        n = int(val)
+        return n if n > 0 else None
+    return None
+
+
+def extract_context_length(meta: Optional[dict[str, Any]]) -> Optional[int]:
+    """Return a positive context length from an upstream /v1/models entry."""
+    if not isinstance(meta, dict):
+        return None
+    for k in _CTX_TOP_KEYS:
+        n = _positive_int(meta.get(k))
+        if n is not None:
+            return n
+    nested = meta.get("meta")
+    if isinstance(nested, dict):
+        for k in _CTX_NESTED_KEYS:
+            n = _positive_int(nested.get(k))
+            if n is not None:
+                return n
+    return None
+
+
+def format_context_length(n: Optional[int]) -> str:
+    """Format a token context limit concisely (e.g. 32768 -> '32k', 128000 -> '128k')."""
+    if n is None or n <= 0:
+        return "—"
+    if n >= 1024 and n % 1024 == 0:
+        return f"{n // 1024}k"
+    if n >= 1000 and n % 1000 == 0:
+        return f"{n // 1000}k"
+    return str(n)
+
 
 def get_host_ip() -> str:
     """Return a non-loopback IPv4 of this host (the externally reachable one).
@@ -387,6 +435,7 @@ class Endpoint:
         self.last_error: Optional[str] = None
         self.last_checked: Optional[float] = None
         self.models: list[str] = []
+        self.model_meta: dict[str, dict[str, Any]] = {}
         self.capabilities: dict[str, list[str]] = {}   # capability -> model ids
         self.metrics: dict[str, Any] = {}
         self.metrics_error: Optional[str] = None
@@ -457,6 +506,7 @@ class Endpoint:
             "last_error": self.last_error,
             "last_checked": self.last_checked,
             "models": list(self.models),
+            "model_meta": {k: dict(v) for k, v in self.model_meta.items()},
             "capabilities": {k: list(v) for k, v in self.capabilities.items()},
             "metrics": dict(self.metrics),
             "metrics_error": self.metrics_error,
@@ -473,6 +523,11 @@ class Endpoint:
         self.last_checked = runtime.get("last_checked")
         models = runtime.get("models")
         self.models = [m for m in models if isinstance(m, str)] if isinstance(models, list) else []
+        model_meta = runtime.get("model_meta")
+        self.model_meta = ({
+            str(k): dict(v)
+            for k, v in model_meta.items() if isinstance(v, dict)
+        } if isinstance(model_meta, dict) else {})
         caps = runtime.get("capabilities")
         self.capabilities = ({
             str(k): [m for m in v if isinstance(m, str)]
@@ -1077,6 +1132,16 @@ class Registry:
                 if model in models:
                     caps.add(cap)
         return caps
+
+    def model_context_length(self, model: str) -> Optional[int]:
+        """First reported context length for ``model``, preferring online endpoints."""
+        online = self.find_online_endpoints_with_model(model)
+        candidates = online or self.find_endpoints_with_model(model)
+        for e in candidates:
+            n = extract_context_length(e.model_meta.get(model))
+            if n is not None:
+                return n
+        return None
 
     def all_models(self) -> dict[str, list[str]]:
         """model_id -> list of endpoint names offering it."""

@@ -1802,3 +1802,40 @@ def test_add_modal_port_range_and_auto_probe_name(tmp_path):
             await pilot.pause(0.2)
             assert eps[0].auto_name is True
     _run(go())
+
+
+def test_models_table_displays_context_size(tmp_path, monkeypatch):
+    """MODELS table renders formatted context length (`128k`, `32k`, `—`) and dims offline rows."""
+    from llmodem.app import LlmodemApp
+
+    async def fake_check(self, ep):
+        return None
+
+    monkeypatch.setattr("llmodem.checker.Checker._check", fake_check)
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        up = reg.add("up", "http://127.0.0.1:18888/v1")
+        up.online = True
+        up.models = ["m-vllm", "m-llama", "m-unknown"]
+        up.model_meta = {
+            "m-vllm": {"max_model_len": 131072},
+            "m-llama": {"meta": {"n_ctx": 32768}},
+        }
+        down = reg.add("down", "http://127.0.0.1:18890/v1")
+        down.online = False
+        down.models = ["m-down"]
+        down.model_meta = {"m-down": {"context_length": 65536}}
+
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            mt = app.query_one("#models-table")
+            assert mt.get_cell("m-vllm", "ctx").plain.strip() == "128k"
+            assert mt.get_cell("m-llama", "ctx").plain.strip() == "32k"
+            assert mt.get_cell("m-unknown", "ctx").plain.strip() == "—"
+            assert mt.get_cell("m-down", "ctx").plain.strip() == "64k"
+            assert str(mt.get_cell("m-down", "ctx").style) == "dim"
+    _run(go())

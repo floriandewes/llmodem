@@ -31,7 +31,7 @@ The terminal controls the same service as the [web UI](web.md). Use it when you 
 ## Windows
 
 - **ENDPOINTS** — shows `NAME`, `ADDRESS`, `STATUS` (`UP`, `DOWN`, `disabled`, or `checking…`), `LAT`, `MODELS`, and `LOAD` (Prometheus tokens/s, queue, running count, GPU utilization).
-- **MODELS** — shows `MODEL`, `SERVICE` (`chat`, `chat (vision)`, `audio`, `embedding`, `image`), `STATE` (`active`, `parked`, `parked (k/n)`, `offline`, or `disabled`), `ENDPOINTS`, and `DEFAULT` (`★`). `offline` and `disabled` rows stay listed in dim gray.
+- **MODELS** — shows `MODEL`, `SERVICE` (`chat`, `chat (vision)`, `audio`, `embedding`, `image`), `CTX` (discovered context size from backend `/v1/models` or llama.cpp `/props`), `STATE` (`active`, `parked`, `parked (k/n)`, `offline`, or `disabled`), `ENDPOINTS`, and `DEFAULT` (`★`). `offline` and `disabled` rows stay listed in dim gray.
 - **STATS / ACCESS** — newest requests at the top; in-flight requests appear immediately in bright white and dim once finished.
 - **DEBUG LOG** — collapsible bottom log panel (`l` to toggle).
 
