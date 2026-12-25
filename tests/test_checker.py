@@ -291,3 +291,61 @@ def test_check_auto_name_single_and_multi_model(tmp_path):
             assert ep_auto.name.startswith("127.0.0.1:")
             await checker.stop()
     _run(go())
+
+
+def test_check_preserves_model_meta_and_llamacpp_props(tmp_path):
+    from aiohttp import web
+    from llmodem.endpoints import Endpoint, extract_context_length, format_context_length
+
+    async def go():
+        app = web.Application()
+
+        async def v1_models(_req):
+            return web.json_response({
+                "object": "list",
+                "data": [
+                    {
+                        "id": "vllm-model",
+                        "object": "model",
+                        "owned_by": "vllm",
+                        "max_model_len": 131072,
+                        "created": 1700000000,
+                    },
+                    {
+                        "id": "llama-model",
+                        "object": "model",
+                        "owned_by": "llamacpp",
+                        "meta": {"n_ctx_train": 262144},
+                    },
+                ],
+            })
+
+        async def props(_req):
+            return web.json_response({"default_generation_settings": {"n_ctx": 32768}})
+
+        app.router.add_get("/v1/models", v1_models)
+        app.router.add_get("/props", props)
+
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        checker = Checker(reg)
+        async with serve(app) as (base, _runner):
+            ep = reg.add("mixed", base + "/v1")
+            await checker._check(ep)
+            assert ep.model_meta["vllm-model"]["max_model_len"] == 131072
+            assert ep.model_meta["vllm-model"]["created"] == 1700000000
+            assert "owned_by" not in ep.model_meta["vllm-model"]
+            assert ep.model_meta["llama-model"]["context_length"] == 32768
+            assert ep.model_meta["llama-model"]["meta"]["n_ctx"] == 32768
+            assert extract_context_length(ep.model_meta["vllm-model"]) == 131072
+            assert extract_context_length(ep.model_meta["llama-model"]) == 32768
+            assert reg.model_context_length("vllm-model") == 131072
+            assert reg.model_context_length("llama-model") == 32768
+            assert format_context_length(131072) == "128k"
+            assert format_context_length(32768) == "32k"
+            assert format_context_length(None) == "—"
+
+            snap = ep.to_snapshot()
+            restored = Endpoint.from_snapshot(snap)
+            assert restored.model_meta == ep.model_meta
+            await checker.stop()
+    _run(go())

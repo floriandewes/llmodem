@@ -174,6 +174,58 @@ async function refreshState() {
   }
 }
 
+const _CTX_TOP_KEYS = [
+  "max_model_len",
+  "n_ctx",
+  "context_length",
+  "max_context_length",
+  "context_window",
+  "max_seq_len",
+];
+const _CTX_NESTED_KEYS = ["n_ctx", "context_length", "max_model_len", "n_ctx_train"];
+
+function extractContextLength(meta) {
+  if (!meta || typeof meta !== "object") return null;
+  for (const key of _CTX_TOP_KEYS) {
+    const val = meta[key];
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+      return Math.trunc(val);
+    }
+  }
+  const nested = meta.meta;
+  if (nested && typeof nested === "object") {
+    for (const key of _CTX_NESTED_KEYS) {
+      const val = nested[key];
+      if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+        return Math.trunc(val);
+      }
+    }
+  }
+  return null;
+}
+
+function formatContextLength(n) {
+  if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) return "—";
+  if (n >= 1024 && n % 1024 === 0) return `${n / 1024}k`;
+  if (n >= 1000 && n % 1000 === 0) return `${n / 1000}k`;
+  return String(n);
+}
+
+function modelContextLength(reg, model) {
+  let fallback = null;
+  for (const ep of reg.endpoints || []) {
+    if (!ep.enabled) continue;
+    const runtime = ep.runtime || {};
+    if (!(runtime.models || []).includes(model)) continue;
+    const n = extractContextLength((runtime.model_meta || {})[model]);
+    if (n !== null) {
+      if (runtime.online === true) return n;
+      if (fallback === null) fallback = n;
+    }
+  }
+  return fallback;
+}
+
 function collectModels(reg) {
   const models = new Map();
   for (const ep of reg.endpoints || []) {
@@ -201,6 +253,7 @@ function collectModels(reg) {
     model,
     endpoints: models.get(model),
     service: serviceLabel(reg, model),
+    context_length: modelContextLength(reg, model),
     state: modelParkState(reg, model),
   }));
 }
@@ -474,7 +527,7 @@ function renderModels() {
   const body = $("#models-table tbody");
   clear(body);
   if (!models.length) {
-    emptyRow(body, 6, "No models discovered. Endpoints advertise them once they are online.");
+    emptyRow(body, 7, "No models discovered. Endpoints advertise them once they are online.");
     return;
   }
   models.forEach((m, index) => {
@@ -517,6 +570,7 @@ function renderModels() {
     tr.append(
       el("td", m.model, "mono"),
       service,
+      el("td", formatContextLength(m.context_length), "num mono"),
       modelStateCell(m.state),
       el("td", m.endpoints.join(", ")),
       flag,

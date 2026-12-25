@@ -34,6 +34,7 @@ from aiohttp import (web, ClientSession, ClientTimeout, ServerTimeoutError)
 
 from . import __version__
 from .endpoints import (Registry, Endpoint, DEFAULT_MODEL_ALIAS,
+                        MODEL_META_RESERVED_KEYS,
                         DEFAULT_PROXY_SOCK_READ_S, DEFAULT_PROXY_TOTAL_S)
 from .park import is_park_endpoint
 from .stats import Stats, AccessRecord
@@ -359,6 +360,11 @@ class Proxy:
                 entry = agg.setdefault(m, {
                     "id": m, "object": "model", "owned_by": "", "endpoints": [],
                 })
+                meta = ep.model_meta.get(m)
+                if isinstance(meta, dict):
+                    for k, v in meta.items():
+                        if k not in MODEL_META_RESERVED_KEYS:
+                            entry.setdefault(k, v)
                 if ep.name not in entry["endpoints"]:
                     entry["endpoints"].append(ep.name)
         for entry in agg.values():
@@ -369,10 +375,14 @@ class Proxy:
                 agg[dm] = {"id": dm, "object": "model",
                            "owned_by": "llmodem-default", "endpoints": []}
             # Advertise the alias so clients can discover + request "default".
-            agg[DEFAULT_MODEL_ALIAS] = {
+            default_entry: dict = {
                 "id": DEFAULT_MODEL_ALIAS, "object": "model",
                 "owned_by": f"llmodem -> {dm}", "endpoints": [],
             }
+            for k, v in agg[dm].items():
+                if k not in MODEL_META_RESERVED_KEYS:
+                    default_entry.setdefault(k, v)
+            agg[DEFAULT_MODEL_ALIAS] = default_entry
         return web.json_response({"object": "list", "data": list(agg.values())})
 
     # ---- routing ----

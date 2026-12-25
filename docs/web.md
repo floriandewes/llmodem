@@ -40,7 +40,7 @@ A server needs to expose `/v1/models`. That is how llmodem discovers models and 
 
 ## Models
 
-Models appear here once an endpoint is online (and remain listed in gray as `Offline` when their endpoints go down, or `Disabled` when turned off). Columns are `Model`, `Service` (`chat`, `chat (vision)`, `audio`, `embedding`, or `image`), `State` (`Active`, `Parked`, `Parked (k/n)`, `Offline`, or `Disabled`), `Endpoints`, `Default`, and `Actions`.
+Models appear here once an endpoint is online (and remain listed in gray as `Offline` when their endpoints go down, or `Disabled` when turned off). Columns are `Model`, `Service` (`chat`, `chat (vision)`, `audio`, `embedding`, or `image`), `Context` (context limit reported by the backend's `/v1/models` or llama.cpp `/props`), `State` (`Active`, `Parked`, `Parked (k/n)`, `Offline`, or `Disabled`), `Endpoints`, `Default`, and `Actions`. Upstream `/v1/models` metadata (`max_model_len`, `context_length`, `meta`, etc.) is also forwarded by the proxy on `GET /v1/models`.
 
 **Park** sheds a TensorFold model's ranks (`POST /admin/park`) while keeping it listed so the next request can reload it. Parked and active states come from polling `GET /admin/resident` (falling back to `tensorfold:parked` / `tensorfold:resident_mask` in `/v1/metrics` on 401/404) on each park endpoint (Spark ports `8888`–`8891`, or any endpoint with a park token). The poll uses `LLMODEM_PARK_CHECK_INTERVAL` (3 seconds by default) and also refreshes immediately when a Spark request wakes or finishes. llmodem does not call `GET /admin/park`.
 

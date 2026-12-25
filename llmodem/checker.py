@@ -22,6 +22,7 @@ import httpx
 
 from .endpoints import (Endpoint, Registry, DEFAULT_CHECK_INTERVAL,
                         DEFAULT_PARK_CHECK_INTERVAL,
+                        MODEL_META_RESERVED_KEYS, extract_context_length,
                         detect_capabilities, SERVICE_CAPABILITIES)
 from . import metrics as metrics_mod
 from .park import (RESIDENT_TIMEOUT_S, admin_resident_url, is_park_endpoint,
@@ -197,14 +198,52 @@ class Checker:
                     data = r.json()
                 except Exception:
                     data = {}
-                models = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
-                models = [m for m in models if m]
+                models: list[str] = []
+                model_meta: dict[str, dict] = {}
+                wants_llamacpp_props = False
+                for item in data.get("data", []):
+                    if not isinstance(item, dict):
+                        continue
+                    mid = item.get("id")
+                    if not mid or not isinstance(mid, str):
+                        continue
+                    models.append(mid)
+                    extra = {
+                        k: v for k, v in item.items()
+                        if k not in MODEL_META_RESERVED_KEYS
+                    }
+                    nested = extra.get("meta")
+                    if (
+                        (item.get("owned_by") == "llamacpp"
+                         or (isinstance(nested, dict) and "n_ctx_train" in nested))
+                        and "max_model_len" not in extra
+                        and "context_length" not in extra
+                    ):
+                        wants_llamacpp_props = True
+                    model_meta[mid] = extra
+
+                if wants_llamacpp_props:
+                    props_ctx = await self._fetch_llamacpp_n_ctx(ep, headers)
+                    if props_ctx is not None:
+                        for extra in model_meta.values():
+                            extra.setdefault("context_length", props_ctx)
+                            nested = extra.get("meta")
+                            if isinstance(nested, dict):
+                                extra["meta"] = {**nested, "n_ctx": props_ctx}
+
+                for extra in model_meta.values():
+                    if "max_model_len" not in extra and "context_length" not in extra:
+                        ctx = extract_context_length(extra)
+                        if ctx is not None:
+                            extra["context_length"] = ctx
+
                 ep.online = True
                 ep._probe_fail_streak = 0
                 ep.latency_ms = duration
                 ep.last_error = None
                 ep.last_checked = time.time()
                 ep.models = models
+                ep.model_meta = model_meta
                 if ep.sync_auto_name():
                     self.registry.save()
                 caps: dict[str, list[str]] = {}
@@ -247,6 +286,26 @@ class Checker:
                                soft=False)
         except Exception as e:  # noqa: BLE001
             self._probe_failed(ep, f"error: {e}", soft=False)
+
+    async def _fetch_llamacpp_n_ctx(self, ep: Endpoint, headers: dict[str, str]) -> Optional[int]:
+        """Best-effort read of active runtime ``n_ctx`` from llama-server ``/props``."""
+        base = ep.base_url.rstrip("/")
+        root = base[:-3] if base.endswith("/v1") else base
+        try:
+            r = await self._http().get(root + "/props", headers=headers, timeout=2.0)
+            if r.status_code != 200:
+                return None
+            payload = r.json()
+            if not isinstance(payload, dict):
+                return None
+            dgs = payload.get("default_generation_settings")
+            if isinstance(dgs, dict):
+                n_ctx = dgs.get("n_ctx")
+                if not isinstance(n_ctx, bool) and isinstance(n_ctx, (int, float)) and int(n_ctx) > 0:
+                    return int(n_ctx)
+        except Exception:  # noqa: BLE001
+            return None
+        return None
 
     def _probe_failed(self, ep: Endpoint, msg: str, *, soft: bool,
                       latency: Optional[float] = None) -> None:

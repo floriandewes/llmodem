@@ -1590,3 +1590,34 @@ def test_audio_jobs_concurrency_configurable(tmp_path):
             assert all(r.status_code == 200 for r in rs)
             assert regs["whisper"]["max_active"] == 2, regs["whisper"]
     _run(go())
+
+
+def test_models_forwards_upstream_context_metadata(tmp_path):
+    async def go():
+        async with _scenario(tmp_path, {
+            "spark": {"models": ["glm-5"]},
+        }, default_model="glm-5") as (c, base, reg, _regs):
+            ep = reg.endpoints[0]
+            ep.model_meta["glm-5"] = {
+                "max_model_len": 131072,
+                "context_length": 131072,
+                "meta": {"n_ctx_train": 131072},
+                "created": 123456,
+            }
+            r = await c.get(base + "/models")
+            assert r.status_code == 200
+            data = {d["id"]: d for d in r.json()["data"]}
+            glm = data["glm-5"]
+            assert glm["max_model_len"] == 131072
+            assert glm["context_length"] == 131072
+            assert glm["meta"] == {"n_ctx_train": 131072}
+            assert glm["created"] == 123456
+            assert glm["endpoints"] == ["spark"]
+            assert glm["owned_by"] == "spark"
+
+            # Default alias inherits context metadata too.
+            default_entry = data["default"]
+            assert default_entry["max_model_len"] == 131072
+            assert default_entry["context_length"] == 131072
+            assert default_entry["owned_by"] == "llmodem -> glm-5"
+    _run(go())
