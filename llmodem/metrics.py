@@ -42,7 +42,7 @@ def _extract(parsed: dict[str, float]) -> dict[str, Any]:
     want: dict[str, Optional[float]] = {
         "tokens_total": None, "queue": None, "running": None,
         "gpu_util": None, "cache_util": None, "swapped": None,
-        "resident_mask": None, "parked": None,
+        "resident_mask": None, "parked": None, "engine_parked": None,
     }
     for key, pat in {
         "tokens_total": r"(?i)vllm:iteration_tokens_total|vllm:generation_tokens_total|"
@@ -56,8 +56,9 @@ def _extract(parsed: dict[str, float]) -> dict[str, Any]:
         "cache_util": r"(?i)vllm:gpu_cache_usage_perc|vllm_gpu_cache_usage_perc|"
                       r"tensorfold:kv_cache_usage_ratio",
         "swapped": r"(?i)vllm:num_requests_swapped",
-        "resident_mask": r"(?i)(?:tensorfold[:_])?resident_mask$",
-        "parked": r"(?i)(?:tensorfold[:_])?parked$",
+        "resident_mask": r"(?i)^(?:tensorfold[:_])?resident_mask$",
+        "parked": r"(?i)^(?:tensorfold[:_])?parked$",
+        "engine_parked": r"(?i)^(?:tensorfold[:_])?engine_parked$",
     }.items():
         rx = re.compile(pat)
         matches = {name: v for name, v in parsed.items() if rx.search(name)}

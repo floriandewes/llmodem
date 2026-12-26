@@ -644,6 +644,7 @@ def test_checker_falls_back_to_metrics_on_401_without_spam(tmp_path):
         return web.Response(
             text=(
                 "tensorfold:requests_running 0\n"
+                "tensorfold:engine_parked 0\n"
                 f"tensorfold:parked {val}\n"
                 f"tensorfold:resident_mask {mask}\n"
             )
@@ -683,3 +684,29 @@ def test_checker_falls_back_to_metrics_on_401_without_spam(tmp_path):
                 await checker.stop()
 
     asyncio.run(go())
+
+
+def test_metrics_extract_does_not_confuse_engine_parked_with_parked():
+    """tensorfold:engine_parked 0 must not shadow tensorfold:parked 1."""
+    from llmodem import metrics as metrics_mod
+    from llmodem.park import parse_park_status
+
+    text = (
+        "tensorfold:engine_parked 0\n"
+        "tensorfold:parked 1\n"
+        "tensorfold:resident_mask 0\n"
+    )
+    info = metrics_mod._extract(metrics_mod._parse_metrics_text(text))
+    m = info["metrics"]
+    assert m["engine_parked"] == 0.0
+    assert m["parked"] == 1.0
+    assert m["resident_mask"] == 0.0
+    assert parse_park_status(m) == "parked"
+
+    text_idle_unload = (
+        "tensorfold:engine_parked 1\n"
+        "tensorfold:parked 0\n"
+        "tensorfold:resident_mask 0\n"
+    )
+    m2 = metrics_mod._extract(metrics_mod._parse_metrics_text(text_idle_unload))["metrics"]
+    assert parse_park_status(m2) == "parked"
