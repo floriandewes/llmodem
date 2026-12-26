@@ -153,16 +153,107 @@ function stopPolling() {
   state.logsTimer = null;
 }
 
+function findRowByKey(tbody, rowKey) {
+  if (!tbody || rowKey === undefined || rowKey === null) return null;
+  for (const row of tbody.rows) {
+    if (row.dataset && row.dataset.rowKey === rowKey) return row;
+  }
+  return null;
+}
+
+function captureActiveButton(viewRoot) {
+  const active = document.activeElement;
+  if (!active || !viewRoot || !viewRoot.contains(active)) return null;
+  const action = active.dataset && active.dataset.action;
+  if (!action) return null;
+  return {
+    action,
+    id: active.dataset.id || null,
+    model: active.dataset.model || null,
+  };
+}
+
+function restoreActiveButton(viewRoot, saved) {
+  if (!saved || !viewRoot) return;
+  for (const btn of viewRoot.querySelectorAll("button[data-action]")) {
+    if (btn.dataset.action !== saved.action) continue;
+    if (saved.id && btn.dataset.id !== saved.id) continue;
+    if (saved.model && btn.dataset.model !== saved.model) continue;
+    btn.focus({ preventScroll: true });
+    return;
+  }
+}
+
+function preserveWorkspaceScroll(renderFn) {
+  const ws = $(".workspace-body");
+  if (!ws) {
+    renderFn();
+    return;
+  }
+  const activeView = $(`#view-${state.view}`);
+  const wsTop = ws.scrollTop;
+  const wsLeft = ws.scrollLeft;
+  const wsRect = ws.getBoundingClientRect();
+  const wrapScrolls = activeView
+    ? Array.from(activeView.querySelectorAll(".table-wrap")).map((w) => w.scrollLeft)
+    : [];
+  const savedFocus = captureActiveButton(activeView);
+
+  let anchor = null;
+  if (wsTop > 0 && activeView) {
+    for (const table of activeView.querySelectorAll("table[id]")) {
+      const tbody = table.tBodies[0];
+      if (!tbody) continue;
+      for (const row of tbody.rows) {
+        const key = row.dataset && row.dataset.rowKey;
+        if (!key) continue;
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom > wsRect.top) {
+          anchor = { tableId: table.id, rowKey: key, offsetTop: rect.top - wsRect.top };
+          break;
+        }
+      }
+      if (anchor) break;
+    }
+  }
+
+  renderFn();
+
+  if (activeView) {
+    const wraps = Array.from(activeView.querySelectorAll(".table-wrap"));
+    wrapScrolls.forEach((left, i) => {
+      if (wraps[i]) wraps[i].scrollLeft = left;
+    });
+    restoreActiveButton(activeView, savedFocus);
+  }
+
+  if (anchor) {
+    const table = $(`#${anchor.tableId}`);
+    const row = table && findRowByKey(table.tBodies[0], anchor.rowKey);
+    if (row) {
+      const newOffset = row.getBoundingClientRect().top - ws.getBoundingClientRect().top;
+      ws.scrollTop = Math.max(0, wsTop + (newOffset - anchor.offsetTop));
+    } else {
+      ws.scrollTop = wsTop;
+    }
+  } else {
+    ws.scrollTop = wsTop;
+  }
+  ws.scrollLeft = wsLeft;
+}
+
 async function refreshState() {
   if (!state.authenticated) return;
   try {
     const data = await api("/ui/api/state?access_limit=200&include_detail=0");
     state.data = data;
     setConn("connected", true);
-    renderDashboard();
-    renderEndpoints();
-    renderModels();
-    renderAccess();
+    preserveWorkspaceScroll(() => {
+      renderDashboard();
+      renderEndpoints();
+      renderModels();
+      renderAccess();
+    });
     renderChatModels();
     if (!state.settingsDirty) fillSettings(data.registry);
   } catch (err) {
@@ -439,6 +530,7 @@ function renderDashboard() {
   }
   for (const ep of eps) {
     const tr = el("tr");
+    tr.dataset.rowKey = ep.id;
     tr.append(
       el("td", endpointDisplayName(ep)),
       el("td", ep.base_url, "mono"),
@@ -458,6 +550,7 @@ function renderDashboard() {
     const status = el("td");
     status.append(accessBadge(rec));
     const tr = el("tr", "", accessRowClass(rec));
+    tr.dataset.rowKey = rec.id;
     tr.append(
       el("td", fmtTime(rec.ts)),
       el("td", rec.source_ip || "—", "mono"),
@@ -481,6 +574,7 @@ function renderEndpoints() {
   eps.forEach((ep, index) => {
     const tr = el("tr");
     tr.dataset.id = ep.id;
+    tr.dataset.rowKey = ep.id;
     const actions = el("td");
     const wrap = el("div", null, "row-actions");
     const addBtn = (label, action, className) => {
@@ -533,6 +627,7 @@ function renderModels() {
   models.forEach((m, index) => {
     const tr = el("tr");
     tr.dataset.model = m.model;
+    tr.dataset.rowKey = m.model;
     if (m.state === "disabled" || m.state === "offline") {
       tr.classList.add("row-inactive");
     }
@@ -592,6 +687,7 @@ function renderAccess() {
   for (const rec of records) {
     const tr = el("tr", "", accessRowClass(rec));
     tr.dataset.id = rec.id;
+    tr.dataset.rowKey = rec.id;
     const inspect = el("button", "Open", "btn btn-quiet");
     inspect.type = "button";
     inspect.dataset.action = "inspect";

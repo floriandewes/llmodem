@@ -947,7 +947,7 @@ class LlmodemApp(App):
         self._refresh_task = None
         self._log_expanded = True
         self._log_shown = 0
-        self._log_entries: "deque[str]" = deque(maxlen=300)
+        self._log_entries: "deque[str]" = deque(maxlen=500)
         self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
         self._models_cols = ["model", "service", "ctx", "state", "endpoints", "default"]
         self._access_cols = ["time", "source", "requested", "served"]
@@ -1143,11 +1143,9 @@ class LlmodemApp(App):
         return str(value) if value is not None else None
 
     def _refresh_endpoints(self) -> None:
-        tbl = self.query_one("#endpoints-table", DataTable)
-        sel_key = self._cursor_key(tbl)
-        tbl.clear()
+        eps = self.reg.ordered()
         rows = []
-        for ep in self.reg.ordered():
+        for ep in eps:
             if ep.auto_name and ep.name == suggest_name(ep.base_url):
                 name_cell = Text("—", style="dim")
             else:
@@ -1163,14 +1161,13 @@ class LlmodemApp(App):
             ])
         widths = self._target_widths("#endpoints-table", rows)
         rows = _right_justify(rows, widths)
-        for ep, cells in zip(self.reg.ordered(), rows):
-            tbl.add_row(*cells, key=ep.id)
-        self._align_headers(tbl, "#endpoints-table", widths)
-        if sel_key:
-            try:
-                tbl.move_cursor(row=tbl.get_row_index(sel_key))
-            except Exception:  # noqa: BLE001 - selected row may no longer exist
-                pass
+        self._sync_table(
+            "#endpoints-table",
+            self._endpoints_cols,
+            [ep.id for ep in eps],
+            rows,
+            widths=widths,
+        )
 
     def _status_text(self, ep: Endpoint) -> Text:
         if not ep.enabled:
@@ -1211,9 +1208,6 @@ class LlmodemApp(App):
         return Text(" ".join(parts), style="cyan") if parts else Text("—", style="dim")
 
     def _refresh_models(self) -> None:
-        tbl = self.query_one("#models-table", DataTable)
-        sel_key = self._cursor_key(tbl)
-        tbl.clear()
         all_models = self.reg.all_models()
         rows, ids = [], []
         for m in self.reg.ordered_models()[:300]:
@@ -1230,21 +1224,21 @@ class LlmodemApp(App):
             ids.append(m)
         widths = self._target_widths("#models-table", rows)
         rows = _right_justify(rows, widths)
+        rendered: list[list[Text]] = []
         for m, cells in zip(ids, rows):
             if self.reg.model_window_state(m) in ("disabled", "offline"):
                 # Same gray the ACCESS window uses for a finished request:
                 # the row stays, and every cell is dimmer than an active model.
                 # A down endpoint cannot leave its models looking active.
                 cells = [Text(_cell_text(c).plain, style="dim") for c in cells]
-            tbl.add_row(*cells, key=m)
-        self._align_headers(tbl, "#models-table", widths)
-        # preserve the cursor across the refresh, else it would snap back to
-        # the first model on every 2s update
-        if sel_key:
-            try:
-                tbl.move_cursor(row=tbl.get_row_index(sel_key))
-            except Exception:  # noqa: BLE001 - selected row may no longer exist
-                pass
+            rendered.append(cells)
+        self._sync_table(
+            "#models-table",
+            self._models_cols,
+            ids,
+            rendered,
+            widths=widths,
+        )
 
     def _access_visible(self) -> list[AccessRecord]:
         """Newest request first.
@@ -1302,42 +1296,102 @@ class LlmodemApp(App):
         pin()
         tbl.call_after_refresh(pin)
 
-    def _refresh_access(self) -> None:
-        tbl = self.query_one("#access-table", DataTable)
-        visible = self._access_visible()
-        self._access_by_key = {rec.id: rec for rec in visible}
-        new_keys = [rec.id for rec in visible]
-        old_keys = self._table_row_keys(tbl)
-        # Same records: rewrite the cells and leave the viewport alone.
-        # Clearing the table would snap scroll to the top, then the cursor
-        # restore would snap it to the other end, every two seconds.
-        if new_keys == old_keys:
-            for rec in visible:
-                cells = self._access_cells(rec)
-                for col, cell in zip(self._access_cols, cells):
-                    tbl.update_cell(rec.id, col, cell)
-            return
+    @staticmethod
+    def _cell_equals(a: object, b: Text) -> bool:
+        return (
+            isinstance(a, Text)
+            and a.plain == b.plain
+            and a.style == b.style
+            and a.spans == b.spans
+        )
 
+    @staticmethod
+    def _anchor_scroll_y(old_keys: list[str], new_keys: list[str], scroll_y: float) -> float:
+        """Adjust ``scroll_y`` when rows are added/removed so visible rows stay put."""
+        if scroll_y <= 0 or not old_keys or not new_keys:
+            return scroll_y
+        if set(old_keys) == set(new_keys):
+            return scroll_y
+        anchor_idx = min(int(scroll_y), len(old_keys) - 1)
+        new_pos = {k: i for i, k in enumerate(new_keys)}
+        for offset in range(len(old_keys)):
+            for cand_idx in (anchor_idx + offset, anchor_idx - offset):
+                if 0 <= cand_idx < len(old_keys):
+                    cand = old_keys[cand_idx]
+                    if cand in new_pos:
+                        return max(0.0, scroll_y + (new_pos[cand] - cand_idx))
+        return scroll_y
+
+    def _sync_table(
+        self,
+        selector: str,
+        columns: list[str],
+        keys: list[str],
+        rows: list[list[Text]],
+        *,
+        widths: Optional[list[int]] = None,
+    ) -> None:
+        """Update a DataTable without jumping its scroll offset or cursor."""
+        tbl = self.query_one(selector, DataTable)
+        old_keys = self._table_row_keys(tbl)
         scroll_x = tbl.scroll_target_x
         scroll_y = tbl.scroll_target_y
-        # New requests are inserted at the top. If the user has scrolled
-        # down, shift by that many rows so the lines they were reading stay
-        # put. At the top, stay there so the newest request remains visible.
-        if scroll_y > 0 and old_keys:
-            anchor = old_keys[0]
-            if anchor in new_keys:
-                scroll_y += new_keys.index(anchor)
+
+        if keys == old_keys:
+            if not keys:
+                return
+            changed = False
+            for key, cells in zip(keys, rows):
+                for col, cell in zip(columns, cells):
+                    try:
+                        prev = tbl.get_cell(key, col)
+                    except Exception:  # noqa: BLE001
+                        prev = None
+                    if not self._cell_equals(prev, cell):
+                        tbl.update_cell(key, col, cell, update_width=True)
+                        changed = True
+            if changed:
+                if widths is not None:
+                    self._align_headers(tbl, selector, widths)
+                self._settle_datatable(tbl)
+                if scroll_x > 0 or scroll_y > 0:
+                    self._pin_table_scroll(tbl, scroll_x, scroll_y)
+            return
+
         sel_key = self._cursor_key(tbl)
+        old_row = tbl.cursor_coordinate.row
+        old_col = tbl.cursor_coordinate.column
+        target_y = self._anchor_scroll_y(old_keys, keys, scroll_y)
+
         tbl.clear()
-        for rec in visible:
-            tbl.add_row(*self._access_cells(rec), key=rec.id)
-        if sel_key and sel_key in self._access_by_key:
+        for key, cells in zip(keys, rows):
+            tbl.add_row(*cells, key=key)
+        if widths is not None:
+            self._align_headers(tbl, selector, widths)
+        if keys:
+            new_pos = {k: i for i, k in enumerate(keys)}
+            target_row = (
+                new_pos[sel_key]
+                if sel_key and sel_key in new_pos
+                else min(old_row, len(keys) - 1)
+            )
+            target_col = min(old_col, max(len(columns) - 1, 0))
             try:
-                tbl.move_cursor(row=tbl.get_row_index(sel_key), scroll=False)
-            except Exception:  # noqa: BLE001 - selected row may no longer exist
+                tbl.move_cursor(row=target_row, column=target_col, scroll=False)
+            except Exception:  # noqa: BLE001
                 pass
         self._settle_datatable(tbl)
-        self._pin_table_scroll(tbl, scroll_x, scroll_y)
+        self._pin_table_scroll(tbl, scroll_x, target_y)
+
+    def _refresh_access(self) -> None:
+        visible = self._access_visible()
+        self._access_by_key = {rec.id: rec for rec in visible}
+        self._sync_table(
+            "#access-table",
+            self._access_cols,
+            [rec.id for rec in visible],
+            [self._access_cells(rec) for rec in visible],
+        )
 
     # ---- actions ----
     def _selected(self) -> Optional[Endpoint]:
