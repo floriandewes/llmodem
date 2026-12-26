@@ -380,6 +380,7 @@ h1, h2, h3, p {
   min-height: 0;
   max-width: 100%;
   overflow: auto;
+  overflow-anchor: none;
   padding: 28px 32px 40px;
   display: flex;
   flex-direction: column;

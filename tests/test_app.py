@@ -1731,10 +1731,15 @@ def test_debug_log_newest_first_and_keeps_scroll_position(tmp_path):
     _run(go())
 
 
-def test_add_modal_port_range_and_auto_probe_name(tmp_path):
+def test_add_modal_port_range_and_auto_probe_name(tmp_path, monkeypatch):
     """Entering host:start-end in Add spawns one endpoint per port and hides
     host:port in NAME until a single model is discovered."""
     from llmodem.app import LlmodemApp
+
+    async def fake_check(self, ep):
+        return None
+
+    monkeypatch.setattr("llmodem.checker.Checker._check", fake_check)
 
     async def go():
         reg = Registry(path=Path(tmp_path) / "config.json")
@@ -1838,4 +1843,66 @@ def test_models_table_displays_context_size(tmp_path, monkeypatch):
             assert mt.get_cell("m-unknown", "ctx").plain.strip() == "—"
             assert mt.get_cell("m-down", "ctx").plain.strip() == "64k"
             assert str(mt.get_cell("m-down", "ctx").style) == "dim"
+    _run(go())
+
+
+def test_endpoints_and_models_windows_keep_scroll_and_cursor_on_updates(tmp_path, monkeypatch):
+    """ENDPOINTS and MODELS stay at their relative scroll position when values
+    change or rows are inserted above the viewport."""
+    from llmodem.app import LlmodemApp
+
+    async def fake_check(self, ep):
+        return None
+
+    monkeypatch.setattr("llmodem.checker.Checker._check", fake_check)
+
+    async def go():
+        reg = Registry(path=Path(tmp_path) / "config.json")
+        reg.proxy_host = "127.0.0.1"
+        reg.proxy_port = free_port()
+        eps = []
+        for i in range(35):
+            ep = reg.add(f"ep-{i:02d}", f"http://127.0.0.1:{9000 + i}/v1")
+            ep.online = True
+            ep.latency_ms = 5.0
+            ep.models = [f"m-{i:02d}"]
+            ep.model_meta = {f"m-{i:02d}": {"max_model_len": 32768}}
+            eps.append(ep)
+
+        app = LlmodemApp(reg)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.3)
+            et = app.query_one("#endpoints-table")
+            mt = app.query_one("#models-table")
+
+            # Keep cursor at row 0 while scrolling both tables down into the middle.
+            et.scroll_to(0, 14, animate=False, immediate=True)
+            mt.scroll_to(0, 12, animate=False, immediate=True)
+            await pilot.pause(0.1)
+            ep_saved_y = et.scroll_y
+            m_saved_y = mt.scroll_y
+            assert ep_saved_y > 0 and et.cursor_row == 0
+            assert m_saved_y > 0 and mt.cursor_row == 0
+
+            # Mutate cell values (wider latency, live load, parked state, new ctx)
+            # across all rows — scroll offsets and cursors must not jump.
+            eps[15].latency_ms = 1234.0
+            eps[15].metrics = {"metrics": {"tokens_s": 88.0, "queue": 2.0, "running": 1.0}}
+            eps[15].park_state = "parked"
+            eps[15].model_meta["m-15"] = {"max_model_len": 131072}
+            app._refresh_all()
+            await pilot.pause(0.2)
+            assert et.scroll_y == ep_saved_y, (et.scroll_y, ep_saved_y)
+            assert mt.scroll_y == m_saved_y, (mt.scroll_y, m_saved_y)
+            assert et.cursor_row == 0
+            assert mt.cursor_row == 0
+            assert mt.get_cell("m-15", "ctx").plain.strip() == "128k"
+
+            # A new model appears alphabetically above the scrolled MODELS viewport ->
+            # scroll shifts by +1 so the same model rows stay in place.
+            eps[0].models = ["a-00", "m-00"]
+            app._refresh_all()
+            await pilot.pause(0.2)
+            assert mt.scroll_y == m_saved_y + 1, (mt.scroll_y, m_saved_y)
+            assert mt.cursor_row == 1
     _run(go())

@@ -386,6 +386,10 @@ def test_web_context_column_and_model_meta(tmp_path):
                 assert "<th>Context</th>" in html.text
                 js = await c.get("/static/app.js")
                 assert "formatContextLength" in js.text
+                assert "preserveWorkspaceScroll" in js.text
+                assert "rowKey" in js.text
+                css = await c.get("/static/styles.css")
+                assert "overflow-anchor: none" in css.text
                 st = (await c.get("/ui/api/state")).json()
                 ep_snap = st["registry"]["endpoints"][0]
                 assert ep_snap["runtime"]["model_meta"]["glm-5"]["max_model_len"] == 131072
