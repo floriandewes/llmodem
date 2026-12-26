@@ -61,24 +61,33 @@ def _mask_is_parked(mask: int) -> bool:
     return mask == 0 or ((mask & 0x3) == 0 and (mask & 0xFFFFFFF0) == 0xFFFFFFF0)
 
 
+def _is_truthy_metric(raw: object) -> Optional[bool]:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    try:
+        return float(raw) != 0.0
+    except (TypeError, ValueError):
+        return bool(raw)
+
+
 def parse_park_status(data: object) -> Optional[str]:
     """Derive ``'parked'`` or ``'active'`` from status/metrics fields."""
     if not isinstance(data, dict):
         return None
-    if data.get("parked") is not None:
-        raw = data["parked"]
-        if isinstance(raw, bool):
-            return "parked" if raw else "active"
-        try:
-            return "parked" if float(raw) != 0.0 else "active"
-        except (TypeError, ValueError):
-            return "parked" if bool(raw) else "active"
+    parked = _is_truthy_metric(data.get("parked"))
+    engine_parked = _is_truthy_metric(data.get("engine_parked"))
+    if parked is True or engine_parked is True:
+        return "parked"
     if data.get("resident_mask") is not None:
         try:
             mask = int(data["resident_mask"])
             return "parked" if _mask_is_parked(mask) else "active"
         except (TypeError, ValueError):
             return None
+    if parked is False:
+        return "active"
     return None
 
 
