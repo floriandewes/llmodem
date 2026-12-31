@@ -132,6 +132,14 @@ class ControlService:
         self.registry.move(ep_id, delta)
         return self.list_endpoints()
 
+    def reset_endpoint_tokens(self, ep_id: str) -> dict:
+        ep = self.registry.get(ep_id)
+        if ep is None:
+            raise ControlError("endpoint not found", status=404,
+                               code="not_found")
+        self.registry.reset_endpoint_tokens(ep_id)
+        return ep.to_snapshot()
+
     # ---- models ----
     def move_model(self, model: str, delta: int) -> dict:
         if not model:
@@ -181,6 +189,24 @@ class ControlService:
             "model_order": list(self.registry.model_order),
             "default_model": self.registry.default_model,
         }
+
+    def reset_model_tokens(self, model: str) -> dict:
+        model = (model or "").strip()
+        if not model:
+            raise ControlError("model is required", status=400,
+                               code="invalid_model")
+        self.registry.reset_model_tokens(model)
+        return {
+            "model": model,
+            "tokens_generated": self.registry.model_tokens_generated(model),
+        }
+
+    def token_stats(self, model: str | None = None) -> dict:
+        return self.registry.token_stats_snapshot(model=model)
+
+    def reset_all_tokens(self) -> dict:
+        self.registry.reset_all_tokens()
+        return self.registry.token_stats_snapshot()
 
     # ---- settings ----
     def update_settings(self, data: dict) -> dict:

@@ -64,9 +64,16 @@ class ManagementServer:
         app.router.add_delete("/api/v1/endpoints/{ep_id}", self._delete_endpoint)
         app.router.add_post("/api/v1/endpoints/{ep_id}/move",
                             self._move_endpoint)
+        app.router.add_post("/api/v1/endpoints/{ep_id}/reset-tokens",
+                            self._reset_endpoint_tokens)
         app.router.add_post("/api/v1/models/move", self._move_model)
         app.router.add_post("/api/v1/models/park", self._park_model)
         app.router.add_post("/api/v1/models/enabled", self._model_enabled)
+        app.router.add_post("/api/v1/models/reset-tokens",
+                            self._reset_model_tokens)
+        app.router.add_get("/api/v1/token-stats", self._token_stats)
+        app.router.add_post("/api/v1/token-stats/reset",
+                            self._reset_all_tokens)
         app.router.add_post("/api/v1/default-model", self._default_model)
         app.router.add_patch("/api/v1/settings", self._settings)
         app.router.add_post("/api/v1/check", self._check)
@@ -172,6 +179,30 @@ class ManagementServer:
             return _error(str(e), status=400, code="invalid_delta")
         except ControlError as e:
             return self._service_error(e)
+
+    async def _reset_endpoint_tokens(self, request: web.Request) -> web.Response:
+        try:
+            return web.json_response(self.service.reset_endpoint_tokens(
+                request.match_info["ep_id"]))
+        except ControlError as e:
+            return self._service_error(e)
+
+    async def _reset_model_tokens(self, request: web.Request) -> web.Response:
+        try:
+            data = await self._json(request)
+            return web.json_response(self.service.reset_model_tokens(
+                str(data.get("model", ""))))
+        except (ValueError, TypeError) as e:
+            return _error(str(e), status=400, code="invalid_model")
+        except ControlError as e:
+            return self._service_error(e)
+
+    async def _token_stats(self, request: web.Request) -> web.Response:
+        model = request.query.get("model") or None
+        return web.json_response(self.service.token_stats(model=model))
+
+    async def _reset_all_tokens(self, request: web.Request) -> web.Response:
+        return web.json_response(self.service.reset_all_tokens())
 
     async def _move_model(self, request: web.Request) -> web.Response:
         try:

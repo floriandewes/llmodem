@@ -30,6 +30,7 @@ from rich.text import Text
 from . import __version__
 from .endpoints import (Registry, Endpoint, normalize_url, expand_endpoint_urls,
                         suggest_name, get_host_ip, format_context_length,
+                        format_token_count,
                         MIN_PROXY_SOCK_READ_S, MIN_PROXY_TOTAL_S)
 from .stats import Stats, AccessRecord
 from .backend import DaemonBackend, LocalBackend
@@ -495,6 +496,7 @@ class ChatModal(ModalScreen):
         self.dismiss()
 
 
+
 # (key, description) pairs shown in HelpModal. Order matches the legend: Tab
 # (window switch) first, then in-window arrows, then every bound function key,
 # then the command palette and the confirm-popup convention.
@@ -511,6 +513,8 @@ _HELP_ROWS: "list[tuple[str, str]]" = [
     ("m", "Set the highlighted model as default, or clear it if it already is (MODELS window)"),
     ("d", "Enable / disable the highlighted model in the MODELS window"),
     ("p", "Park the selected model (MODELS window)"),
+    ("t", "Reset token counter for the selected endpoint or model"),
+    ("g", "Open token generation statistics (per min / hour / day / month)"),
     ("s", "Settings"),
     ("i", "Inspect the selected record in the ACCESS window"),
     ("c", "Open chat window"),
@@ -586,6 +590,7 @@ class HelpModal(ModalScreen[None]):
         self.dismiss()
 
 
+
 class InspectModal(ModalScreen[None]):
     """Inspect a recorded access entry: prompt, answer, latency, details.
 
@@ -634,6 +639,157 @@ class InspectModal(ModalScreen[None]):
                                  classes="inspect-label")
                     yield Static(Text(r.reply), classes="inspect-content")
             yield Static("[b]Esc[/b] / [b]q[/b] close", classes="modal-foot")
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
+def _render_ascii_series(points: list[dict], *, bar_width: int = 28) -> str:
+    """Render a compact horizontal bar chart for a token time series."""
+    if not points:
+        return "(no data)"
+    max_val = max((int(p.get("tokens") or 0) for p in points), default=0)
+    lines: list[str] = []
+    # Show newest first so recent activity is immediately visible without scrolling.
+    for p in reversed(points):
+        val = int(p.get("tokens") or 0)
+        label = str(p.get("label") or p.get("key") or "")
+        filled = int(round((val / max_val) * bar_width)) if max_val > 0 and val > 0 else 0
+        if val > 0 and filled == 0:
+            filled = 1
+        bar = ("█" * filled) + ("·" * (bar_width - filled))
+        lines.append(f"{label:<8}  {bar}  {format_token_count(val):>6}  ({val:,})")
+    return "\n".join(lines)
+
+
+def _render_model_breakdown(models: list[dict]) -> str:
+    if not models:
+        return "(no models recorded yet)"
+    headers = ("MODEL", "1M", "1H", "24H", "7D", "30D", "TOTAL")
+    rows = [
+        (
+            str(m.get("model") or ""),
+            format_token_count(m.get("last_1m")),
+            format_token_count(m.get("last_1h")),
+            format_token_count(m.get("last_24h")),
+            format_token_count(m.get("last_7d")),
+            format_token_count(m.get("last_30d")),
+            format_token_count(m.get("total")),
+        )
+        for m in models
+    ]
+    w0 = max(len(headers[0]), max(len(r[0]) for r in rows))
+    w0 = min(w0, 42)
+    num_w = [max(len(headers[i]), max(len(r[i]) for r in rows)) for i in range(1, 7)]
+    head = f"{headers[0]:<{w0}}  " + "  ".join(
+        f"{headers[i]:>{num_w[i - 1]}}" for i in range(1, 7)
+    )
+    sep = "-" * len(head)
+    body = [
+        f"{(r[0][:w0 - 1] + '…' if len(r[0]) > w0 else r[0]):<{w0}}  "
+        + "  ".join(f"{r[i]:>{num_w[i - 1]}}" for i in range(1, 7))
+        for r in rows
+    ]
+    return "\n".join([head, sep, *body])
+
+
+class TokenStatsModal(ModalScreen[None]):
+    """Token generation statistics modal (per minute, hour, day, month, model)."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("q", "close", "Close"),
+        Binding("g", "close", "Close"),
+        Binding("r", "refresh_stats", "Refresh"),
+        Binding("t", "reset_all", "Reset all"),
+    ]
+
+    def __init__(self, backend, **kw) -> None:
+        super().__init__(**kw)
+        self.backend = backend
+
+    def compose(self) -> ComposeResult:
+        with Container(classes="modal stats-modal"):
+            yield Label("TOKEN STATISTICS", classes="modal-title")
+            yield Static("", id="stats-summary", classes="stats-summary")
+            with TabbedContent(initial="tab-minute", id="stats-tabs"):
+                with TabPane("Per Min (60m)", id="tab-minute"):
+                    with ScrollableContainer(classes="stats-scroll"):
+                        yield Static("", id="stats-minute")
+                with TabPane("Per Hour (24h)", id="tab-hour"):
+                    with ScrollableContainer(classes="stats-scroll"):
+                        yield Static("", id="stats-hour")
+                with TabPane("Per Day (30d)", id="tab-day"):
+                    with ScrollableContainer(classes="stats-scroll"):
+                        yield Static("", id="stats-day")
+                with TabPane("Per Month (12m)", id="tab-month"):
+                    with ScrollableContainer(classes="stats-scroll"):
+                        yield Static("", id="stats-month")
+                with TabPane("By Model", id="tab-models"):
+                    with ScrollableContainer(classes="stats-scroll"):
+                        yield Static("", id="stats-models")
+            yield Static(
+                "[b]←/→[/b] switch tab    [b]r[/b] refresh    "
+                "[b]t[/b] reset all    [dim]Esc[/dim] / [b]g[/b] close",
+                classes="modal-foot",
+            )
+
+    def on_mount(self) -> None:
+        self._load_stats()
+
+    def _load_stats(self) -> None:
+        try:
+            snap = self.backend.token_stats()
+        except Exception as e:  # noqa: BLE001
+            self.query_one("#stats-summary", Static).update(
+                f"[red]Failed to load token stats: {e}[/red]"
+            )
+            return
+        totals = snap.get("totals") or {}
+        series = snap.get("series") or {}
+        models = snap.get("models") or []
+        summary = (
+            f"1m: [b]{format_token_count(totals.get('last_1m'))}[/b]   "
+            f"1h: [b]{format_token_count(totals.get('last_1h'))}[/b]   "
+            f"24h: [b]{format_token_count(totals.get('last_24h'))}[/b]   "
+            f"7d: [b]{format_token_count(totals.get('last_7d'))}[/b]   "
+            f"30d: [b]{format_token_count(totals.get('last_30d'))}[/b]   "
+            f"All-time: [b]{format_token_count(totals.get('all_time'))}[/b] "
+            f"[dim]({int(totals.get('all_time') or 0):,})[/dim]\n"
+            f"[dim]Avg: {format_token_count(int(round(totals.get('avg_per_min') or 0)))}/min · "
+            f"{format_token_count(int(round(totals.get('avg_per_hour') or 0)))}/hr · "
+            f"{format_token_count(int(round(totals.get('avg_per_day') or 0)))}/day[/dim]"
+        )
+        self.query_one("#stats-summary", Static).update(summary)
+        self.query_one("#stats-minute", Static).update(
+            _render_ascii_series(series.get("minute") or []))
+        self.query_one("#stats-hour", Static).update(
+            _render_ascii_series(series.get("hour") or []))
+        self.query_one("#stats-day", Static).update(
+            _render_ascii_series(series.get("day") or []))
+        self.query_one("#stats-month", Static).update(
+            _render_ascii_series(series.get("month") or []))
+        self.query_one("#stats-models", Static).update(
+            _render_model_breakdown(models))
+
+    def action_refresh_stats(self) -> None:
+        self._load_stats()
+
+    def action_reset_all(self) -> None:
+        def _done(ok: Optional[bool]) -> None:
+            if ok:
+                self.backend.reset_all_tokens()
+                self._load_stats()
+                if hasattr(self.app, "_refresh_all"):
+                    self.app._refresh_all()
+                self.app.notify("all token counters reset")
+
+        self.app.push_screen(
+            ConfirmModal(
+                "Reset ALL generated token counters and history across every endpoint?"
+            ),
+            _done,
+        )
 
     def action_close(self) -> None:
         self.dismiss()
@@ -897,6 +1053,9 @@ class LlmodemApp(App):
     .inspect-label { margin-top: 1; color: #9aa; }
     .inspect-content { width: 100%; color: $text; }
     #settings-tabs { height: 1fr; }
+    #stats-tabs { height: 1fr; }
+    .stats-summary { margin-bottom: 1; }
+    .stats-scroll { height: 1fr; }
     #chat-log { height: 1fr; border: round #3a3a3a; }
     .modal-title { text-style: bold; margin-bottom: 1; }
     .modal-btn { margin: 1 1 0 0; }
@@ -917,6 +1076,8 @@ class LlmodemApp(App):
         Binding("m", "default_model", "set/clear default"),
         Binding("d", "toggle_model", "disable model"),
         Binding("p", "park", "park model"),
+        Binding("t", "reset_tokens", "reset tokens"),
+        Binding("g", "token_stats", "token stats"),
         Binding("s", "settings", "settings"),
         Binding("i", "inspect", "inspect"),
         Binding("c", "chat", "chat"),
@@ -948,8 +1109,8 @@ class LlmodemApp(App):
         self._log_expanded = True
         self._log_shown = 0
         self._log_entries: "deque[str]" = deque(maxlen=500)
-        self._endpoints_cols = ["name", "address", "status", "lat", "models", "load"]
-        self._models_cols = ["model", "service", "ctx", "state", "endpoints", "default"]
+        self._endpoints_cols = ["name", "address", "status", "lat", "models", "load", "tokens"]
+        self._models_cols = ["model", "service", "ctx", "tokens", "state", "endpoints", "default"]
         self._access_cols = ["time", "source", "requested", "served"]
         self._table_cols: dict[str, list[str]] = {}
         # access-table row key -> AccessRecord, rebuilt on each refresh so `i`
@@ -1150,6 +1311,7 @@ class LlmodemApp(App):
                 name_cell = Text("—", style="dim")
             else:
                 name_cell = Text(f"{ep.name}", style="bold")
+            tok_str = format_token_count(ep.tokens_generated)
             rows.append([
                 name_cell,
                 Text(suggest_name(ep.base_url)),
@@ -1158,6 +1320,7 @@ class LlmodemApp(App):
                      style="dim"),
                 Text(str(len(ep.models))),
                 self._load_text(ep),
+                Text(tok_str, style="dim" if tok_str == "0" else ""),
             ])
         widths = self._target_widths("#endpoints-table", rows)
         rows = _right_justify(rows, widths)
@@ -1216,8 +1379,10 @@ class LlmodemApp(App):
             service = _service_label(
                 self.reg.model_capabilities(m, online_only=False))
             ctx = format_context_length(self.reg.model_context_length(m))
+            tok_str = format_token_count(self.reg.model_tokens_generated(m))
             rows.append([Text(m), Text(service, style="cyan"),
                          Text(ctx, style="dim" if ctx == "—" else ""),
+                         Text(tok_str, style="dim" if tok_str == "0" else ""),
                          self._model_state_text(m),
                          Text(",".join(eps), style="dim"),
                          Text(sel, style="bold yellow")])
@@ -1523,6 +1688,55 @@ class LlmodemApp(App):
         self.backend.set_model_enabled(m, enabled)
         self._refresh_all()
         self.notify(f"{m} {'enabled' if enabled else 'disabled'}")
+
+    def action_reset_tokens(self) -> None:
+        """Reset the persisted token counter for the highlighted endpoint or model."""
+        if self._endpoints_focused():
+            ep = self._selected()
+            if not ep:
+                self.notify("select an endpoint first", severity="warning")
+                return
+
+            def done_ep(ok: Optional[bool]) -> None:
+                if ok:
+                    self.backend.reset_endpoint_tokens(ep.id)
+                    self._refresh_all()
+                    self.notify(f"reset tokens for {ep.name}")
+
+            self.push_screen(
+                ConfirmModal(
+                    f"Reset generated token counter for endpoint '{ep.name}'?\n"
+                    f"[dim]Current: {ep.tokens_generated:,} "
+                    f"({format_token_count(ep.tokens_generated)}) tokens[/dim]"
+                ),
+                done_ep,
+            )
+            return
+
+        if self._models_focused():
+            m = self._cursor_key(self.query_one("#models-table", DataTable))
+            if not m:
+                self.notify("select a model first", severity="warning")
+                return
+            cur = self.reg.model_tokens_generated(m)
+
+            def done_m(ok: Optional[bool]) -> None:
+                if ok:
+                    self.backend.reset_model_tokens(m)
+                    self._refresh_all()
+                    self.notify(f"reset tokens for {m}")
+
+            self.push_screen(
+                ConfirmModal(
+                    f"Reset generated token counter for model '{m}'?\n"
+                    f"[dim]Current: {cur:,} ({format_token_count(cur)}) tokens[/dim]"
+                ),
+                done_m,
+            )
+
+    def action_token_stats(self) -> None:
+        """Open the token generation statistics modal."""
+        self.push_screen(TokenStatsModal(self.backend))
 
     def action_settings(self) -> None:
         def done(res: Optional[dict]) -> None:

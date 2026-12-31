@@ -12,6 +12,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from .token_history import TokenHistory
+
 # Where runtime state (config.json) lives. No absolute path is baked in, so a
 # fresh clone of the repo works from anywhere on disk: by default the config
 # dir is the project root (the directory containing the `llmodem/` package).
@@ -130,6 +132,70 @@ def format_context_length(n: Optional[int]) -> str:
     if n >= 1000 and n % 1000 == 0:
         return f"{n // 1000}k"
     return str(n)
+
+
+def format_token_count(n: Optional[int]) -> str:
+    """Format a generated token count compactly (e.g. 2k, 6M, 10B)."""
+    if n is None or isinstance(n, bool):
+        return "0"
+    try:
+        val = float(n)
+    except (TypeError, ValueError):
+        return "0"
+    if val <= 0:
+        return "0"
+    if val < 1000.0:
+        return str(int(val))
+    units = ("", "k", "M", "B", "T", "P")
+    idx = 0
+    while val >= 1000.0 and idx < len(units) - 1:
+        val /= 1000.0
+        idx += 1
+    if val < 10.0:
+        rounded = round(val, 1)
+        if rounded >= 10.0:
+            return f"{int(rounded)}{units[idx]}"
+        s = f"{rounded:.1f}"
+        if s.endswith(".0"):
+            s = s[:-2]
+        return f"{s}{units[idx]}"
+    rounded_int = int(round(val))
+    if rounded_int >= 1000 and idx < len(units) - 1:
+        return f"1{units[idx + 1]}"
+    return f"{rounded_int}{units[idx]}"
+
+
+def _coerce_nonneg_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return n if n >= 0 else default
+
+
+def _coerce_optional_nonneg_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def _coerce_token_map(value: Any) -> dict[str, int]:
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in value.items():
+        if not isinstance(k, str) or not k:
+            continue
+        n = _coerce_nonneg_int(v, -1)
+        if n > 0:
+            out[k] = n
+    return out
 
 
 def get_host_ip() -> str:
@@ -408,6 +474,10 @@ class Endpoint:
         order: int = 0,
         service: str = DEFAULT_ENDPOINT_SERVICE,
         auto_name: Optional[bool] = None,
+        tokens_generated: int = 0,
+        tokens_metric_last: Optional[int] = None,
+        tokens_proxy_pending: int = 0,
+        model_tokens: Optional[dict[str, int]] = None,
         **extra: Any,
     ) -> None:
         self.id = endpoint_id or uuid.uuid4().hex[:12]
@@ -428,6 +498,14 @@ class Endpoint:
         # others pin the endpoint to that service (see SERVICE_CAPABILITIES).
         self.service = (service if service in ENDPOINT_SERVICES
                         else DEFAULT_ENDPOINT_SERVICE)
+        # Persisted cumulative generated token counters. Survive both endpoint
+        # and llmodem restarts; only cleared by user reset or endpoint delete.
+        self.tokens_generated: int = _coerce_nonneg_int(tokens_generated, 0)
+        self.tokens_metric_last: Optional[int] = _coerce_optional_nonneg_int(
+            tokens_metric_last)
+        self.tokens_proxy_pending: int = _coerce_nonneg_int(
+            tokens_proxy_pending, 0)
+        self.model_tokens: dict[str, int] = _coerce_token_map(model_tokens)
         self.extra: dict[str, Any] = extra
         # runtime state (not persisted directly)
         self.online: Optional[bool] = None
@@ -467,6 +545,10 @@ class Endpoint:
             "auto_name": self.auto_name,
             "check_interval_s": self.extra.get("check_interval_s", DEFAULT_CHECK_INTERVAL),
             "scrape_metrics": self.extra.get("scrape_metrics", True),
+            "tokens_generated": int(self.tokens_generated),
+            "tokens_metric_last": self.tokens_metric_last,
+            "tokens_proxy_pending": int(self.tokens_proxy_pending),
+            "model_tokens": dict(self.model_tokens),
         }
         return d
 
@@ -482,6 +564,10 @@ class Endpoint:
             order=d.get("order", 0),
             service=d.get("service", DEFAULT_ENDPOINT_SERVICE),
             auto_name=d.get("auto_name"),
+            tokens_generated=d.get("tokens_generated", 0),
+            tokens_metric_last=d.get("tokens_metric_last"),
+            tokens_proxy_pending=d.get("tokens_proxy_pending", 0),
+            model_tokens=d.get("model_tokens"),
             check_interval_s=d.get("check_interval_s", DEFAULT_CHECK_INTERVAL),
             scrape_metrics=d.get("scrape_metrics", True),
         )
@@ -605,6 +691,8 @@ class Registry:
         self.web_token_required: bool = False
         self.web_session_secret: str = ""
         self.web_secure_cookie: bool = False
+        self.token_history: TokenHistory = TokenHistory(
+            self._path.parent / "token-stats.json", autoload=autoload)
         if autoload:
             self.load()
 
@@ -969,7 +1057,178 @@ class Registry:
             self.endpoints = [e for e in self.endpoints if e.id != ep_id]
             self._reindex_orders()
             self.save()
-            return len(self.endpoints) != before
+            removed = len(self.endpoints) != before
+        if removed:
+            self.token_history.reset_endpoint(ep_id)
+        return removed
+
+    # ---- persistent token counters ----
+    def model_tokens_generated(self, model: str) -> int:
+        """Total persisted generated tokens attributed to ``model``."""
+        if not model:
+            return 0
+        total = 0
+        with self._lock:
+            for ep in self.endpoints:
+                m_val = ep.model_tokens.get(model, 0)
+                if len(ep.models) == 1 and ep.models[0] == model:
+                    total += max(m_val, ep.tokens_generated)
+                else:
+                    total += m_val
+        return total
+
+    def record_proxy_tokens(
+        self,
+        ep_id: str,
+        model: str,
+        tokens_out: int,
+        *,
+        ts: Optional[float] = None,
+    ) -> int:
+        """Add generated tokens observed on a finished proxied request."""
+        delta = _coerce_nonneg_int(tokens_out, 0)
+        if delta <= 0 or not ep_id:
+            return 0
+        with self._lock:
+            ep = self.get(ep_id)
+            if ep is None:
+                return 0
+            ep.tokens_generated += delta
+            m_key = (model or "").strip() or (
+                ep.models[0] if len(ep.models) == 1 else ""
+            )
+            if m_key:
+                ep.model_tokens[m_key] = ep.model_tokens.get(m_key, 0) + delta
+            if ep.tokens_metric_last is not None:
+                ep.tokens_proxy_pending += delta
+            self.save()
+        self.token_history.record(ep_id, m_key, delta, ts=ts)
+        return delta
+
+    def record_metrics_tokens(
+        self,
+        ep_id: str,
+        raw_total: Any,
+        *,
+        ts: Optional[float] = None,
+    ) -> int:
+        """Reconcile a scraped cumulative Prometheus counter into persistent totals.
+
+        Survives both endpoint restarts (counter drops -> add all post-restart
+        tokens) and llmodem restarts (persisted ``tokens_metric_last`` resumes
+        deltas without double-counting).
+        """
+        if raw_total is None or isinstance(raw_total, bool):
+            return 0
+        try:
+            total = int(float(raw_total))
+        except (TypeError, ValueError):
+            return 0
+        if total < 0 or not ep_id:
+            return 0
+        recorded_model = ""
+        extra = 0
+        with self._lock:
+            ep = self.get(ep_id)
+            if ep is None:
+                return 0
+            prev_last = ep.tokens_metric_last
+            if prev_last is None:
+                # First scrape for this endpoint: establish baseline so
+                # newly added / deleted-and-readded endpoints start at 0.
+                ep.tokens_metric_last = total
+                ep.tokens_proxy_pending = 0
+                self.save()
+                return 0
+            if total >= prev_last:
+                delta = total - prev_last
+            else:
+                # Upstream endpoint restarted and its counter reset to 0.
+                delta = total
+            ep.tokens_metric_last = total
+            credited = max(0, ep.tokens_proxy_pending)
+            extra = max(0, delta - credited)
+            new_pending = max(0, credited - delta)
+            ep.tokens_proxy_pending = new_pending
+            if extra > 0:
+                ep.tokens_generated += extra
+                recorded_model = ep.models[0] if len(ep.models) == 1 else ""
+                if recorded_model:
+                    ep.model_tokens[recorded_model] = (
+                        ep.model_tokens.get(recorded_model, 0) + extra
+                    )
+            if prev_last != total or extra > 0 or new_pending != credited:
+                self.save()
+        if extra > 0:
+            self.token_history.record(ep_id, recorded_model, extra, ts=ts)
+        return extra
+
+    @staticmethod
+    def _anchor_metric_last(ep: Endpoint) -> None:
+        raw = (ep.metrics.get("metrics") or {}).get("tokens_total")
+        if raw is None or isinstance(raw, bool):
+            return
+        try:
+            val = int(float(raw))
+        except (TypeError, ValueError):
+            return
+        if val >= 0:
+            ep.tokens_metric_last = val
+
+    def reset_endpoint_tokens(self, ep_id: str) -> bool:
+        """Reset one endpoint's persisted token counter to zero."""
+        with self._lock:
+            ep = self.get(ep_id)
+            if ep is None:
+                return False
+            ep.tokens_generated = 0
+            ep.model_tokens = {}
+            ep.tokens_proxy_pending = 0
+            self._anchor_metric_last(ep)
+            self.save()
+        self.token_history.reset_endpoint(ep_id)
+        return True
+
+    def reset_model_tokens(self, model: str) -> bool:
+        """Reset persisted generated token counter(s) for ``model``."""
+        model = (model or "").strip()
+        if not model:
+            return False
+        single_ids: set[str] = set()
+        with self._lock:
+            for ep in self.endpoints:
+                if len(ep.models) == 1 and ep.models[0] == model:
+                    single_ids.add(ep.id)
+                    ep.tokens_generated = 0
+                    ep.model_tokens = {}
+                    ep.tokens_proxy_pending = 0
+                    self._anchor_metric_last(ep)
+                elif model in ep.model_tokens:
+                    removed = ep.model_tokens.pop(model, 0)
+                    ep.tokens_generated = max(0, ep.tokens_generated - removed)
+            self.save()
+        self.token_history.reset_model(model, single_model_ep_ids=single_ids)
+        return True
+
+    def reset_all_tokens(self) -> None:
+        """Reset persisted generated token counters across all endpoints."""
+        with self._lock:
+            for ep in self.endpoints:
+                ep.tokens_generated = 0
+                ep.model_tokens = {}
+                ep.tokens_proxy_pending = 0
+                self._anchor_metric_last(ep)
+            self.save()
+        self.token_history.reset_all()
+
+    def token_stats_snapshot(
+        self,
+        *,
+        now: Optional[float] = None,
+        model: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return bucketed token statistics (min/hour/day/month + per model)."""
+        return self.token_history.snapshot(self, now=now, model=model)
 
     def rename(self, ep_id: str, new_name: str) -> None:
         with self._lock:

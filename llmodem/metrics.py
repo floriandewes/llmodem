@@ -47,6 +47,7 @@ def _extract(parsed: dict[str, float]) -> dict[str, Any]:
     for key, pat in {
         "tokens_total": r"(?i)vllm:iteration_tokens_total|vllm:generation_tokens_total|"
                         r"tensorfold:generation_tokens_total|"
+                        r"llamacpp:tokens_predicted_total|"
                         r"llm:.*tokens.*_s|vllm:(.*)tokens.*sum",
         "queue": r"(?i)vllm:num_requests_waiting|vllm_num_requests_waiting|"
                  r"tensorfold:requests_waiting",

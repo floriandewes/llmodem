@@ -155,6 +155,21 @@ class ControlClient:
         return self._request("POST", "/models/enabled",
                              json_body={"model": model, "enabled": enabled})
 
+    def reset_endpoint_tokens(self, ep_id: str) -> dict:
+        return self._request("POST", f"/endpoints/{ep_id}/reset-tokens",
+                             json_body={})
+
+    def reset_model_tokens(self, model: str) -> dict:
+        return self._request("POST", "/models/reset-tokens",
+                             json_body={"model": model})
+
+    def token_stats(self, model: Optional[str] = None) -> dict:
+        params = {"model": model} if model else None
+        return self._request("GET", "/token-stats", params=params)
+
+    def reset_all_tokens(self) -> dict:
+        return self._request("POST", "/token-stats/reset", json_body={})
+
     def update_settings(self, values: dict) -> dict:
         return self._request("PATCH", "/settings", json_body=values)
 

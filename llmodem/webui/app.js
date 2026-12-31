@@ -13,6 +13,9 @@ const state = {
   pendingConfirm: null,
   chatHistory: [],
   chatBusy: false,
+  tokenStats: null,
+  statsGranularity: "minute",
+  statsModelFilter: "",
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -255,6 +258,7 @@ async function refreshState() {
       renderAccess();
     });
     renderChatModels();
+    if (state.view === "stats") fetchTokenStats();
     if (!state.settingsDirty) fillSettings(data.registry);
   } catch (err) {
     if (err.status === 401) {
@@ -302,6 +306,52 @@ function formatContextLength(n) {
   return String(n);
 }
 
+function formatTokenCount(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num <= 0) return "0";
+  if (num < 1000) return String(Math.floor(num));
+  const units = ["", "k", "M", "B", "T", "P"];
+  let val = num;
+  let idx = 0;
+  while (val >= 1000 && idx < units.length - 1) {
+    val /= 1000;
+    idx += 1;
+  }
+  if (val < 10) {
+    const rounded = Math.round(val * 10) / 10;
+    if (rounded >= 10) return `${Math.trunc(rounded)}${units[idx]}`;
+    const s = rounded.toFixed(1).replace(/\.0$/, "");
+    return `${s}${units[idx]}`;
+  }
+  const roundedInt = Math.round(val);
+  if (roundedInt >= 1000 && idx < units.length - 1) {
+    return `1${units[idx + 1]}`;
+  }
+  return `${roundedInt}${units[idx]}`;
+}
+
+function tokenCell(n) {
+  const num = Math.max(0, Math.floor(Number(n) || 0));
+  const td = el("td", formatTokenCount(num), "num mono");
+  td.title = `${num.toLocaleString()} tokens`;
+  return td;
+}
+
+function modelTokensGenerated(reg, model) {
+  let total = 0;
+  for (const ep of reg.endpoints || []) {
+    const mMap = ep.model_tokens || {};
+    const mVal = Number(mMap[model] || 0);
+    const models = (ep.runtime || {}).models || [];
+    if (models.length === 1 && models[0] === model) {
+      total += Math.max(mVal, Number(ep.tokens_generated || 0));
+    } else {
+      total += mVal;
+    }
+  }
+  return total;
+}
+
 function modelContextLength(reg, model) {
   let fallback = null;
   for (const ep of reg.endpoints || []) {
@@ -345,6 +395,7 @@ function collectModels(reg) {
     endpoints: models.get(model),
     service: serviceLabel(reg, model),
     context_length: modelContextLength(reg, model),
+    tokens: modelTokensGenerated(reg, model),
     state: modelParkState(reg, model),
   }));
 }
@@ -526,7 +577,7 @@ function renderDashboard() {
   const body = $("#dash-endpoints-table tbody");
   clear(body);
   if (!eps.length) {
-    emptyRow(body, 6, "No endpoints yet. Add one to start routing.");
+    emptyRow(body, 7, "No endpoints yet. Add one to start routing.");
   }
   for (const ep of eps) {
     const tr = el("tr");
@@ -538,6 +589,7 @@ function renderDashboard() {
       el("td", fmtMs((ep.runtime || {}).latency_ms), "num"),
       el("td", String(((ep.runtime || {}).models || []).length), "num"),
       el("td", loadText(ep)),
+      tokenCell(ep.tokens_generated),
     );
     body.append(tr);
   }
@@ -568,7 +620,7 @@ function renderEndpoints() {
   clear(body);
   const eps = (state.data.registry || {}).endpoints || [];
   if (!eps.length) {
-    emptyRow(body, 7, "No endpoints yet. Add a host to start routing.");
+    emptyRow(body, 8, "No endpoints yet. Add a host to start routing.");
     return;
   }
   eps.forEach((ep, index) => {
@@ -590,9 +642,12 @@ function renderEndpoints() {
     down.title = "Move down";
     if (index === 0) up.disabled = true;
     if (index === eps.length - 1) down.disabled = true;
+    const resetBtn = addBtn("Reset", "reset-tokens", "btn btn-quiet");
+    resetBtn.title = "Reset generated token counter";
     wrap.append(
       addBtn("Edit", "edit", "btn btn-quiet"),
       addBtn(ep.enabled ? "Disable" : "Enable", "toggle", "btn btn-quiet"),
+      resetBtn,
       up,
       down,
       addBtn("Delete", "delete", "btn btn-danger"),
@@ -605,6 +660,7 @@ function renderEndpoints() {
       el("td", fmtMs((ep.runtime || {}).latency_ms), "num"),
       el("td", String(((ep.runtime || {}).models || []).length), "num"),
       el("td", loadText(ep)),
+      tokenCell(ep.tokens_generated),
       actions,
     );
     body.append(tr);
@@ -621,7 +677,7 @@ function renderModels() {
   const body = $("#models-table tbody");
   clear(body);
   if (!models.length) {
-    emptyRow(body, 7, "No models discovered. Endpoints advertise them once they are online.");
+    emptyRow(body, 8, "No models discovered. Endpoints advertise them once they are online.");
     return;
   }
   models.forEach((m, index) => {
@@ -650,6 +706,9 @@ function renderModels() {
       if (m.state === "parking" || m.state === "offline") parkBtn.disabled = true;
       wrap.append(parkBtn);
     }
+    const resetBtn = addBtn("Reset", "reset-tokens", "btn btn-quiet");
+    resetBtn.title = "Reset generated token counter";
+    wrap.append(resetBtn);
     const up = addBtn("Up", "up", "btn btn-quiet");
     const down = addBtn("Down", "down", "btn btn-quiet");
     up.title = "Move up";
@@ -666,6 +725,7 @@ function renderModels() {
       el("td", m.model, "mono"),
       service,
       el("td", formatContextLength(m.context_length), "num mono"),
+      tokenCell(m.tokens),
       modelStateCell(m.state),
       el("td", m.endpoints.join(", ")),
       flag,
@@ -806,6 +866,217 @@ function switchView(name) {
   }
   if (name === "logs") fetchLogs();
   if (name === "chat") renderChatModels();
+  if (name === "stats") fetchTokenStats();
+}
+
+const _GRANULARITY_TITLES = {
+  minute: "Tokens per minute (last 60m)",
+  hour: "Tokens per hour (last 24h)",
+  day: "Tokens per day (last 30d)",
+  month: "Tokens per month (last 12m)",
+};
+
+function fmtLocalBucketLabel(point, granularity) {
+  if (!point || !point.ts) return (point && point.label) || "";
+  if (granularity === "day" || granularity === "month") return point.label || point.key || "";
+  try {
+    const d = new Date(point.ts * 1000);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return granularity === "minute" ? `${hh}:${mm}` : `${hh}:00`;
+  } catch (_) {
+    return point.label || "";
+  }
+}
+
+function renderStatsChart(points, granularity) {
+  const host = $("#stats-chart");
+  clear(host);
+  if (!points || !points.length) {
+    host.append(el("p", "No token data yet.", "hint"));
+    return;
+  }
+  const svgNS = "http://www.w3.org/2000/svg";
+  const width = 880;
+  const height = 220;
+  const padL = 48;
+  const padR = 14;
+  const padT = 16;
+  const padB = 34;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+  const maxVal = Math.max(1, ...points.map((p) => Number(p.tokens || 0)));
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("class", "stats-svg");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", _GRANULARITY_TITLES[granularity] || "Token chart");
+
+  // Horizontal grid lines + Y-axis labels
+  const ticks = [0, 0.5, 1];
+  for (const frac of ticks) {
+    const y = padT + plotH * (1 - frac);
+    const line = document.createElementNS(svgNS, "line");
+    line.setAttribute("x1", String(padL));
+    line.setAttribute("x2", String(width - padR));
+    line.setAttribute("y1", y.toFixed(1));
+    line.setAttribute("y2", y.toFixed(1));
+    line.setAttribute("class", "chart-grid");
+    svg.appendChild(line);
+
+    const lbl = document.createElementNS(svgNS, "text");
+    lbl.setAttribute("x", String(padL - 8));
+    lbl.setAttribute("y", (y + 3.5).toFixed(1));
+    lbl.setAttribute("text-anchor", "end");
+    lbl.setAttribute("class", "chart-axis");
+    lbl.textContent = formatTokenCount(Math.round(maxVal * frac));
+    svg.appendChild(lbl);
+  }
+
+  const n = points.length;
+  const step = plotW / n;
+  const barW = Math.max(2, Math.min(28, step * 0.72));
+  const labelEvery = Math.max(1, Math.ceil(n / 8));
+
+  points.forEach((pt, idx) => {
+    const val = Math.max(0, Number(pt.tokens || 0));
+    const h = val > 0 ? Math.max(2, (val / maxVal) * plotH) : 0;
+    const cx = padL + idx * step + step / 2;
+    const x = cx - barW / 2;
+    const y = padT + plotH - h;
+    const localLabel = fmtLocalBucketLabel(pt, granularity);
+
+    const g = document.createElementNS(svgNS, "g");
+    const title = document.createElementNS(svgNS, "title");
+    title.textContent = `${localLabel}: ${val.toLocaleString()} tokens (${formatTokenCount(val)})`;
+    g.appendChild(title);
+
+    // Invisible hover hit area for zero-height buckets too
+    const hit = document.createElementNS(svgNS, "rect");
+    hit.setAttribute("x", (padL + idx * step).toFixed(1));
+    hit.setAttribute("y", String(padT));
+    hit.setAttribute("width", step.toFixed(1));
+    hit.setAttribute("height", String(plotH));
+    hit.setAttribute("class", "chart-hit");
+    g.appendChild(hit);
+
+    if (h > 0) {
+      const rect = document.createElementNS(svgNS, "rect");
+      rect.setAttribute("x", x.toFixed(1));
+      rect.setAttribute("y", y.toFixed(1));
+      rect.setAttribute("width", barW.toFixed(1));
+      rect.setAttribute("height", h.toFixed(1));
+      rect.setAttribute("rx", "2");
+      rect.setAttribute("class", "chart-bar");
+      g.appendChild(rect);
+    }
+    svg.appendChild(g);
+
+    if (idx % labelEvery === 0 || idx === n - 1) {
+      const tx = document.createElementNS(svgNS, "text");
+      tx.setAttribute("x", cx.toFixed(1));
+      tx.setAttribute("y", String(height - 10));
+      tx.setAttribute("text-anchor", "middle");
+      tx.setAttribute("class", "chart-axis");
+      tx.textContent = localLabel;
+      svg.appendChild(tx);
+    }
+  });
+
+  host.append(svg);
+}
+
+function renderStatsView() {
+  const snap = state.tokenStats;
+  if (!snap) return;
+  const totals = snap.totals || {};
+  const setStat = (id, val) => {
+    const node = $(id);
+    if (!node) return;
+    const num = Math.max(0, Math.floor(Number(val) || 0));
+    node.textContent = formatTokenCount(num);
+    node.title = `${num.toLocaleString()} tokens`;
+  };
+  setStat("#stat-1m", totals.last_1m);
+  setStat("#stat-1h", totals.last_1h);
+  setStat("#stat-24h", totals.last_24h);
+  setStat("#stat-7d", totals.last_7d);
+  setStat("#stat-30d", totals.last_30d);
+  setStat("#stat-all", totals.all_time);
+  $("#stat-1h-sub").textContent = `${formatTokenCount(Math.round(totals.avg_per_min || 0))} avg / min`;
+  $("#stat-24h-sub").textContent = `${formatTokenCount(Math.round(totals.avg_per_hour || 0))} avg / hr`;
+  $("#stat-30d-sub").textContent = `${formatTokenCount(Math.round(totals.avg_per_day || 0))} avg / day`;
+  $("#stat-all-sub").textContent = `${Math.floor(Number(totals.all_time || 0)).toLocaleString()} total`;
+
+  const gran = state.statsGranularity || "minute";
+  const titleBase = _GRANULARITY_TITLES[gran] || "Tokens";
+  $("#stats-chart-title").textContent = state.statsModelFilter
+    ? `${titleBase} — ${state.statsModelFilter}`
+    : titleBase;
+  for (const btn of $$(".seg-btn[data-granularity]")) {
+    btn.classList.toggle("active", btn.dataset.granularity === gran);
+  }
+  renderStatsChart((snap.series || {})[gran] || [], gran);
+
+  // Sync model filter options
+  const sel = $("#stats-model-filter");
+  const curVal = state.statsModelFilter || "";
+  const models = snap.models || [];
+  clear(sel);
+  const allOpt = el("option", "All models");
+  allOpt.value = "";
+  sel.append(allOpt);
+  for (const m of models) {
+    const opt = el("option", m.model);
+    opt.value = m.model;
+    sel.append(opt);
+  }
+  sel.value = models.some((m) => m.model === curVal) ? curVal : "";
+
+  const tbody = $("#stats-models-table tbody");
+  clear(tbody);
+  if (!models.length) {
+    emptyRow(tbody, 8, "No model token usage recorded yet.");
+    return;
+  }
+  for (const m of models) {
+    const tr = el("tr");
+    tr.dataset.rowKey = m.model;
+    const actions = el("td");
+    const wrap = el("div", null, "row-actions");
+    const resetBtn = el("button", "Reset", "btn btn-quiet");
+    resetBtn.type = "button";
+    resetBtn.dataset.action = "reset-tokens";
+    resetBtn.dataset.model = m.model;
+    resetBtn.title = "Reset generated token counter";
+    wrap.append(resetBtn);
+    actions.append(wrap);
+    tr.append(
+      el("td", m.model, "mono"),
+      tokenCell(m.last_1m),
+      tokenCell(m.last_1h),
+      tokenCell(m.last_24h),
+      tokenCell(m.last_7d),
+      tokenCell(m.last_30d),
+      tokenCell(m.total),
+      actions,
+    );
+    tbody.append(tr);
+  }
+}
+
+async function fetchTokenStats() {
+  if (!state.authenticated) return;
+  try {
+    const qs = state.statsModelFilter
+      ? `?model=${encodeURIComponent(state.statsModelFilter)}`
+      : "";
+    state.tokenStats = await api(`/ui/api/token-stats${qs}`);
+    preserveWorkspaceScroll(() => renderStatsView());
+  } catch (err) {
+    if (err.status === 401) showLogin();
+  }
 }
 
 function openEndpointDialog(ep) {
@@ -1060,6 +1331,17 @@ function bindEvents() {
           body: { delta: action === "up" ? -1 : 1 },
         });
         await refreshState();
+      } else if (action === "reset-tokens") {
+        const cur = Number(ep.tokens_generated || 0);
+        confirmAction(
+          `Reset generated token counter for ${ep.name} (currently ${cur.toLocaleString()} tokens)?`,
+          async () => {
+            await api(`/ui/api/endpoints/${id}/reset-tokens`, { method: "POST", body: {} });
+            await refreshState();
+            showNotice(`Reset tokens for ${ep.name}`);
+          },
+          { title: "Reset token counter", confirmLabel: "Reset", danger: true },
+        );
       } else if (action === "delete") {
         confirmAction(`Delete ${ep.name}? Traffic will stop using it immediately.`, async () => {
           await api(`/ui/api/endpoints/${id}`, { method: "DELETE" });
@@ -1100,6 +1382,20 @@ function bindEvents() {
         });
         await refreshState();
         showNotice(`Parked ${model}`);
+      } else if (btn.dataset.action === "reset-tokens") {
+        const cur = modelTokensGenerated((state.data || {}).registry || {}, model);
+        confirmAction(
+          `Reset generated token counter for ${model} (currently ${cur.toLocaleString()} tokens)?`,
+          async () => {
+            await api("/ui/api/models/reset-tokens", {
+              method: "POST",
+              body: { model },
+            });
+            await refreshState();
+            showNotice(`Reset tokens for ${model}`);
+          },
+          { title: "Reset token counter", confirmLabel: "Reset", danger: true },
+        );
       } else {
         await api("/ui/api/models/move", {
           method: "POST",
@@ -1139,6 +1435,47 @@ function bindEvents() {
   });
 
   $("#access-refresh-btn").addEventListener("click", refreshState);
+  $("#stats-refresh-btn").addEventListener("click", fetchTokenStats);
+  $("#stats-model-filter").addEventListener("change", (event) => {
+    state.statsModelFilter = event.target.value || "";
+    fetchTokenStats();
+  });
+  for (const btn of $$(".seg-btn[data-granularity]")) {
+    btn.addEventListener("click", () => {
+      state.statsGranularity = btn.dataset.granularity;
+      renderStatsView();
+    });
+  }
+  $("#stats-reset-all-btn").addEventListener("click", () => {
+    confirmAction(
+      "Reset ALL generated token counters and time-series history across every endpoint?",
+      async () => {
+        await api("/ui/api/token-stats/reset", { method: "POST", body: {} });
+        await refreshState();
+        await fetchTokenStats();
+        showNotice("All token counters reset");
+      },
+      { title: "Reset all token counters", confirmLabel: "Reset all", danger: true },
+    );
+  });
+  $("#stats-models-table tbody").addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-action='reset-tokens']");
+    if (!btn) return;
+    const model = btn.dataset.model;
+    confirmAction(
+      `Reset generated token counter and history for ${model}?`,
+      async () => {
+        await api("/ui/api/models/reset-tokens", {
+          method: "POST",
+          body: { model },
+        });
+        await refreshState();
+        await fetchTokenStats();
+        showNotice(`Reset tokens for ${model}`);
+      },
+      { title: "Reset token counter", confirmLabel: "Reset", danger: true },
+    );
+  });
   $("#logs-clear-btn").addEventListener("click", () => {
     $("#logs").textContent = "";
   });

@@ -265,6 +265,7 @@ class Checker:
                             ep.base_url, ep.api_key, client=self._http())
                         ep.metrics_error = None
                         self._derive_tokens_rate(ep)
+                        self._account_metrics_tokens(ep)
                         m_state = parse_park_status(
                             (ep.metrics.get("metrics") or {}))
                         if m_state is not None:
@@ -391,6 +392,7 @@ class Checker:
                         ep.base_url, ep.api_key, client=self._http())
                     ep.metrics = scraped
                     ep.metrics_error = None
+                    self._account_metrics_tokens(ep)
                     state = parse_park_status((scraped.get("metrics") or {}))
                 except Exception:  # noqa: BLE001
                     state = cached
@@ -458,3 +460,11 @@ class Checker:
             m.pop("tokens_s", None)
         ep._tokens_prev_total = total
         ep._tokens_prev_ts = now
+
+    def _account_metrics_tokens(self, ep: Endpoint) -> None:
+        """Persist generated-token deltas from scraped Prometheus counters."""
+        m = (ep.metrics.get("metrics") or {})
+        total = m.get("tokens_total")
+        if total is None:
+            return
+        self.registry.record_metrics_tokens(ep.id, total)

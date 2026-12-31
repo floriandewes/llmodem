@@ -119,6 +119,18 @@ class LocalBackend:
     def set_model_enabled(self, model: str, enabled: bool) -> None:
         self.reg.set_model_enabled(model, enabled)
 
+    def reset_endpoint_tokens(self, ep_id: str) -> None:
+        self.reg.reset_endpoint_tokens(ep_id)
+
+    def reset_model_tokens(self, model: str) -> None:
+        self.reg.reset_model_tokens(model)
+
+    def reset_all_tokens(self) -> None:
+        self.reg.reset_all_tokens()
+
+    def token_stats(self, model: Optional[str] = None) -> dict:
+        return self.reg.token_stats_snapshot(model=model)
+
     def update_settings(self, values: dict) -> None:
         reg = self.reg
         if "unavailable_model_policy" in values:
@@ -239,6 +251,21 @@ class DaemonBackend:
     def set_model_enabled(self, model: str, enabled: bool) -> None:
         self.client.set_model_enabled(model, enabled)
         self.refresh()
+
+    def reset_endpoint_tokens(self, ep_id: str) -> None:
+        self.client.reset_endpoint_tokens(ep_id)
+        self.refresh()
+
+    def reset_model_tokens(self, model: str) -> None:
+        self.client.reset_model_tokens(model)
+        self.refresh()
+
+    def reset_all_tokens(self) -> None:
+        self.client.reset_all_tokens()
+        self.refresh()
+
+    def token_stats(self, model: Optional[str] = None) -> dict:
+        return self.client.token_stats(model=model)
 
     def update_settings(self, values: dict) -> None:
         self.client.update_settings(values)

@@ -1125,7 +1125,7 @@ class Proxy:
                                      + ("" if relay.saw_terminal else "; TRUNCATED"),
                                      prompt=prompt, reply="".join(relay.parts),
                                      usage=relay.usage, source_ip=source_ip,
-                                     access=access, final=True)
+                                     access=access, final=True, endpoint=ep)
                         return relay.resp
                     if upstream_chunks == 0:
                         # Upstream ended without emitting a single SSE byte
@@ -1153,7 +1153,7 @@ class Proxy:
                                  status, _elapsed(), trunc_note,
                                  prompt=prompt, reply="".join(relay.parts),
                                  usage=relay.usage, source_ip=source_ip,
-                                 access=access, final=True)
+                                 access=access, final=True, endpoint=ep)
                     return relay.resp
 
                 raw = await up.read()
@@ -1162,7 +1162,8 @@ class Proxy:
                 self._record(requested_model, serve_model, action, ep.name,
                              status, _elapsed(), note,
                              prompt=prompt, reply=reply, usage=usage,
-                             source_ip=source_ip, access=access, final=True)
+                             source_ip=source_ip, access=access, final=True,
+                             endpoint=ep)
                 if relay is not None:
                     # The client asked for a stream but the upstream answered
                     # with a non-SSE body. Wrap it in one SSE data event so the
@@ -1299,7 +1300,8 @@ class Proxy:
                 usage: Optional[dict] = None,
                 source_ip: str = "",
                 access: Optional[AccessRecord] = None,
-                final: bool = True) -> None:
+                final: bool = True,
+                endpoint: Optional[Endpoint] = None) -> None:
         """Update the request's single access row.
 
         `final=False` keeps the row in flight (a failed attempt that will be
@@ -1307,15 +1309,19 @@ class Proxy:
         a finished record is appended, which is the historical one-shot path.
         """
         usage = usage or {}
+        tokens_in = int(usage.get("prompt_tokens", 0) or 0)
+        tokens_out = int(usage.get("completion_tokens", 0) or 0)
         fields = dict(
             endpoint_name=ep_name, requested_model=requested or "",
             served_model=served, action=action, status=status,
             duration_ms=duration * 1000.0, note=note,
             source_ip=source_ip,
-            tokens_in=int(usage.get("prompt_tokens", 0) or 0),
-            tokens_out=int(usage.get("completion_tokens", 0) or 0),
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
             prompt=prompt, reply=reply, usage_raw=usage,
         )
+        if final and endpoint is not None and tokens_out > 0:
+            self.registry.record_proxy_tokens(endpoint.id, served, tokens_out)
         if access is None:
             self.stats.record(AccessRecord(ts=time.time(), **fields))
             return

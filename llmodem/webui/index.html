@@ -64,6 +64,10 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h7"/></svg>
           <span>Models</span>
         </button>
+        <button type="button" class="view-btn" data-view="stats">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13.5h11"/><rect x="3.5" y="8.5" width="2" height="4" rx="0.4"/><rect x="7" y="5.5" width="2" height="7" rx="0.4"/><rect x="10.5" y="3" width="2" height="9.5" rx="0.4"/></svg>
+          <span>Statistics</span>
+        </button>
         <button type="button" class="view-btn" data-view="access">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M2 8h12M2 12.5h8"/><circle cx="12.5" cy="12.5" r="1.2"/></svg>
           <span>Access</span>
@@ -131,7 +135,7 @@
             </header>
             <div class="table-wrap">
               <table id="dash-endpoints-table">
-                <thead><tr><th>Name</th><th>Address</th><th>Status</th><th class="num">Latency</th><th class="num">Models</th><th>Load</th></tr></thead>
+                <thead><tr><th>Name</th><th>Address</th><th>Status</th><th class="num">Latency</th><th class="num">Models</th><th>Load</th><th class="num">Tokens</th></tr></thead>
                 <tbody></tbody>
               </table>
             </div>
@@ -164,7 +168,7 @@
           <section class="panel">
             <div class="table-wrap">
               <table id="endpoints-table">
-                <thead><tr><th>Name</th><th>Address</th><th>Status</th><th class="num">Latency</th><th class="num">Models</th><th>Load</th><th>Actions</th></tr></thead>
+                <thead><tr><th>Name</th><th>Address</th><th>Status</th><th class="num">Latency</th><th class="num">Models</th><th>Load</th><th class="num">Tokens</th><th>Actions</th></tr></thead>
                 <tbody></tbody>
               </table>
             </div>
@@ -181,7 +185,84 @@
           <section class="panel">
             <div class="table-wrap">
               <table id="models-table">
-                <thead><tr><th>Model</th><th>Service</th><th>Context</th><th>State</th><th>Endpoints</th><th>Default</th><th>Actions</th></tr></thead>
+                <thead><tr><th>Model</th><th>Service</th><th>Context</th><th class="num">Tokens</th><th>State</th><th>Endpoints</th><th>Default</th><th>Actions</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
+        <section id="view-stats" class="view" hidden>
+          <header class="page-head">
+            <div>
+              <h1>Statistics</h1>
+              <p>Generated tokens over time (per minute, hour, day, and month). Counters persist across endpoint and llmodem restarts until you reset them or delete an endpoint.</p>
+            </div>
+            <div class="page-actions">
+              <label class="field field-inline" for="stats-model-filter">
+                <span>Model</span>
+                <select id="stats-model-filter">
+                  <option value="">All models</option>
+                </select>
+              </label>
+              <button type="button" id="stats-refresh-btn" class="btn btn-ghost">Refresh</button>
+              <button type="button" id="stats-reset-all-btn" class="btn btn-ghost">Reset all</button>
+            </div>
+          </header>
+
+          <div class="stats-metrics">
+            <article class="metric">
+              <p class="metric-label">Last minute</p>
+              <p id="stat-1m" class="metric-value mono">—</p>
+              <p id="stat-1m-sub" class="metric-foot">tokens / min</p>
+            </article>
+            <article class="metric">
+              <p class="metric-label">Last hour</p>
+              <p id="stat-1h" class="metric-value mono">—</p>
+              <p id="stat-1h-sub" class="metric-foot">— avg / min</p>
+            </article>
+            <article class="metric">
+              <p class="metric-label">Last 24 hours</p>
+              <p id="stat-24h" class="metric-value mono">—</p>
+              <p id="stat-24h-sub" class="metric-foot">— avg / hr</p>
+            </article>
+            <article class="metric">
+              <p class="metric-label">Last 7 days</p>
+              <p id="stat-7d" class="metric-value mono">—</p>
+              <p id="stat-7d-sub" class="metric-foot">rolling week</p>
+            </article>
+            <article class="metric">
+              <p class="metric-label">Last 30 days</p>
+              <p id="stat-30d" class="metric-value mono">—</p>
+              <p id="stat-30d-sub" class="metric-foot">— avg / day</p>
+            </article>
+            <article class="metric">
+              <p class="metric-label">All-time</p>
+              <p id="stat-all" class="metric-value mono">—</p>
+              <p id="stat-all-sub" class="metric-foot">persisted total</p>
+            </article>
+          </div>
+
+          <section class="panel">
+            <header class="panel-head stats-chart-head">
+              <h2 id="stats-chart-title">Tokens per minute (last 60m)</h2>
+              <div class="seg-group" role="tablist" aria-label="Time granularity">
+                <button type="button" class="seg-btn active" data-granularity="minute">Per minute</button>
+                <button type="button" class="seg-btn" data-granularity="hour">Per hour</button>
+                <button type="button" class="seg-btn" data-granularity="day">Per day</button>
+                <button type="button" class="seg-btn" data-granularity="month">Per month</button>
+              </div>
+            </header>
+            <div id="stats-chart" class="stats-chart" aria-live="polite"></div>
+          </section>
+
+          <section class="panel">
+            <header class="panel-head">
+              <h2>Generated tokens by model</h2>
+            </header>
+            <div class="table-wrap">
+              <table id="stats-models-table">
+                <thead><tr><th>Model</th><th class="num">1 min</th><th class="num">1 hour</th><th class="num">24 hours</th><th class="num">7 days</th><th class="num">30 days</th><th class="num">Total</th><th>Actions</th></tr></thead>
                 <tbody></tbody>
               </table>
             </div>
