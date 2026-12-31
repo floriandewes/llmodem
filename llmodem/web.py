@@ -15,6 +15,7 @@ from typing import Optional
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+from . import __version__
 from .control import ControlError, connect_host
 from .control_service import ControlService
 from .web_auth import (SESSION_COOKIE, SESSION_TTL, LoginRateLimiter,
@@ -94,6 +95,8 @@ class WebServer:
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         resp.headers.setdefault(
             "Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if request.path.startswith("/static/"):
+            resp.headers.setdefault("Cache-Control", "no-cache")
         return resp
 
     @web.middleware
@@ -220,7 +223,20 @@ class WebServer:
         if not INDEX_FILE.exists():
             return _error("web UI assets missing", status=500,
                           code="assets_missing")
-        return web.FileResponse(INDEX_FILE)
+        # Cache-bust static assets with the running package version so browser
+        # upgrades never mix new index.html with cached older app.js/styles.css.
+        html = INDEX_FILE.read_text(encoding="utf-8")
+        html = html.replace(
+            "/static/styles.css", f"/static/styles.css?v={__version__}"
+        ).replace(
+            "/static/app.js", f"/static/app.js?v={__version__}"
+        )
+        return web.Response(
+            text=html,
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     async def _health(self, request: web.Request) -> web.Response:
         return web.json_response(self.service.health())

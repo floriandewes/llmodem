@@ -272,13 +272,20 @@ def test_web_ui_tokens_column_stats_page_and_reset_api(tmp_path):
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{ws.port}"
             ) as c:
-                html = (await c.get("/")).text
+                html_resp = await c.get("/")
+                html = html_resp.text
+                assert html_resp.headers.get("Cache-Control") == "no-cache"
+                from llmodem import __version__ as llmodem_ver
+                assert f"/static/styles.css?v={llmodem_ver}" in html
+                assert f"/static/app.js?v={llmodem_ver}" in html
                 assert '<th>Load</th><th class="num">Tokens</th>' in html
                 assert 'data-view="stats"' in html
                 assert 'id="view-stats"' in html
                 assert 'id="stats-models-table"' in html
 
-                js = (await c.get("/static/app.js")).text
+                js_resp = await c.get("/static/app.js")
+                assert js_resp.headers.get("Cache-Control") == "no-cache"
+                js = js_resp.text
                 assert "formatTokenCount" in js
                 assert "renderStatsView" in js
 
